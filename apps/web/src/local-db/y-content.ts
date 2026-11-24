@@ -8,7 +8,7 @@ import {
 } from "@/editor/document-content"
 import type { LocalDb } from "./db"
 
-type ContentTableName = "documents" | "activities" | "goals"
+type ContentTableName = "documents" | "activities"
 
 type ContentUpdate = Omit<YUpdateRow, "i">
 

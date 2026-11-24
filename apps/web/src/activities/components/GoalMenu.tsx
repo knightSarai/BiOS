@@ -8,7 +8,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { GoalIcon } from "@/goals/components/GoalIcon"
-import type { GoalStatus } from "@/goals/status"
+import { isOpenGoal, type GoalStatus } from "@/goals/status"
 
 type GoalOption = {
   id: string
@@ -26,7 +26,7 @@ type GoalMenuProps = {
 
 function GoalMenu({ goals, value, trigger, onChange }: GoalMenuProps) {
   const choices = goals.filter(
-    (goal) => goal.status === "in-progress" || goal.id === value
+    (goal) => isOpenGoal(goal.status) || goal.id === value
   )
 
   return (

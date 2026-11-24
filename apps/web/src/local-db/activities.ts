@@ -1029,14 +1029,6 @@ class ActivitiesRepository {
     })
   }
 
-  listForGoal(goalId: string) {
-    return this.db.activities
-      .where("goalId")
-      .equals(goalId)
-      .filter((row) => row.workspaceId === this.ctx.workspaceId)
-      .toArray()
-  }
-
   async syncTitle(id: string, title: string) {
     await this.scoped(id)
       .filter((row) => row.title !== title && title !== "")

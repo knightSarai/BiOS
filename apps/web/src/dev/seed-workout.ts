@@ -30,7 +30,7 @@ import type { DailyNoteFormat } from "@/journal/daily-note"
 import { notebookContext } from "@/local-db/notebook-queries"
 import { iconValue } from "@/notebook/stored-icon"
 import { contentWritesSettled } from "@/local-db/y-content"
-import { ensureDailyNote } from "@/notebook/use-cases"
+import { createDocumentFor, ensureDailyNote } from "@/notebook/use-cases"
 
 // Dev only: run from the browser console to see a realistic training block.
 // await (await import("/src/dev/seed-workout.ts")).seedWorkout()
@@ -329,7 +329,7 @@ const roadmap = () => {
 }
 
 const writeBody = async (
-  table: "activities" | "goals",
+  table: "activities" | "documents",
   content: Y.Doc,
   title: string,
   blocks: Block[]
@@ -678,10 +678,12 @@ xychart-beta
   },
 ]
 
+const GOAL_DESCRIPTION =
+  "Back to boxing at NXT Albion after a long break. Build conditioning first, then sparring, then running."
+
+const GOAL_PLAN_TITLE = "Comeback plan"
+
 const goalBody: Block[] = [
-  p(
-    "Back to boxing at NXT Albion after a long break. Build conditioning first, then sparring, then running."
-  ),
   drawing("a1b2c3d4e5f60004", roadmap()),
   h(2, "Weekly schedule"),
   ul("Strength: Fri, Mon, Wed", "Boxing: Sun, Tue, Thu (sparring has started)"),
@@ -872,9 +874,15 @@ const seedWorkout = async () => {
   }
 
   const goalId = await goals.create("Fight-ready comeback")
-  await db.goals.update(goalId, { status: "in-progress" })
-  const goal = await db.goals.get(goalId)
-  if (goal) await writeBody("goals", goal.content, goal.title, goalBody)
+  await goals.setStatus(goalId, "active")
+  await goals.setDescription(goalId, GOAL_DESCRIPTION)
+  const planId = await createDocumentFor(notebookContext(workspace), {
+    kind: "goal",
+    id: goalId,
+  })
+  await db.documents.update(planId, { title: GOAL_PLAN_TITLE })
+  const plan = await db.documents.get(planId)
+  if (plan) await writeBody("documents", plan.content, plan.title, goalBody)
 
   const at = (day: string, time = "12:00") => {
     const [hours = 0, minutes = 0] = time.split(":").map(Number)
@@ -1120,14 +1128,13 @@ const redrawWorkout = async () => {
     await writeBody("activities", row.content, session.title, session.body)
     updated += 1
   }
-  const goal = await db.goals
-    .filter(
-      (row) =>
-        row.workspaceId === workspaceId && row.title === "Fight-ready comeback"
-    )
+  const plan = await db.documents
+    .where("workspaceId")
+    .equals(workspaceId)
+    .filter((row) => row.title === GOAL_PLAN_TITLE)
     .first()
-  if (goal) {
-    await writeBody("goals", goal.content, goal.title, goalBody)
+  if (plan) {
+    await writeBody("documents", plan.content, plan.title, goalBody)
     updated += 1
   }
   return { updated }

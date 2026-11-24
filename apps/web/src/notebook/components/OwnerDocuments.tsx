@@ -10,13 +10,13 @@ import {
 } from "@/local-db/notebook-mutations"
 import { entityDocumentsQuery } from "@/local-db/notebook-queries"
 import { cn } from "@/lib/utils"
-import { AttachDocumentPopover } from "@/notebook/components/EntityDocuments"
-import { DocumentIcon } from "@/notebook/components/ItemIcon"
+import { AttachDocumentPopover } from "./EntityDocuments"
+import { DocumentIcon } from "./ItemIcon"
 import { ownerKeyOf, type Owner } from "@/notebook/owners"
 import type { DocumentSummary } from "@/notebook/use-cases"
 
-type AreaDocumentsProps = {
-  areaId: string
+type OwnerDocumentsProps = {
+  owner: Owner
   // The whole workspace: an activity made from a document can be filed in any area.
   activities: ActivityRow[]
   workspace: { id: string; slug: string; timezone: string }
@@ -55,8 +55,7 @@ const metaOf = (document: ListedDocument, made: number, edited: string) =>
 
 const toolbarButtonClassName = "max-md:h-11 max-md:px-3"
 
-function AreaDocuments({ areaId, activities, workspace }: AreaDocumentsProps) {
-  const owner: Owner = { kind: "area", id: areaId }
+function OwnerDocuments({ owner, activities, workspace }: OwnerDocumentsProps) {
   const { data } = useQuery(entityDocumentsQuery(workspace.id, owner))
   const navigate = useNavigate()
   const create = useCreateDocumentFor(workspace.id)
@@ -221,4 +220,4 @@ function AreaDocuments({ areaId, activities, workspace }: AreaDocumentsProps) {
   )
 }
 
-export { AreaDocuments }
+export { OwnerDocuments }

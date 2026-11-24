@@ -72,7 +72,7 @@ function ActivitiesPage() {
             ) : (
               <ActivityList
                 activities={activities}
-                areaId={null}
+                scope={{ kind: "workspace" }}
                 showGenerated
                 areas={areas}
                 workspaceId={workspace.id}

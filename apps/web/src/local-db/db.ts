@@ -71,7 +71,7 @@ type AttachmentRow = {
   createdAt: UtcDatetime
 }
 
-type MentionSourceKey = `${"document" | "activity" | "goal"}:${string}`
+type MentionSourceKey = `${"document" | "activity"}:${string}`
 type MentionTargetKey = `${"document" | "activity"}:${string}`
 
 type MentionRow = {
@@ -189,9 +189,9 @@ type GoalRow = {
   status: GoalStatus
   targetMonth: string | null
   icon: string | null
+  description: string | null
   createdAt: UtcDatetime
   updatedAt: UtcDatetime
-  content: Y.Doc
 }
 
 type LocalDb = Dexie & {
@@ -733,6 +733,23 @@ const createLocalDb = (name: string): LocalDb => {
           createdAt: row.createdAt,
         }))
       )
+    })
+  db.version(17)
+    .stores({ goals: "id, workspaceId, [workspaceId+updatedAt]" })
+    .upgrade(async (tx) => {
+      await tx
+        .table<Omit<GoalRow, "status"> & { status: string }, string>("goals")
+        .toCollection()
+        .modify((row) => {
+          if (row.status === "current" || row.status === "in-progress") {
+            row.status = "active"
+          }
+          row.description = null
+        })
+      await tx
+        .table<{ sourceKey: string }, string>("mentions")
+        .filter((row) => row.sourceKey.startsWith("goal:"))
+        .delete()
     })
   return db
 }

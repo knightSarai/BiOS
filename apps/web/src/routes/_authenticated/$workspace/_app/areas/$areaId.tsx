@@ -9,13 +9,13 @@ import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { activityListQuery, areasQuery } from "@/local-db/activity-queries"
 import { entityDocumentsQuery } from "@/local-db/notebook-queries"
+import { OwnerDocuments } from "@/notebook/components/OwnerDocuments"
 import { Page } from "@layout/content/Page"
 import {
   ActivityList,
   ActivityListControls,
 } from "../activities/-components/ActivityList"
 import { AreaCrumb } from "./-components/AreaCrumb"
-import { AreaDocuments } from "./-components/AreaDocuments"
 
 type AreaSearch = { tab?: "documents" }
 
@@ -104,7 +104,7 @@ function AreaPage() {
                     <ActivityListControls />
                     <ActivityList
                       activities={activities}
-                      areaId={areaId}
+                      scope={{ kind: "area", areaId }}
                       showGenerated={false}
                       areas={areas}
                       workspaceId={workspace.id}
@@ -115,8 +115,8 @@ function AreaPage() {
                 )}
               </TabsContent>
               <TabsContent value="documents" className="pt-3 text-sm">
-                <AreaDocuments
-                  areaId={areaId}
+                <OwnerDocuments
+                  owner={{ kind: "area", id: areaId }}
                   activities={activities}
                   workspace={{
                     id: workspace.id,

@@ -30,7 +30,7 @@ import {
 } from "./-components/ActivityProperties"
 import { ActivityFields } from "./-components/ActivityTypeFields"
 import { ActivityCrumb } from "./-components/ActivityCrumb"
-import { PropertiesAside } from "./-components/ActivityRoutine"
+import { PropertiesAside } from "./-components/PropertiesAside"
 import { ParentDialog } from "./-components/ParentDialog"
 import { ParentHeader, SubActivities } from "./-components/SubActivities"
 
@@ -167,7 +167,7 @@ function ActivityPage() {
               className="border-t pt-4 lg:hidden"
             />
           </div>
-          <PropertiesAside>
+          <PropertiesAside label="Activity properties">
             <ActivityProperties
               activity={activity}
               workspace={propertiesWorkspace}

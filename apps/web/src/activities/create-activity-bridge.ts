@@ -15,7 +15,6 @@ type ActivityBridgeOptions = {
   queryClient: QueryClient
   workspace: WorkspaceRef
   origin: (blockId: string | null) => ActivityOrigin | null
-  goalId?: string | null
   parentId?: string | null
   areaId: () => Promise<string>
   open: (activityId: string) => void
@@ -67,7 +66,7 @@ const createActivityBridge = (
           drafts.map((draft) => ({
             id: draft.activityId,
             areaId,
-            goalId: options.goalId ?? null,
+            goalId: null,
             parentId: options.parentId ?? null,
             title: draft.title,
             status: draft.status,

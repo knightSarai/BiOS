@@ -1,7 +1,5 @@
 import { ChevronDown } from "lucide-react"
-import type { AreaColor } from "@/activities/areas"
 import { ColorDot } from "@/activities/components/ColorDot"
-import type { ActivityStatus } from "@/activities/status"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -9,6 +7,7 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import type { GoalProgress } from "@/goals/progress"
 import {
   GOAL_STATUSES,
   goalStatusLabels,
@@ -18,109 +17,137 @@ import {
   useSetGoalStatus,
   useSetGoalTargetMonth,
 } from "@/local-db/goal-mutations"
-import type { GoalRow } from "@/local-db/db"
+import type { AreaRow, GoalRow } from "@/local-db/db"
 import { cn } from "@/lib/utils"
 import { TargetMonthPicker } from "./TargetMonthPicker"
 
-type GoalGroup = {
-  area: { id: string; name: string; color: AreaColor }
-  activities: { status: ActivityStatus }[]
-}
-
 type GoalPropertiesProps = {
   goal: GoalRow
-  groups: GoalGroup[]
+  progress: GoalProgress
+  areas: AreaRow[]
   workspaceId: string
   timezone: string
+  // The aside on wide screens; full-height touch rows under the title below lg.
+  layout: "aside" | "rows"
 }
 
-const labelClassName = "text-xs text-muted-foreground"
+const buttonClassName = {
+  aside:
+    "flex min-h-8 w-full items-center gap-2 rounded-md px-2 text-left hover:bg-accent aria-expanded:bg-accent",
+  rows: "flex min-h-11 w-full min-w-0 items-center gap-2 rounded-md px-2 text-left hover:bg-accent aria-expanded:bg-accent",
+}
+
+const valueClassName = {
+  aside: "flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1 px-2",
+  rows: "flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 px-2",
+}
+
+function Property({
+  label,
+  children,
+}: {
+  label: string
+  children: React.ReactNode
+}) {
+  return (
+    <div className="grid grid-cols-[76px_minmax(0,1fr)] items-center gap-2">
+      <dt className="px-2 text-xs text-muted-foreground">{label}</dt>
+      <dd>{children}</dd>
+    </div>
+  )
+}
 
 function GoalProperties({
   goal,
-  groups,
+  progress,
+  areas,
   workspaceId,
   timezone,
+  layout,
 }: GoalPropertiesProps) {
   const setStatus = useSetGoalStatus(workspaceId, goal.id)
   const setTarget = useSetGoalTargetMonth(workspaceId, goal.id)
-  const all = groups.flatMap((group) => group.activities)
-  const done = all.filter((activity) => activity.status === "done").length
 
   return (
-    <dl className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
-      <div className="flex items-center gap-2">
-        <dt className={labelClassName}>Status</dt>
-        <dd>
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              render={
-                <button
-                  type="button"
-                  className="flex min-h-7 items-center gap-1 rounded-md px-1.5 hover:bg-accent aria-expanded:bg-accent max-md:min-h-11"
-                />
-              }
+    <dl
+      className={cn(
+        "flex flex-col text-sm",
+        layout === "aside" ? "gap-1" : "-mx-2"
+      )}
+    >
+      <Property label="Status">
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={
+              <button
+                type="button"
+                aria-label={`Status: ${goalStatusLabels[goal.status]}`}
+                className={buttonClassName[layout]}
+              />
+            }
+          >
+            <span
+              className={cn(
+                "flex-1 truncate",
+                goal.status === "dropped" && "line-through"
+              )}
             >
-              <span className={cn(goal.status === "dropped" && "line-through")}>
-                {goalStatusLabels[goal.status]}
+              {goalStatusLabels[goal.status]}
+            </span>
+            <ChevronDown className="size-3.5 text-muted-foreground" />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="w-40">
+            <DropdownMenuRadioGroup
+              value={goal.status}
+              onValueChange={(value) => setStatus.mutate(value as GoalStatus)}
+            >
+              {GOAL_STATUSES.map((status) => (
+                <DropdownMenuRadioItem
+                  key={status}
+                  value={status}
+                  className="min-h-8 max-md:min-h-11"
+                >
+                  {goalStatusLabels[status]}
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </Property>
+      <Property label="Target">
+        <TargetMonthPicker
+          value={goal.targetMonth}
+          timezone={timezone}
+          onChange={setTarget.mutate}
+          className={buttonClassName[layout]}
+        />
+      </Property>
+      {progress.total > 0 ? (
+        <>
+          <Property label="Areas">
+            <div className={valueClassName[layout]}>
+              {areas.map((area) => (
+                <span
+                  key={area.id}
+                  className="inline-flex items-center gap-1.5"
+                >
+                  <ColorDot color={area.color} className="size-2 shrink-0" />
+                  {area.name}
+                </span>
+              ))}
+            </div>
+          </Property>
+          <Property label="Progress">
+            <div className={cn(valueClassName[layout], "tabular-nums")}>
+              <span>
+                {progress.done}{" "}
+                <span className="text-muted-foreground">
+                  of {progress.total} done
+                </span>
               </span>
-              <ChevronDown className="size-3 text-muted-foreground" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="w-40">
-              <DropdownMenuRadioGroup
-                value={goal.status}
-                onValueChange={(value) => setStatus.mutate(value as GoalStatus)}
-              >
-                {GOAL_STATUSES.map((status) => (
-                  <DropdownMenuRadioItem
-                    key={status}
-                    value={status}
-                    className="min-h-8 max-md:min-h-11"
-                  >
-                    {goalStatusLabels[status]}
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </dd>
-      </div>
-      <div className="flex items-center gap-2">
-        <dt className={labelClassName}>Target</dt>
-        <dd>
-          <TargetMonthPicker
-            value={goal.targetMonth}
-            timezone={timezone}
-            onChange={setTarget.mutate}
-          />
-        </dd>
-      </div>
-      {groups.length > 0 ? (
-        <div className="flex items-center gap-2">
-          <dt className={labelClassName}>Areas</dt>
-          <dd className="flex flex-wrap gap-1">
-            {groups.map((group) => (
-              <span
-                key={group.area.id}
-                className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2 py-0.5 text-xs"
-              >
-                <ColorDot color={group.area.color} className="size-1.5" />
-                {group.area.name}
-              </span>
-            ))}
-          </dd>
-        </div>
-      ) : null}
-      {all.length > 0 ? (
-        <div className="flex items-center gap-2">
-          <dt className="sr-only">Progress</dt>
-          <dd className="text-xs text-muted-foreground">
-            <span className="text-foreground">
-              {done} of {all.length}
-            </span>{" "}
-            done
-          </dd>
-        </div>
+            </div>
+          </Property>
+        </>
       ) : null}
     </dl>
   )

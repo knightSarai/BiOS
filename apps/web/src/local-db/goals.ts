@@ -1,20 +1,13 @@
 import { now, parseUtc } from "@knight-os/server/core"
 import type { GoalStatus } from "@/goals/status"
 import type { GoalRow, LocalDb } from "./db"
-import {
-  contentUpdatesTable,
-  readContentUpdates,
-  seedContentWithTitle,
-  type ContentUpdate,
-} from "./y-content"
 
 type GoalsContext = {
   workspaceId: string
 }
 
 type DeletedGoal = {
-  row: Omit<GoalRow, "content">
-  contentUpdates: ContentUpdate[]
+  row: GoalRow
   activityIds: string[]
 }
 
@@ -54,27 +47,19 @@ class GoalsRepository {
       status: "one-day",
       targetMonth: null,
       icon: null,
+      description: null,
       createdAt: timestamp,
       updatedAt: timestamp,
     })
-    await this.ensureContent(id)
     return id
-  }
-
-  async ensureContent(id: string) {
-    const row = await this.byId(id)
-    if (row)
-      await seedContentWithTitle(this.db, "goals", row.content, row.title)
-  }
-
-  async syncTitle(id: string, title: string) {
-    await this.scoped(id)
-      .filter((row) => row.title !== title && title !== "")
-      .modify({ title, updatedAt: parseUtc(now()) })
   }
 
   async saveTitle(id: string, title: string) {
     await this.scoped(id).modify({ title, updatedAt: parseUtc(now()) })
+  }
+
+  async setDescription(id: string, description: string | null) {
+    await this.scoped(id).modify({ description, updatedAt: parseUtc(now()) })
   }
 
   async setStatus(id: string, status: GoalStatus) {
@@ -90,14 +75,12 @@ class GoalsRepository {
   }
 
   delete(id: string) {
-    const updates = contentUpdatesTable(this.db, "goals")
     return this.db.transaction(
       "rw",
-      [this.db.goals, this.db.activities, updates],
+      [this.db.goals, this.db.activities],
       async (): Promise<DeletedGoal | null> => {
         const row = await this.byId(id)
         if (!row) return null
-        const contentUpdates = await readContentUpdates(this.db, "goals", id)
         const activityIds = await this.db.activities
           .where("goalId")
           .equals(id)
@@ -106,36 +89,20 @@ class GoalsRepository {
           .where("goalId")
           .equals(id)
           .modify({ goalId: null })
-        await updates.where("k").equals(id).delete()
         await this.db.goals.delete(id)
-        return {
-          row: {
-            id: row.id,
-            workspaceId: row.workspaceId,
-            title: row.title,
-            status: row.status,
-            targetMonth: row.targetMonth,
-            icon: row.icon,
-            createdAt: row.createdAt,
-            updatedAt: row.updatedAt,
-          },
-          contentUpdates,
-          activityIds,
-        }
+        return { row, activityIds }
       }
     )
   }
 
   async restore(snapshot: DeletedGoal) {
     if (snapshot.row.workspaceId !== this.ctx.workspaceId) return false
-    const updates = contentUpdatesTable(this.db, "goals")
     return this.db.transaction(
       "rw",
-      [this.db.goals, this.db.activities, updates],
+      [this.db.goals, this.db.activities],
       async () => {
         if (await this.byId(snapshot.row.id)) return false
         await this.db.goals.add(snapshot.row)
-        await updates.bulkAdd(snapshot.contentUpdates)
         await this.db.activities
           .where("id")
           .anyOf(snapshot.activityIds)

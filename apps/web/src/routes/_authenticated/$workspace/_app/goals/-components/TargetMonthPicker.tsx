@@ -19,6 +19,7 @@ type TargetMonthPickerProps = {
   value: string | null
   timezone: string
   onChange: (value: string | null) => void
+  className: string
 }
 
 const currentMonthIn = (timezone: string) =>
@@ -28,6 +29,7 @@ function TargetMonthPicker({
   value,
   timezone,
   onChange,
+  className,
 }: TargetMonthPickerProps) {
   const [browsingYear, setBrowsingYear] = useAtom(browsingYearAtom)
   const focusMonthRef = useRef<HTMLButtonElement>(null)
@@ -42,12 +44,8 @@ function TargetMonthPicker({
         render={
           <button
             type="button"
-            aria-label={
-              value
-                ? `Target month: ${formatTargetMonth(value)}`
-                : "Set target month"
-            }
-            className="flex min-h-7 items-center gap-1.5 rounded-md px-1.5 hover:bg-accent aria-expanded:bg-accent max-md:min-h-11"
+            aria-label={`Target: ${value ? formatTargetMonth(value) : "No target"}`}
+            className={className}
           />
         }
       >
@@ -55,7 +53,7 @@ function TargetMonthPicker({
         {value ? (
           <span>{formatTargetMonth(value)}</span>
         ) : (
-          <span className="text-muted-foreground">Set target month</span>
+          <span className="text-muted-foreground">No target</span>
         )}
       </PopoverTrigger>
       <PopoverContent

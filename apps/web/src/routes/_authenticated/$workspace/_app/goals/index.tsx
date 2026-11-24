@@ -1,31 +1,53 @@
 import { useSuspenseQuery } from "@tanstack/react-query"
 import { createFileRoute, Link } from "@tanstack/react-router"
-import { Plus, Target } from "lucide-react"
+import { useAtom, useSetAtom } from "jotai"
+import { ChevronRight, Plus, Target } from "lucide-react"
+import { ColorDot } from "@/activities/components/ColorDot"
 import { EmptyState } from "@/components/common/EmptyState"
 import { Button } from "@/components/ui/button"
 import { GoalIcon } from "@/goals/components/GoalIcon"
-import { GOAL_STATUSES, goalStatusLabels } from "@/goals/status"
+import { collapsedGoalGroupsAtom, newGoalAtom } from "@/goals/ui-state"
+import { goalGroups } from "@/goals/order"
+import { EMPTY_PROGRESS, progressByGoal } from "@/goals/progress"
+import { goalStatusLabels } from "@/goals/status"
 import { formatTargetMonth } from "@/goals/target-month"
+import { activityListQuery, areasQuery } from "@/local-db/activity-queries"
 import { useCreateGoal } from "@/local-db/goal-mutations"
 import { goalListQuery } from "@/local-db/goal-queries"
 import { cn } from "@/lib/utils"
 import { Page } from "@layout/content/Page"
 
 export const Route = createFileRoute("/_authenticated/$workspace/_app/goals/")({
+  ssr: false,
   staticData: { crumb: { label: "Goals", icon: Target } },
   loader: ({ context }) =>
-    context.queryClient.ensureQueryData(goalListQuery(context.workspace.id)),
+    Promise.all([
+      context.queryClient.ensureQueryData(goalListQuery(context.workspace.id)),
+      context.queryClient.ensureQueryData(areasQuery(context.workspace)),
+      context.queryClient.ensureQueryData(
+        activityListQuery(context.workspace.id)
+      ),
+    ]),
   component: GoalsPage,
 })
+
+// Past two areas the names crowd the title out, so only the dots show.
+const NAMED_AREAS = 2
 
 function GoalsPage() {
   const { workspace } = Route.useRouteContext()
   const navigate = Route.useNavigate()
   const { data: goals } = useSuspenseQuery(goalListQuery(workspace.id))
+  const { data: areas } = useSuspenseQuery(areasQuery(workspace))
+  const { data: activities } = useSuspenseQuery(activityListQuery(workspace.id))
+  const [collapsed, setCollapsed] = useAtom(collapsedGoalGroupsAtom)
   const createGoal = useCreateGoal(workspace.id)
+  const setNewGoal = useSetAtom(newGoalAtom)
+  const progress = progressByGoal(activities)
 
   const create = async () => {
     const goalId = await createGoal.mutateAsync("")
+    setNewGoal(goalId)
     await navigate({
       to: "/$workspace/goals/$goalId",
       params: { workspace: workspace.slug, goalId },
@@ -53,53 +75,115 @@ function GoalsPage() {
                 <EmptyState.Icon icon={Target} />
                 <EmptyState.Text>
                   <EmptyState.Title>No goals yet</EmptyState.Title>
-                  <EmptyState.Description>
-                    A goal gathers activities from any area, with its own
-                    documents and a target month.
-                  </EmptyState.Description>
                 </EmptyState.Text>
               </EmptyState.Root>
             ) : (
-              <div className="flex flex-col gap-6">
-                {GOAL_STATUSES.map((status) => {
-                  const rows = goals.filter((goal) => goal.status === status)
-                  if (rows.length === 0) return null
+              <div className="flex flex-col gap-1 text-sm">
+                {goalGroups(goals).map((group) => {
+                  const open = !collapsed.includes(group.status)
+                  const label = goalStatusLabels[group.status]
                   return (
-                    <section key={status} className="flex flex-col gap-2">
-                      <h2 className="text-[11px] font-medium tracking-[0.04em] text-muted-foreground uppercase">
-                        {goalStatusLabels[status]}
+                    <section key={group.status} aria-label={label}>
+                      <h2>
+                        <button
+                          type="button"
+                          aria-expanded={open}
+                          onClick={() =>
+                            setCollapsed(
+                              open
+                                ? [...collapsed, group.status]
+                                : collapsed.filter(
+                                    (status) => status !== group.status
+                                  )
+                            )
+                          }
+                          className="flex min-h-9 w-full items-center gap-2 rounded-md bg-muted/60 px-3 text-left text-sm font-medium hover:bg-muted max-md:min-h-11"
+                        >
+                          <ChevronRight
+                            aria-hidden
+                            className={cn(
+                              "size-3.5 text-muted-foreground transition-transform",
+                              open && "rotate-90"
+                            )}
+                          />
+                          {label}
+                          <span className="font-normal text-muted-foreground">
+                            {group.goals.length}
+                          </span>
+                        </button>
                       </h2>
-                      <ul className="flex flex-col divide-y rounded-lg border">
-                        {rows.map((goal) => (
-                          <li key={goal.id}>
-                            <Link
-                              to="/$workspace/goals/$goalId"
-                              params={{
-                                workspace: workspace.slug,
-                                goalId: goal.id,
-                              }}
-                              className="flex min-h-11 items-center gap-3 px-4 py-2 transition-colors hover:bg-accent"
-                            >
-                              <GoalIcon icon={goal.icon} />
-                              <span
-                                dir="auto"
-                                className={cn(
-                                  "min-w-0 flex-1 truncate",
-                                  !goal.title && "text-muted-foreground",
-                                  goal.status === "dropped" && "line-through"
-                                )}
-                              >
-                                {goal.title || "Untitled goal"}
-                              </span>
-                              {goal.targetMonth ? (
-                                <span className="shrink-0 text-xs text-muted-foreground">
-                                  {formatTargetMonth(goal.targetMonth)}
-                                </span>
-                              ) : null}
-                            </Link>
-                          </li>
-                        ))}
-                      </ul>
+                      {open ? (
+                        <ul className="flex flex-col py-1">
+                          {group.goals.map((goal) => {
+                            const counts =
+                              progress.get(goal.id) ?? EMPTY_PROGRESS
+                            const goalAreas = areas.filter((area) =>
+                              counts.areaIds.has(area.id)
+                            )
+                            const named = goalAreas.length <= NAMED_AREAS
+                            return (
+                              <li key={goal.id}>
+                                <Link
+                                  to="/$workspace/goals/$goalId"
+                                  params={{
+                                    workspace: workspace.slug,
+                                    goalId: goal.id,
+                                  }}
+                                  className="flex items-start gap-3 rounded-md px-3 py-2.5 transition-colors hover:bg-accent/50 md:min-h-10 md:items-center md:py-1.5"
+                                >
+                                  <GoalIcon
+                                    icon={goal.icon}
+                                    className="max-md:mt-0.5"
+                                  />
+                                  <span className="flex min-w-0 flex-1 flex-col gap-0.5 md:flex-row md:items-center md:gap-4">
+                                    <span
+                                      dir="auto"
+                                      className={cn(
+                                        "min-w-0 md:flex-1 md:truncate",
+                                        !goal.title && "text-muted-foreground",
+                                        goal.status === "dropped" &&
+                                          "line-through"
+                                      )}
+                                    >
+                                      {goal.title || "Untitled goal"}
+                                    </span>
+                                    <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground empty:hidden md:shrink-0 md:flex-nowrap">
+                                      {goalAreas.map((area) => (
+                                        <span
+                                          key={area.id}
+                                          title={area.name}
+                                          className="inline-flex items-center gap-1.5"
+                                        >
+                                          <ColorDot
+                                            color={area.color}
+                                            className="size-2 shrink-0"
+                                          />
+                                          {named ? area.name : null}
+                                        </span>
+                                      ))}
+                                      <span className="tabular-nums empty:hidden md:w-14 md:text-right md:empty:block">
+                                        {counts.total > 0 ? (
+                                          <>
+                                            <span className="text-foreground">
+                                              {counts.done}
+                                            </span>{" "}
+                                            of {counts.total}
+                                          </>
+                                        ) : null}
+                                      </span>
+                                      <span className="empty:hidden md:w-16 md:text-right md:empty:block">
+                                        {goal.targetMonth
+                                          ? formatTargetMonth(goal.targetMonth)
+                                          : null}
+                                      </span>
+                                    </span>
+                                  </span>
+                                </Link>
+                              </li>
+                            )
+                          })}
+                        </ul>
+                      ) : null}
                     </section>
                   )
                 })}

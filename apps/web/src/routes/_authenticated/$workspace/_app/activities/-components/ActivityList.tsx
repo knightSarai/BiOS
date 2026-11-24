@@ -47,11 +47,21 @@ import { useSetActivityStatus } from "@/local-db/activity-mutations"
 import type { ActivityRow, AreaRow } from "@/local-db/db"
 import { cn } from "@/lib/utils"
 
+// Which activities the list is for; the rest only appear as dimmed parents.
+type ActivityListScope =
+  | { kind: "workspace" }
+  | { kind: "area"; areaId: string }
+  | { kind: "goal"; goalId: string }
+
+const inScope = (scope: ActivityListScope, activity: ActivityRow) =>
+  scope.kind === "workspace" ||
+  (scope.kind === "area" && activity.areaId === scope.areaId) ||
+  (scope.kind === "goal" && activity.goalId === scope.goalId)
+
 type ActivityListProps = {
   // The whole workspace, so parents and progress reach across areas.
   activities: ActivityRow[]
-  // Lists only this area's activities; the rest only appear as dimmed parents.
-  areaId: string | null
+  scope: ActivityListScope
   // Steps a routine made for itself; their parent's progress already counts them.
   showGenerated: boolean
   areas: AreaRow[]
@@ -247,7 +257,7 @@ function ActivityRows({
 // in another group, or hidden by the status filter, comes along dimmed.
 function ActivityList({
   activities,
-  areaId,
+  scope,
   showGenerated,
   areas,
   workspaceId,
@@ -267,7 +277,7 @@ function ActivityList({
   const groups = dateGroupsFor(by)
     .map((group) => {
       const isMember = (activity: ActivityRow) =>
-        (areaId === null || activity.areaId === areaId) &&
+        inScope(scope, activity) &&
         (showGenerated || activity.generated === null) &&
         isListed(activity, statuses) &&
         groupOf(activity) === group
@@ -335,7 +345,7 @@ function ActivityList({
                 <ActivityRows
                   nodes={tree}
                   descendantsOf={descendantsOf}
-                  areaId={areaId}
+                  areaId={scope.kind === "area" ? scope.areaId : null}
                   areasById={areasById}
                   workspaceId={workspaceId}
                   workspaceSlug={workspaceSlug}

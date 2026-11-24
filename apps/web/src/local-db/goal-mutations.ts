@@ -1,5 +1,4 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import type { EditorContent } from "@/editor/mention-index"
 import type { GoalStatus } from "@/goals/status"
 import { syncEntityFolder } from "@/notebook/use-cases"
 import { goalKeys, goalsRepository } from "./goal-queries"
@@ -29,30 +28,24 @@ const useCreateGoal = (workspaceId: string) => {
   })
 }
 
-const useSaveGoalContent = (workspaceId: string, id: string) => {
+const useSaveGoalTitle = (workspaceId: string, id: string) => {
   const invalidate = useInvalidateGoals(workspaceId)
   return useMutation({
     networkMode: "always",
-    mutationFn: async (content: EditorContent) => {
-      await goalsRepository(workspaceId).saveTitle(id, content.title)
-      await notebookContext(workspaceId).mentions.replaceForSource(
-        `goal:${id}`,
-        content.mentions
-      )
+    mutationFn: async (title: string) => {
+      await goalsRepository(workspaceId).saveTitle(id, title)
       await syncGoalFolder(workspaceId, id)
     },
     onSuccess: invalidate,
   })
 }
 
-const useSyncGoalTitle = (workspaceId: string, id: string) => {
+const useSetGoalDescription = (workspaceId: string, id: string) => {
   const invalidate = useInvalidateGoals(workspaceId)
   return useMutation({
     networkMode: "always",
-    mutationFn: async (title: string) => {
-      await goalsRepository(workspaceId).syncTitle(id, title)
-      await syncGoalFolder(workspaceId, id)
-    },
+    mutationFn: (description: string | null) =>
+      goalsRepository(workspaceId).setDescription(id, description),
     onSuccess: invalidate,
   })
 }
@@ -116,9 +109,9 @@ export {
   useCreateGoal,
   useDeleteGoal,
   useRestoreGoal,
-  useSaveGoalContent,
+  useSaveGoalTitle,
+  useSetGoalDescription,
   useSetGoalIcon,
   useSetGoalStatus,
   useSetGoalTargetMonth,
-  useSyncGoalTitle,
 }

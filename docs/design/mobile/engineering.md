@@ -42,12 +42,21 @@ As README "What you get": capture, track and write, with documents first-class. 
 
 ## 2. Navigation
 
-Screens and the operator choices are in [ui.html](ui.html) §1–§3. The workspace square at the top left of every tab root opens Settings, Switch workspace and Sign out.
+Screens and the operator choices are in [ui.html](ui.html) §1–§3. With five tabs, the workspace square at the top left of every tab root opens Settings, Switch workspace and Sign out; with option D, the menu does.
+
+### Option D: icon bar with a menu (like Linear; ui.html §2 D)
+
+Knight showed Linear's phone bar: three icons, a ⌃⌄ button that opens every place, and New in its own circle.
+- **Built with `expo-router/ui` custom tabs, not `NativeTabs`.** The custom tabs are unstyled: "a `TabTrigger` is an unstyled `<View>` that will switch tabs when pressed" ([custom-tabs]). `NativeTabs` can hide labels (`Label hidden`) and has a separate iOS 26 search button (`role="search"`), but documents no way for a button to open a menu ([native-tabs]).
+- **All five places stay tabs.** The bar draws three `TabTrigger`s, Today, Activities and Notebook. The menu's rows are `TabTrigger`s too (`asChild`), so Goals and Areas keep their own stacks, and NR1's shared routes are unchanged. While Goals or Areas is open, the ⌃⌄ button is highlighted.
+- **⌃⌄ and New are plain `Pressable`s** in our own bar view. ⌃⌄ opens the menu: workspace switcher on top, a gear for Settings, the five places and Search. New makes what belongs to the screen (my pick; README decision 1): an activity on Today (due today) and Activities, a goal on Goals, an area on Areas, a document in the open folder on Notebook, an activity or document in a goal or area by its open tab, a sub-activity on an activity, a document in the same folder on a document (hidden while typing). The alternatives are a menu of all four, or always an activity. The top-left workspace square and the top-bar New go away. That a custom bar can hold non-trigger buttons is inferred from the docs, not stated, so M2 checks it first.
+- **Looks:** iOS 26 draws the bar and circle with `expo-glass-effect`'s `GlassView`, which "is only available on iOS 26 and above. It will fallback to regular `View` on unsupported platforms" ([glass-effect]). Older iOS and Android get the same translucent pill as the mockups.
+- **Cost against five native tabs:** the bar is ours to maintain. The native tab bar's free behaviour (liquid-glass motion, minimise on scroll, the system's accessibility labels) has to be done by hand or skipped. The running bar is then our React Native bar on every platform, as it already is on Android.
 
 ### The running bar
 
 While a timer runs, a bar sits above the tab bar on every tab. It shows status, step, clock and **Pause**; tap it for the full-screen timer.
-- **iOS 26:** this is `NativeTabs.BottomAccessory` ([router-v55]).
+- **iOS 26:** this is `NativeTabs.BottomAccessory` ([router-v55]). With option D it is our own bar, as on Android.
 - **Older iOS** (SDK 57 supports iOS 16.4 and later, [sdk57-support]): the same React Native bar as on Android. M2 checks it on iOS 18.
 - **Android:** the same bar, drawn in React Native with a fixed inset. The tab bar height can't be measured on Android ([native-tabs]).
 - **Only one timer runs at a time,** so the bar never has to choose. Starting another timer pauses the running one, as on the web. Two devices that start different timers offline are reconciled after a pull (M-SL5).
@@ -71,7 +80,7 @@ apps/mobile/src/app/
   workspaces.tsx
   [workspace]/
     _layout.tsx                  Stack hosting modals over the tabs
-    (tabs)/_layout.tsx           NativeTabs + BottomAccessory
+    (tabs)/_layout.tsx           NativeTabs + BottomAccessory (option D: expo-router/ui Tabs + our bar)
     (tabs)/(today,activities,goals,areas,notebook)/   shared group (NR1)
       today.tsx  activities.tsx  goals.tsx  areas.tsx  notebook.tsx   tab roots
       activity/[activityId].tsx  goal/[goalId].tsx  area/[areaId].tsx
@@ -861,6 +870,8 @@ These are the README's B-list, with the detailed option names used in this file.
 ## Sources
 
 [native-tabs]: https://docs.expo.dev/router/advanced/native-tabs/
+[custom-tabs]: https://docs.expo.dev/router/advanced/custom-tabs/
+[glass-effect]: https://docs.expo.dev/versions/latest/sdk/glass-effect/
 [router-v55]: https://expo.dev/blog/expo-router-v55-more-native-navigation-more-powerful-web
 [shared-routes]: https://docs.expo.dev/router/advanced/shared-routes/
 [modals]: https://docs.expo.dev/router/advanced/modals/

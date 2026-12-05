@@ -10,11 +10,11 @@ Desktop is parked. This design therefore also owns the parts that phone, web and
 
 ## What you get
 
-- **The bios app on iPhone and Android:** Today, Activities, Goals, Areas and Notebook, as five tabs along the bottom.
+- **The bios app on iPhone and Android:** Today, Activities, Goals, Areas and Notebook. Today, Activities and Notebook sit as icons in a floating bar; a fourth button opens every place (decision 1).
 - **It works with no connection.** Everything is saved on the phone first and synced in the background. The web sees your changes after the next sync, and the web's changes reach the phone the same way.
 - **A native editor.** It edits the same documents as the web and has every block the web has. It uses the phone's own keyboard, autocorrect, dictation and text selection. When the same document is edited on the phone and on the web, both edits are kept.
 - **Timers that keep you informed.**
-  - While you're in the app, a bar above the tabs shows the running timer.
+  - While you're in the app, a bar above the bottom bar shows the running timer.
   - When the phone is locked, the lock screen shows the countdown.
   - When a step ends, a notification plays the timer's sound.
 - **Not in the first version:**
@@ -31,10 +31,10 @@ Desktop is parked. This design therefore also owns the parts that phone, web and
 
 | The web on a phone | The app |
 | --- | --- |
-| ☰ menu for every place | Five tabs, one tap each |
+| ☰ menu for every place | Your three main places one tap away; the rest in a menu from the bottom bar |
 | Name in the top bar and again in the page | Name once, in the page. The top bar shows only the status and key, or the area's colour and name |
 | Popovers | Sheets from the bottom; the phone's own date picker |
-| Dock under the page while a routine runs | The same dock as a bar above the tabs, plus the lock screen and step notifications |
+| Dock under the page while a routine runs | The same dock as a bar above the bottom bar, plus the lock screen and step notifications |
 | Online only | Offline first; a word in the top bar only when sync needs you |
 | The web editor | A native editor, same documents |
 
@@ -46,8 +46,8 @@ Each one is drawn or described in [ui.html](ui.html), with its options side by s
 
 | # | Question | Options · my pick in bold |
 | --- | --- | --- |
-| 1 | Getting around | **Five tabs** · a menu like the web · four tabs + More |
-| 2 | Workspace and Settings | **The workspace square, top left, on every tab** · a Settings button on Today |
+| 1 | Getting around | **Icon bar + menu, like Linear:** Today, Activities and Notebook as icons, ⌃⌄ for every place, New in its own circle, making what belongs to the screen (an activity on Activities, a document on Notebook, a goal on Goals…) · five tabs · a menu like the web · four tabs + More. Costs a bar we draw ourselves instead of the phone's own tab bar ([ui.html §2 D](ui.html)) |
+| 2 | Workspace and Settings | **In the menu: the workspace on top, a gear for Settings** · with tabs instead: the workspace square, top left · a Settings button on Today |
 | 3 | Today | **Just the daily note** · due-today activities above the note |
 | 4 | Activity filters | **Two chips (Open, Group by)** · the web's toolbar |
 | 5 | Swiping rows | **No swipe; the status circle does it** · swipe right for Done |
@@ -103,7 +103,7 @@ You picked a native block editor (option A) for now. Here is what that means whe
 Examples: Guitar practice (Warm-up 5:00 → Scales 10:00 → Song 15:00), Deep work (counts up), Release checklist (steps with no timer).
 
 - **The count is never lost.** A timer is start and stop times saved in the data, so it keeps counting whatever happens to the phone or the app.
-- **In the app,** the running bar sits above the tabs on every screen except the activity itself: the step, the clock and Pause. Tap it for the full-screen timer.
+- **In the app,** the running bar sits above the bottom bar on every screen except the activity itself: the step, the clock and Pause. Tap it for the full-screen timer.
 - **When a step ends,** a notification plays the timer's sound (Bell, Beep or Chime), even when the phone is locked or bios is closed. Settings → **Timer alerts** turns them off on one phone. The phone you carry can ring while the laptop stays quiet.
 - **On the lock screen,** iPhone shows the step and its countdown (a Live Activity). Android shows an ongoing notification: "Scales · ends 9:50 · next: Song".
 - **Two honest limits:**
@@ -162,7 +162,7 @@ One line each. The reasons and sources are in [engineering.md](engineering.md).
 | # | Area | Default · alternatives |
 | --- | --- | --- |
 | B1 | Expo version | **SDK 57 (React Native 0.86).** Turso's React Native package doesn't build on SDK 58 yet (turso#12274, still open on 2026-12-05). The prototype also tries SDK 58 with the patch from that issue · SDK 58 + patch · wait |
-| B2 | Navigation | **expo-router native tabs, with shared detail screens so an activity opens inside whichever tab you're in** · detail screens above the tabs |
+| B2 | Navigation | **expo-router custom tabs for decision 1's icon bar (native tabs if you pick five tabs), with shared detail screens so an activity opens inside whichever tab you're in** · detail screens above the tabs |
 | B3 | Styling and parts | **Uniwind (Tailwind for React Native) + React Native Reusables**, the closest match to the web's Tailwind + shadcn · NativeWind · HeroUI Native · Tamagui |
 | B4 | Sheets and native controls | **TrueSheet and native form sheets; `@expo/ui` for the date picker** · one library for everything |
 | B5 | Editor core | **The web editor's schema, commands and typing shortcuts move into a shared `packages/editor-core` with no DOM, and run with Yjs in the phone's JavaScript.** The web keeps its view on top of the same core, so both write identical documents |

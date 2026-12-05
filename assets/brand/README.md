@@ -7,7 +7,7 @@ All files are 100×100 SVG sources. PNGs are rendered from them when an app need
 | File | Use |
 | --- | --- |
 | `mark.svg` | The mark on its own, with the faint grid (32 px and up) |
-| `mark-small.svg` | The mark below 32 px: no grid, re-centred |
+| `mark-small.svg` | The same mark below 32 px: bigger, stronger grid dots so the grid survives |
 | `favicon.svg` | Browser tab and bookmarks (also the source for `favicon.ico`, 16 and 32) |
 | `app-icon.svg` | App icon, full bleed: iOS 1024, apple-touch-icon 180, PWA 192 and 512, desktop |
 | `app-icon-ios-dark.svg`, `app-icon-ios-tinted.svg` | iOS dark and tinted icons (Expo `ios.icon.dark`, `ios.icon.tinted`) |

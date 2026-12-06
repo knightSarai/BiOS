@@ -1,9 +1,11 @@
 import { now, parseUtc } from "@knight-os/core/datetime"
+import { ConflictError } from "@knight-os/core/errors"
 import { cleanStatusNames, type StatusNames, type TypeColor } from "../domain/activity-types"
+import { sameCanonicalJson } from "../domain/canonical-json"
 import type { ActivityStatus } from "../domain/status"
 import { parseTimerConfig, type TimerConfig } from "../domain/timer"
 import { checkTypeParent, subtypeIds } from "../domain/type-tree"
-import type { ActivityTypeChanges } from "../repositories"
+import type { ActivityTypeChanges, Repos } from "../repositories"
 import { deletionKey, uuidV7 } from "../schema/helpers"
 import type { UseCaseContext } from "./context"
 import { IdTakenError, TypeHasSubtypesError } from "./errors"
@@ -125,12 +127,47 @@ export const renameActivityTypeStatus = (
     })
   })
 
-export const deleteActivityType = (ctx: UseCaseContext, input: { id: string }) =>
+// Everything deleting the type changes, binned activities included, so a confirmed delete
+// can refuse when any of it moved since the preview.
+export type ActivityTypeDeletionPlan = {
+  typeId: string
+  subtypeIds: string[]
+  untyped: { id: string; live: boolean }[]
+  unlinkedFieldIds: string[]
+}
+
+const planTypeDeletionInTx = async (repos: Repos, id: string) => {
+  const type = await repos.activityTypes.byId(id)
+  if (!type) return null
+  const [types, typed, live, links] = await Promise.all([
+    repos.activityTypes.list(),
+    repos.activities.idsByTypeIncludingDeleted(id),
+    repos.activities.idsByType(id),
+    repos.activityTypeFields.forType(id),
+  ])
+  const liveIds = new Set(live)
+  const plan: ActivityTypeDeletionPlan = {
+    typeId: id,
+    subtypeIds: subtypeIds(types, id).sort(),
+    untyped: typed.map((activityId) => ({ id: activityId, live: liveIds.has(activityId) })),
+    unlinkedFieldIds: links.map((link) => link.fieldId).sort(),
+  }
+  return { type, plan }
+}
+
+export const planActivityTypeDeletion = (ctx: UseCaseContext, input: { id: string }) =>
+  ctx.withTransaction(async (repos) => (await planTypeDeletionInTx(repos, input.id))?.plan ?? null)
+
+export const deleteActivityType = (
+  ctx: UseCaseContext,
+  input: { id: string; expectedPlan?: ActivityTypeDeletionPlan }
+) =>
   ctx.withTransaction(async (repos) => {
-    const type = await repos.activityTypes.byId(input.id)
-    if (!type) return null
-    if (subtypeIds(await repos.activityTypes.list(), input.id).length > 0) {
-      throw new TypeHasSubtypesError(type.name)
+    const planned = await planTypeDeletionInTx(repos, input.id)
+    if (!planned) return null
+    if (planned.plan.subtypeIds.length > 0) throw new TypeHasSubtypesError(planned.type.name)
+    if (input.expectedPlan && !sameCanonicalJson(input.expectedPlan, planned.plan)) {
+      throw new ConflictError("The type changed since this delete was previewed. Preview it again.")
     }
     const timestamp = parseUtc(now())
     // Its activities keep their values and lose only the type.

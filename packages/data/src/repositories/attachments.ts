@@ -55,6 +55,14 @@ export const createAttachmentsRepo = (db: DataDb, workspaceId: string) => {
         .where(and(inWorkspace, eq(attachments.ownerKey, ownerKey), documentIsLive))
         .orderBy(asc(attachments.createdAt), asc(attachments.id)),
 
+    // Every row detachAllForOwner removes, links to binned documents included.
+    forOwnerIncludingDeleted: (ownerKey: OwnerKey): Promise<AttachmentRow[]> =>
+      db
+        .select()
+        .from(attachments)
+        .where(and(inWorkspace, eq(attachments.ownerKey, ownerKey)))
+        .orderBy(asc(attachments.documentId)),
+
     attach: async (documentId: string, ownerKey: OwnerKey, createdAt: UtcDatetime) => {
       const inserted = await db
         .insert(attachments)

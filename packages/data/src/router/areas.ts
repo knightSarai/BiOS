@@ -1,8 +1,8 @@
 import { z } from "zod"
 import { colorSchema } from "../domain/areas"
+import { deleteArea } from "../use-cases/area-deletion"
 import {
   createArea,
-  deleteArea,
   ensureDefaultArea,
   getArea,
   listAreas,

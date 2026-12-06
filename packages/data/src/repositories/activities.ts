@@ -135,6 +135,25 @@ export const createActivitiesRepo = (db: DataDb, workspaceId: string) => {
       return row?.total ?? 0
     },
 
+    idsByType: async (typeId: string) =>
+      (
+        await db
+          .select({ id: activities.id })
+          .from(activities)
+          .where(and(active, eq(activities.typeId, typeId)))
+          .orderBy(asc(activities.id))
+      ).map((row) => row.id),
+
+    // Every row clearType changes, binned activities included.
+    idsByTypeIncludingDeleted: async (typeId: string) =>
+      (
+        await db
+          .select({ id: activities.id })
+          .from(activities)
+          .where(and(inWorkspace, eq(activities.typeId, typeId)))
+          .orderBy(asc(activities.id))
+      ).map((row) => row.id),
+
     insert: async (row: NewActivityRow) => {
       await db.insert(activities).values({ ...row, workspaceId })
     },

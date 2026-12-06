@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { now, parseUtc, utcPlusSeconds } from "@knight-os/core/datetime"
 import {
-  areaDeletionImpact,
+  canonicalJson,
   deleteActivity,
   deleteActivityField,
   deleteActivityType,
@@ -9,14 +9,18 @@ import {
   deleteDocument,
   deleteFolder,
   deleteGoal,
-  getFieldUsage,
   hydrateActivity,
+  planActivityFieldDeletion,
+  planActivityTypeDeletion,
+  planAreaDeletion,
   restoreActivity,
   restoreDocument,
   restoreFolder,
   restoreGoal,
   ROOT_FOLDER_ID,
-  subtypeIds,
+  type ActivityFieldDeletionPlan,
+  type ActivityTypeDeletionPlan,
+  type AreaDeletionPlan,
   type FolderRow,
 } from "@knight-os/data"
 import { atomically, type McpServerContext } from "../context"
@@ -46,7 +50,6 @@ import {
 } from "../resolvers"
 import { confirmShape, ref } from "../shapes"
 import { assertFolderChangeable, assertNotAttachedOnly, documentOut, reloadDocument } from "./notebook"
-import { countsInScope } from "./schema"
 import { goalOut } from "./workspace"
 
 const TRASH_KINDS = ["activity", "goal", "document", "folder"] as const
@@ -225,8 +228,10 @@ const fromHex = (hex: string) => {
   return Uint8Array.from(hex.match(/../g) ?? [], (pair) => parseInt(pair, 16))
 }
 
-// What a confirmation is for: the same caller, deleting the same thing with the same impact.
-// Anything that changes in between voids the token, and the caller is asked again.
+type Plan = AreaDeletionPlan | ActivityTypeDeletionPlan | ActivityFieldDeletionPlan
+
+// What a confirmation is for: the same caller, applying the same plan the user was told
+// about. Any change to what the delete would do voids the token, and the caller is asked again.
 type ConfirmationClaims = {
   actor: string
   workspaceId: string
@@ -234,22 +239,11 @@ type ConfirmationClaims = {
   targetId: string
   intoAreaId: string | null
   impact: Record<string, unknown>
-  affected: readonly string[]
+  plan: Plan
 }
 
 const claimsBytes = (claims: ConfirmationClaims, expiresAt: string) =>
-  encoder.encode(
-    JSON.stringify([
-      claims.actor,
-      claims.workspaceId,
-      claims.kind,
-      claims.targetId,
-      claims.intoAreaId,
-      claims.impact,
-      claims.affected,
-      expiresAt,
-    ])
-  )
+  encoder.encode(canonicalJson({ ...claims, expiresAt }))
 
 const issueConfirmationToken = async (key: CryptoKey, claims: ConfirmationClaims) => {
   const expiresAt = utcPlusSeconds(CONFIRMATION_TTL_SECONDS)
@@ -276,16 +270,17 @@ const isConfirmationTokenValid = async (
   return crypto.subtle.verify("HMAC", key, signature, claimsBytes(claims, expiresAt))
 }
 
-type DeletionPlan = {
+type PendingDeletion = {
   what: string
   consequence: string
   targetId: string
   intoAreaId: string | null
   impact: Record<string, unknown>
-  // Every id the delete reaches; a change to the set voids the token even when counts match.
-  affected?: readonly string[]
+  plan: Plan
   run: () => Promise<Record<string, unknown>>
 }
+
+const gone = (code: string, what: string) => new McpToolError(code, `${what} no longer exists.`)
 
 const assertCanDeleteSchema = (ctx: McpServerContext) => {
   if (!isAllAreas(ctx.scope)) {
@@ -299,7 +294,7 @@ const assertCanDeleteSchema = (ctx: McpServerContext) => {
 
 const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
 
-const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<DeletionPlan> => {
+const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<PendingDeletion> => {
   const uc = ctx.useCaseContext
   switch (input.kind) {
     case "area": {
@@ -310,17 +305,19 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
         })
       }
       const [area, into] = await Promise.all([resolveArea(ctx, input.ref), resolveArea(ctx, input.intoArea)])
-      const reach = await areaDeletionImpact(uc, { id: area.id })
-      const activities = reach.activityIds.length
-      const documents = reach.documentIds.length
-      const staying =
-        reach.folderDisposition === "stays" ? documents - reach.documentsWithActivityIds.length : 0
-      const detached = reach.attachedOnlyDocumentIds.length
+      const plan = await planAreaDeletion(uc, { id: area.id, intoAreaId: into.id })
+      const own = new Set(plan.documents.map((row) => row.id))
+      const activities = plan.activities.length
+      const documents = plan.documents.length
+      const staying = plan.documents.filter((row) => row.stays).length
+      const detached = plan.detached.filter((row) => row.live && !own.has(row.documentId)).length
+      const areaFolder = plan.areaFolder ? (plan.areaFolder.followsOwner ? "follows" : "stays") : "none"
+      const stayingReason = areaFolder === "stays" ? `${area.name}'s folder was renamed or moved, so ` : ""
       const consequences = [
         `${count(activities, "activity", "activities")} and ${count(documents - staying, "document", "documents")} will move to ${into.name}`,
         ...(staying > 0
           ? [
-              `${area.name}'s folder was renamed or moved, so ${count(staying, "document", "documents")} in it ${staying === 1 ? "stays where it is and no longer belongs" : "stay where they are and no longer belong"} to ${area.name}`,
+              `${stayingReason}${count(staying, "document", "documents")} in it ${staying === 1 ? "stays where it is and no longer belongs" : "stay where they are and no longer belong"} to ${area.name}`,
             ]
           : []),
         `${count(detached, "attached note", "attached notes")} will lose the link to ${area.name}`,
@@ -332,22 +329,16 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
         intoAreaId: into.id,
         impact: {
           activities,
-          folders: reach.folderIds.length,
-          areaFolder: reach.folderDisposition,
+          folders: plan.folderChanges.length + plan.carriedFolders.length,
+          areaFolder,
           documents,
           documentsStaying: staying,
           attachedDocuments: detached,
           into: into.name,
         },
-        affected: [
-          ...reach.activityIds.map((id) => `activity:${id}`),
-          ...reach.folderIds.map((id) => `folder:${id}`),
-          ...reach.documentIds.map((id) => `document:${id}`),
-          ...reach.attachedDocumentIds.map((id) => `attached:${id}`),
-          ...(reach.areaFolder ? [`area-folder:${JSON.stringify(reach.areaFolder)}`] : []),
-        ],
+        plan,
         run: async () => {
-          const result = await deleteArea(uc, { id: area.id, intoAreaId: into.id })
+          const result = await deleteArea(uc, { id: area.id, intoAreaId: into.id, expectedPlan: plan })
           return { deleted: area.id, name: area.name, movedActivities: result.moved, into: result.into.name }
         },
       }
@@ -356,15 +347,18 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
       assertCanDeleteSchema(ctx)
       const lookups = await loadSchemaLookups(ctx)
       const type = await resolveActivityType(ctx, input.ref, lookups)
-      const activityCount = (await countsInScope(ctx, [type])).activities.get(type.id) ?? 0
+      const plan = await planActivityTypeDeletion(uc, { id: type.id })
+      if (!plan) throw gone("ACTIVITY_TYPE_NOT_FOUND", `The ${type.name} type`)
+      const activityCount = plan.untyped.filter((row) => row.live).length
       return {
         what: `the ${type.name} type`,
         consequence: `${activityCount} ${activityCount === 1 ? "activity uses" : "activities use"} ${type.name} and will become untyped.`,
         targetId: type.id,
         intoAreaId: null,
-        impact: { activityCount, subtypes: subtypeIds(lookups.types, type.id).length },
+        impact: { activityCount, subtypes: plan.subtypeIds.length },
+        plan,
         run: async () => {
-          await deleteActivityType(uc, { id: type.id })
+          await deleteActivityType(uc, { id: type.id, expectedPlan: plan })
           return { deleted: type.id, name: type.name }
         },
       }
@@ -372,16 +366,18 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
     case "activity_field": {
       assertCanDeleteSchema(ctx)
       const field = await resolveActivityField(ctx, input.ref)
-      const usage = (await getFieldUsage(uc))[field.id]
-      const valueCount = usage?.valueCount ?? 0
+      const plan = await planActivityFieldDeletion(uc, { fieldId: field.id })
+      if (!plan) throw gone("ACTIVITY_FIELD_NOT_FOUND", `The ${field.name} field`)
+      const valueCount = plan.values.filter((row) => row.live).length
       return {
         what: `the ${field.name} field`,
         consequence: `${valueCount} stored ${field.name} values will be lost.`,
         targetId: field.id,
         intoAreaId: null,
-        impact: { valueCount, types: usage?.typeIds.length ?? 0 },
+        impact: { valueCount, types: plan.unlinkedTypes.filter((row) => row.live).length },
+        plan,
         run: async () => {
-          await deleteActivityField(uc, { fieldId: field.id })
+          await deleteActivityField(uc, { fieldId: field.id, expectedPlan: plan })
           return { deleted: field.id, name: field.name }
         },
       }
@@ -401,7 +397,7 @@ const deletePermanently = (ctx: McpServerContext, input: DeleteInput) =>
       targetId: plan.targetId,
       intoAreaId: plan.intoAreaId,
       impact: plan.impact,
-      affected: plan.affected ?? [],
+      plan: plan.plan,
     }
     const key = await confirmationKey(tctx)
     if (input.confirm && (await isConfirmationTokenValid(key, input.confirmationToken, claims))) return plan.run()

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
-import { utcPlusSeconds } from "@knight-os/core/datetime"
+import { now, parseUtc, utcPlusSeconds } from "@knight-os/core/datetime"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
@@ -11,11 +11,15 @@ import {
   createActivityType,
   createArea,
   createUseCaseContext,
+  deleteArea,
   hydrateActivities,
+  isSameOrInside,
+  indexFolders,
   loadContent,
   moveActivityToArea,
   moveFolder,
   ownerKeyOf,
+  planAreaDeletion,
   type UseCaseContext,
 } from "@knight-os/data"
 import { openDataCaller } from "@knight-os/data/testing"
@@ -1702,6 +1706,61 @@ describe("folders an area, activity or goal owns", () => {
 })
 
 describe("permanently deleting an area", () => {
+  let worlds = 0
+
+  const buildAreaWorld = async (full: Client, options: { destinationFolder?: boolean } = {}) => {
+    worlds += 1
+    const tag = String.fromCharCode(65 + Math.floor(worlds / 26), 65 + (worlds % 26))
+    const source = (await createArea(useCaseContext, { name: `Plot ${tag}`, key: `P${tag}`, color: "chart-3" })).id
+    const into = (await createArea(useCaseContext, { name: `Yard ${tag}`, key: `Y${tag}`, color: "chart-4" })).id
+    const note = async (title: string, owner?: Json) =>
+      str(at(await ok(full, "save_document", { title, ...(owner ? { owner } : {}) }), "document", "id"))
+    const folderOf = async (owner: { kind: "area" | "activity"; id: string }) => {
+      const folder = await useCaseContext.repos.folders.byOwner(ownerKeyOf(owner))
+      if (!folder) throw new Error(`Expected a folder for ${owner.kind} ${owner.id}`)
+      return folder
+    }
+    const activityWithNote = async (title: string) => {
+      const activity = str(at(await ok(full, "save_activity", { title, area: source }), "activity", "id"))
+      await note(`${title} notes`, { kind: "activity", ref: activity })
+      const folder = await folderOf({ kind: "activity", id: activity })
+      return { activity, folder: folder.id, folderName: folder.name }
+    }
+    await note(`Plot ${tag} notes`, { kind: "area", ref: source })
+    if (options.destinationFolder !== false) await note(`Yard ${tag} notes`, { kind: "area", ref: into })
+    const first = await activityWithNote(`Dig ${tag}`)
+    const second = await activityWithNote(`Sow ${tag}`)
+    const external = await note(`Loose ${tag}`)
+    await ok(full, "link_document", { action: "attach", document: external, owner: { kind: "area", ref: source } })
+    const binned = await note(`Binned ${tag}`)
+    await ok(full, "link_document", { action: "attach", document: binned, owner: { kind: "area", ref: source } })
+    await ok(full, "trash_item", { kind: "document", ref: binned, action: "delete" })
+    const spare = await note(`Spare ${tag}`)
+    await ok(full, "trash_item", { kind: "document", ref: spare, action: "delete" })
+    const shelf = str(at(await ok(full, "manage_folder", { action: "create", name: `Shelf ${tag}` }), "folder", "id"))
+    return {
+      tag,
+      source,
+      into,
+      args: { kind: "area", ref: source, intoArea: into },
+      areaFolder: (await folderOf({ kind: "area", id: source })).id,
+      intoFolder: options.destinationFolder === false ? "" : (await folderOf({ kind: "area", id: into })).id,
+      first,
+      second,
+      external,
+      binned,
+      spare,
+      shelf,
+    }
+  }
+
+  type AreaWorld = Awaited<ReturnType<typeof buildAreaWorld>>
+
+  const confirmWith = (full: Client, args: Json, confirmationToken: string) =>
+    call(full, "delete_permanently", { ...args, confirm: true, confirmationToken })
+
+  const areaLives = async (id: string) => (await useCaseContext.repos.areas.byId(id)) !== null
+
   it("binds the confirmation to the exact notes, folders and activities it reaches", async () => {
     const full = await connect()
     await createArea(useCaseContext, { name: "Scratch", key: "SCR", color: "chart-3" })
@@ -1835,6 +1894,175 @@ describe("permanently deleting an area", () => {
     })
     expect(moved.data.error).toBe("CONFIRMATION_REQUIRED")
     expect((await useCaseContext.repos.areas.list()).map((area) => area.key)).toContain("MDW")
+  })
+
+  it("voids a token when a different activity's note would stay, even though the count matches", async () => {
+    const full = await connect()
+    const world = await buildAreaWorld(full)
+    await ok(full, "manage_folder", { action: "rename", folder: world.areaFolder, name: `${world.tag} kept` })
+    await ok(full, "manage_folder", { action: "rename", folder: world.first.folder, name: "First renamed" })
+    const preview = await call(full, "delete_permanently", world.args)
+    expect(preview.data.impact).toMatchObject({ areaFolder: "stays", documentsStaying: 2 })
+
+    const firstFolder = await useCaseContext.repos.folders.byId(world.first.folder)
+    await useCaseContext.repos.folders.update(world.first.folder, {
+      name: world.first.folderName,
+      followsOwner: true,
+      updatedAt: parseUtc(now()),
+    })
+    expect(firstFolder?.followsOwner).toBe(false)
+    await ok(full, "manage_folder", { action: "rename", folder: world.second.folder, name: "Second renamed" })
+
+    const stale = await confirmWith(full, world.args, str(preview.data.confirmationToken))
+    expect(stale.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(stale.data.impact).toMatchObject({ areaFolder: "stays", documentsStaying: 2 })
+    expect(await areaLives(world.source)).toBe(true)
+  })
+
+  it("voids a token when the destination folder moves or gets created after the preview", async () => {
+    const full = await connect()
+    const world = await buildAreaWorld(full)
+    const preview = await call(full, "delete_permanently", world.args)
+    await moveFolder(useCaseContext, { folderId: world.intoFolder, parentId: world.shelf })
+    const moved = await confirmWith(full, world.args, str(preview.data.confirmationToken))
+    expect(moved.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(await areaLives(world.source)).toBe(true)
+
+    const fresh = await buildAreaWorld(full, { destinationFolder: false })
+    const beforeCreated = await call(full, "delete_permanently", fresh.args)
+    await ok(full, "save_document", { title: "Yard plan", owner: { kind: "area", ref: fresh.into } })
+    const created = await confirmWith(full, fresh.args, str(beforeCreated.data.confirmationToken))
+    expect(created.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(await areaLives(fresh.source)).toBe(true)
+  })
+
+  it("voids a token when a note is attached after the preview and then binned", async () => {
+    const full = await connect()
+    const world = await buildAreaWorld(full)
+    const preview = await call(full, "delete_permanently", world.args)
+    const late = str(at(await ok(full, "save_document", { title: `Late ${world.tag}` }), "document", "id"))
+    await ok(full, "link_document", { action: "attach", document: late, owner: { kind: "area", ref: world.source } })
+    await ok(full, "trash_item", { kind: "document", ref: late, action: "delete" })
+
+    const stale = await confirmWith(full, world.args, str(preview.data.confirmationToken))
+    expect(stale.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(stale.data.impact).toEqual(preview.data.impact)
+    expect(await areaLives(world.source)).toBe(true)
+    const areaKey = ownerKeyOf({ kind: "area", id: world.source })
+    expect((await useCaseContext.repos.attachments.forOwnerIncludingDeleted(areaKey)).map((row) => row.documentId)).toContain(late)
+  })
+
+  const changes: [string, (full: Client, world: AreaWorld) => Promise<unknown>][] = [
+    ["rename the area folder", (full, world) =>
+      ok(full, "manage_folder", { action: "rename", folder: world.areaFolder, name: `${world.tag} renamed` })],
+    ["move the area folder", (_full, world) =>
+      moveFolder(useCaseContext, { folderId: world.areaFolder, parentId: world.shelf })],
+    ["rename an activity folder", (full, world) =>
+      ok(full, "manage_folder", { action: "rename", folder: world.first.folder, name: "Dig renamed" })],
+    ["move an activity folder", (_full, world) =>
+      moveFolder(useCaseContext, { folderId: world.first.folder, parentId: world.shelf })],
+    ["move the destination folder", (_full, world) =>
+      moveFolder(useCaseContext, { folderId: world.intoFolder, parentId: world.shelf })],
+    ["attach a note", async (full, world) => {
+      const note = str(at(await ok(full, "save_document", { title: `Extra ${world.tag}` }), "document", "id"))
+      await ok(full, "link_document", { action: "attach", document: note, owner: { kind: "area", ref: world.source } })
+    }],
+    ["detach a note", (full, world) =>
+      ok(full, "link_document", { action: "detach", document: world.external, owner: { kind: "area", ref: world.source } })],
+    ["attach a binned note", (_full, world) =>
+      useCaseContext.repos.attachments.attach(world.spare, ownerKeyOf({ kind: "area", id: world.source }), parseUtc(now()))],
+    ["detach a binned note", (_full, world) =>
+      useCaseContext.repos.attachments.detach(world.binned, ownerKeyOf({ kind: "area", id: world.source }))],
+    ["add an activity", (full, world) => ok(full, "save_activity", { title: `New ${world.tag}`, area: world.source })],
+    ["remove an activity", (full, world) =>
+      ok(full, "trash_item", { kind: "activity", ref: world.first.activity, action: "delete" })],
+  ]
+
+  it.each(changes)("voids a token when someone does this between preview and confirm: %s", async (_label, change) => {
+    const full = await connect()
+    const world = await buildAreaWorld(full)
+    const preview = await call(full, "delete_permanently", world.args)
+    expect(preview.data.error).toBe("CONFIRMATION_REQUIRED")
+    await change(full, world)
+    const stale = await confirmWith(full, world.args, str(preview.data.confirmationToken))
+    expect(stale.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(await areaLives(world.source)).toBe(true)
+  })
+
+  it("accepts a token for an unchanged area and leaves things where the plan said", async () => {
+    const full = await connect()
+    const world = await buildAreaWorld(full)
+    const preview = await call(full, "delete_permanently", world.args)
+    const plan = await planAreaDeletion(useCaseContext, { id: world.source, intoAreaId: world.into })
+    expect(plan.detached).toContainEqual({ documentId: world.binned, live: false })
+    expect(plan.folderChanges.filter((folder) => folder.change === "follow")).toHaveLength(2)
+
+    await ok(full, "delete_permanently", { ...world.args, confirm: true, confirmationToken: str(preview.data.confirmationToken) })
+
+    const { repos } = useCaseContext
+    expect(await areaLives(world.source)).toBe(false)
+    for (const planned of plan.activities) {
+      expect(await repos.activities.byId(planned.id)).toMatchObject({ areaId: world.into, number: planned.toNumber })
+    }
+    const placed = indexFolders(await repos.folders.list())
+    for (const folder of plan.folderChanges.filter((change) => change.change === "follow")) {
+      expect(placed.get(folder.id)).toMatchObject({ name: folder.toName, parentId: folder.toParentId })
+    }
+    expect(plan.destination?.folderId).toBe(world.intoFolder)
+    for (const planned of plan.documents) {
+      const document = await repos.documents.byId(planned.id)
+      expect(isSameOrInside(document!.folderId, world.intoFolder, placed), planned.id).toBe(!planned.stays)
+    }
+    expect(await repos.attachments.forOwnerIncludingDeleted(ownerKeyOf({ kind: "area", id: world.source }))).toEqual([])
+  })
+
+  it("refuses a delete whose agreed plan no longer matches, changing nothing", async () => {
+    const full = await connect()
+    const world = await buildAreaWorld(full)
+    const plan = await planAreaDeletion(useCaseContext, { id: world.source, intoAreaId: world.into })
+    await moveFolder(useCaseContext, { folderId: world.intoFolder, parentId: world.shelf })
+    await expect(
+      deleteArea(useCaseContext, { id: world.source, intoAreaId: world.into, expectedPlan: plan })
+    ).rejects.toMatchObject({ name: "ConflictError" })
+    expect(await areaLives(world.source)).toBe(true)
+    expect((await useCaseContext.repos.activities.byId(world.first.activity))?.areaId).toBe(world.source)
+  })
+
+  it("voids a type or field token when a different activity would lose it, even though the count matches", async () => {
+    const full = await connect()
+    await ok(full, "save_activity_type", { name: "Chore" })
+    await ok(full, "save_activity_field", { name: "Effort", kind: "number", linkTypes: ["Chore"] })
+    const sweep = str(at(await ok(full, "save_activity", { title: "Sweep", area: "Work", type: "Chore", fields: { Effort: 2 } }), "activity", "id"))
+    const mop = str(at(await ok(full, "save_activity", { title: "Mop", area: "Work", type: "Chore" }), "activity", "id"))
+
+    const field = await call(full, "delete_permanently", { kind: "activity_field", ref: "Effort" })
+    expect(field.data.impact).toEqual({ valueCount: 1, types: 1 })
+    await ok(full, "save_activity", { id: sweep, fields: { Effort: null } })
+    await ok(full, "save_activity", { id: mop, fields: { Effort: 3 } })
+    const staleField = await call(full, "delete_permanently", {
+      kind: "activity_field",
+      ref: "Effort",
+      confirm: true,
+      confirmationToken: str(field.data.confirmationToken),
+    })
+    expect(staleField.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(staleField.data.impact).toEqual(field.data.impact)
+
+    await ok(full, "save_activity", { id: mop, type: null })
+    const type = await call(full, "delete_permanently", { kind: "activity_type", ref: "Chore" })
+    expect(type.data.impact).toMatchObject({ activityCount: 1 })
+    await ok(full, "save_activity", { id: sweep, type: null })
+    await ok(full, "save_activity", { id: mop, type: "Chore" })
+    const staleType = await call(full, "delete_permanently", {
+      kind: "activity_type",
+      ref: "Chore",
+      confirm: true,
+      confirmationToken: str(type.data.confirmationToken),
+    })
+    expect(staleType.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(staleType.data.impact).toEqual(type.data.impact)
+    expect((await useCaseContext.repos.activityTypes.list()).map((row) => row.name)).toContain("Chore")
+    expect((await useCaseContext.repos.activityFields.list()).map((row) => row.name)).toContain("Effort")
   })
 
   it("refuses to confirm without a signing secret, and a token signed with another secret", async () => {

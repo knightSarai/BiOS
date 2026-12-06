@@ -1,6 +1,7 @@
 packages:
   - 'packages/*'
   - 'apps/*'
+  - 'scripts/*'
 catalogMode: prefer
 allowBuilds:
   better-sqlite3: true
@@ -17,7 +18,9 @@ catalog:
   '@knight-os/data': workspace:*
   '@knight-os/drawing': workspace:*
   '@knight-os/editor-core': workspace:*
+  '@knight-os/mcp': workspace:*
   '@knight-os/server': workspace:*
+  '@modelcontextprotocol/sdk': ^1.32.2
   '@rolldown/plugin-babel': ^0.2.4
   '@tailwindcss/vite': ^4.3.3
   '@tanstack/devtools-vite': ^0.8.5
@@ -44,6 +47,7 @@ catalog:
   '@types/react-dom': ^19.3.0
   '@vitejs/plugin-react': ^6.1.2
   babel-plugin-react-compiler: ^1.0.0
+  '@better-auth/api-key': ^1.7.12
   better-auth: ^1.7.12
   better-sqlite3: ^13.0.3
   class-variance-authority: ^0.7.1

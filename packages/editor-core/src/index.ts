@@ -12,6 +12,14 @@ export {
 } from "./document-content"
 export { isSafeHref, normalizeHref } from "./links"
 export {
+  parseMarkdownToBlocks,
+  serializeBodyToMarkdown,
+  serializeYDocToMarkdown,
+  type MarkdownParseOptions,
+  type MarkdownSerializeOptions,
+  type MentionTargetKind,
+} from "./markdown"
+export {
   contentOf,
   deriveContentFromYDoc,
   excerptOf,
@@ -23,11 +31,22 @@ export {
   type MentionKey,
 } from "./mention-index"
 export {
+  ContentPatchError,
+  patchYDocBody,
+  replaceYDocBody,
+  RichContentDeletionError,
+  UnsupportedSchemaVersionError,
+  type ContentPatchOp,
+  type EditYDocOptions,
+  type RichBlockRef,
+} from "./patch"
+export {
   coreMarks,
   coreMarkSpecs,
   coreNodes,
   coreNodeSpecs,
   coreSchema,
+  imageWidthOf,
   SCHEMA_VERSION,
   type CoreMarkName,
   type CoreNodeName,

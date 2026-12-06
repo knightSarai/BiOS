@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -293,7 +293,10 @@ describe("createBetterSqliteLibsqlClient", () => {
     const applied = await client.execute(
       `select count(*) as n from ${AUTH_MIGRATIONS_TABLE}`
     )
-    expect(applied.rows[0]?.n).toBe(1)
+    const journal: { entries: unknown[] } = JSON.parse(
+      readFileSync(new URL("./migrations/meta/_journal.json", import.meta.url), "utf8")
+    )
+    expect(applied.rows[0]?.n).toBe(journal.entries.length)
   })
 })
 

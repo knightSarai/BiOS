@@ -9,6 +9,7 @@ export function Form({ onSubmit, id, className, children }: FormProps) {
   return (
     <form
       id={id}
+      method="post"
       noValidate
       className={className}
       onSubmit={(e) => {

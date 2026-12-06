@@ -155,3 +155,10 @@ export const subtreeFolderIds = <F extends TreeFolder>(
   }
   return ids
 }
+
+// The app keeps system folders in place, and an owned folder moves and goes with its owner,
+// so moving or deleting a folder that holds one would carry it off too.
+export const keptFolderInside = <F extends TreeFolder>(rootId: string, folders: readonly F[]) => {
+  const inside = new Set(subtreeFolderIds(rootId, folders).slice(1))
+  return folders.find((folder) => inside.has(folder.id) && (!isMovableFolder(folder) || folder.ownerKey !== null)) ?? null
+}

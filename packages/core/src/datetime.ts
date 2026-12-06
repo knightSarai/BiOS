@@ -62,6 +62,51 @@ export const parseUtc = (value: string | Date): UtcDatetime => {
   return date.toISOString() as UtcDatetime
 }
 
+const ISO_INSTANT_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/i
+
+const MAX_OFFSET_MINUTES = 14 * 60
+
+// RFC 3339 timestamps with Z or a numeric offset (+10:00, -05:00), normalised to UTC.
+// Fractions beyond milliseconds are truncated.
+export const parseIsoInstant = (value: string): UtcDatetime => {
+  const match = ISO_INSTANT_PATTERN.exec(value.trim())
+  if (!match) throw new TypeError(`Invalid ISO instant: ${value}`)
+  const [, year, month, day, hour, minute, second, fraction, , sign, offsetHour, offsetMinute] =
+    match
+  const y = Number(year)
+  const mo = Number(month)
+  const d = Number(day)
+  const h = Number(hour)
+  const mi = Number(minute)
+  const s = Number(second)
+  const ms = fraction ? Number(fraction.slice(0, 3).padEnd(3, "0")) : 0
+  // Date.UTC reads years 0-99 as 1900-1999; setUTCFullYear takes them as written.
+  const wallClock = new Date(0)
+  wallClock.setUTCFullYear(y, mo - 1, d)
+  wallClock.setUTCHours(h, mi, s, ms)
+  if (
+    wallClock.getUTCFullYear() !== y ||
+    wallClock.getUTCMonth() !== mo - 1 ||
+    wallClock.getUTCDate() !== d ||
+    wallClock.getUTCHours() !== h ||
+    wallClock.getUTCMinutes() !== mi ||
+    wallClock.getUTCSeconds() !== s
+  ) {
+    throw new TypeError(`Invalid ISO instant: ${value}`)
+  }
+  const offsetMinutes =
+    sign === undefined
+      ? 0
+      : (sign === "-" ? -1 : 1) * (Number(offsetHour) * 60 + Number(offsetMinute))
+  if (Number(offsetMinute ?? 0) > 59 || Math.abs(offsetMinutes) > MAX_OFFSET_MINUTES) {
+    throw new TypeError(`Invalid ISO instant offset: ${value}`)
+  }
+  return parseUtc(
+    dayjs.utc(wallClock).subtract(offsetMinutes, "minute").toDate()
+  )
+}
+
 export const now = (): Date => dayjs.utc().toDate()
 
 export const utcPlusSeconds = (seconds: number) =>
@@ -106,7 +151,7 @@ export const toLocalDate = (instant: ConfigType, timezone: string): string =>
 const offsetMinutesAt = (instant: number, timezone: string) =>
   dayjs.utc(instant).tz(timezone).utcOffset()
 
-// A wall-clock time in a timezone, as the instant it names. A time the clocks skip reads an
+// A wall-clock time (HH:mm or HH:mm:ss) in a timezone, as the instant it names. A time the clocks skip reads an
 // hour later; one they repeat reads as its standard-time occurrence. dayjs.tz guesses the
 // offset from the system's current one, which makes repeated times depend on today's date,
 // so the offsets either side of the day are tried instead.
@@ -115,7 +160,8 @@ export const localDateTimeToUtc = (
   time: string,
   timezone: string,
 ): UtcDatetime => {
-  const wallClock = dayjs.utc(`${date} ${time}`, "YYYY-MM-DD HH:mm").valueOf()
+  const format = time.length > 5 ? "YYYY-MM-DD HH:mm:ss" : "YYYY-MM-DD HH:mm"
+  const wallClock = dayjs.utc(`${date} ${time}`, format).valueOf()
   const day = 24 * 60 * 60 * 1000
   const offsets = [
     ...new Set(

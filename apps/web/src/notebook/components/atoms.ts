@@ -6,7 +6,7 @@ type NotebookItemRef = { kind: "folder" | "document"; id: string }
 type NotebookItemTarget = NotebookItemRef & {
   title: string
   anchor: Element | null
-  movable?: boolean
+  system?: boolean
 }
 
 // Storage can be missing or throw (private windows, blocked site data); the tree then just starts collapsed.

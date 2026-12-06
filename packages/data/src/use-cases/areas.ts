@@ -1,20 +1,10 @@
 import { now, parseUtc } from "@knight-os/core/datetime"
-import { BadRequestError, NotFoundError } from "@knight-os/core/errors"
-import {
-  AREA_KEY_PATTERN,
-  DEFAULT_AREA_ID,
-  defaultAreaKey,
-  isDefaultArea,
-  type AreaColor,
-} from "../domain/areas"
-import { ownerKeyOf } from "../domain/owners"
-import { keyBetween } from "../domain/sort-keys"
-import { subtreeFolderIds } from "../domain/tree"
-import type { AreaChanges, Repos } from "../repositories"
+import { BadRequestError } from "@knight-os/core/errors"
+import { AREA_KEY_PATTERN, DEFAULT_AREA_ID, defaultAreaKey, type AreaColor } from "../domain/areas"
+import type { AreaChanges } from "../repositories"
 import { deletionKey, uuidV7 } from "../schema/helpers"
-import { moveAllToAreaInTx } from "./activities"
 import type { UseCaseContext } from "./context"
-import { ensureEntityFolderInTx, syncEntityFolderInTx } from "./entity-folders"
+import { syncEntityFolderInTx } from "./entity-folders"
 import { AreaKeyTakenError, IdTakenError } from "./errors"
 
 const DEFAULT_AREA_NAME = "General"
@@ -106,70 +96,3 @@ export const updateArea = (
     return area
   })
 }
-
-const isEmptyFolder = async (repos: Repos, folderId: string) => {
-  const [children, documents] = await Promise.all([
-    repos.folders.children(folderId),
-    repos.documents.inFolder(folderId),
-  ])
-  return children.length === 0 && documents.length === 0
-}
-
-// Activities and the area's own documents go to the other area; documents only attached
-// to it stay where they are. A folder the user moved or renamed stays where they put it,
-// so nothing written is lost. The derived folder ids are released so the area's id is free.
-export const deleteArea = (ctx: UseCaseContext, input: { id: string; intoAreaId: string }) =>
-  ctx.withTransaction(async (repos) => {
-    if (input.id === input.intoAreaId) throw new BadRequestError("Pick another area to move to.")
-    if (isDefaultArea(input.id)) throw new BadRequestError("The first area can't be deleted.")
-    const [area, into] = await Promise.all([
-      repos.areas.byId(input.id),
-      repos.areas.byId(input.intoAreaId),
-    ])
-    if (!area || !into) throw new NotFoundError("That area no longer exists.")
-
-    const ownerKey = ownerKeyOf({ kind: "area", id: input.id })
-    const areaFolder = await repos.folders.byOwner(ownerKey)
-    const intoFolder = areaFolder
-      ? await ensureEntityFolderInTx(repos, { kind: "area", id: input.intoAreaId })
-      : null
-    if (
-      areaFolder &&
-      intoFolder &&
-      subtreeFolderIds(areaFolder.id, await repos.folders.list()).includes(intoFolder.id)
-    ) {
-      throw new BadRequestError(
-        `${into.name}'s folder is inside ${area.name}'s folder. Move it out in the Notebook first.`
-      )
-    }
-
-    const moved = await moveAllToAreaInTx(repos, input.id, input.intoAreaId)
-    const timestamp = parseUtc(now())
-
-    if (areaFolder && intoFolder) {
-      for (const child of await repos.folders.children(areaFolder.id)) {
-        if (child.role !== "area-activities") continue
-        if (await isEmptyFolder(repos, child.id)) {
-          await repos.deletions.mark(deletionKey("folder", child.id), timestamp)
-        } else {
-          await repos.folders.release(child.id, timestamp)
-        }
-      }
-      if (await isEmptyFolder(repos, areaFolder.id)) {
-        await repos.deletions.mark(deletionKey("folder", areaFolder.id), timestamp)
-      } else {
-        const releasedId = await repos.folders.release(areaFolder.id, timestamp)
-        if (releasedId !== null && areaFolder.followsOwner) {
-          await repos.folders.update(releasedId, {
-            parentId: intoFolder.id,
-            sortKey: keyBetween(await repos.folders.lastSortKey(intoFolder.id), null),
-            updatedAt: timestamp,
-          })
-        }
-      }
-    }
-
-    await repos.attachments.detachAllForOwner(ownerKey)
-    await repos.deletions.mark(deletionKey("area", input.id), timestamp, input.intoAreaId)
-    return { moved: moved.length, into }
-  })

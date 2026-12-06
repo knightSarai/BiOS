@@ -66,6 +66,14 @@ export const createActivityFieldValuesRepo = (db: DataDb, workspaceId: string) =
         .where(and(inWorkspace, ofLiveActivity, eq(activityFieldValues.fieldId, fieldId)))
         .orderBy(asc(activityFieldValues.activityId)),
 
+    // Every row deleteForField removes, values of binned activities included.
+    listForFieldIncludingDeleted: (fieldId: string) =>
+      db
+        .select()
+        .from(activityFieldValues)
+        .where(and(inWorkspace, eq(activityFieldValues.fieldId, fieldId)))
+        .orderBy(asc(activityFieldValues.activityId)),
+
     countByField: () =>
       db
         .select({ fieldId: activityFieldValues.fieldId, valueCount: count() })

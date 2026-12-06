@@ -1,0 +1,30 @@
+{
+  "name": "@knight-os/mcp-eval",
+  "private": true,
+  "type": "module",
+  "description": "Local scenario harness for evaluating agents against the bios MCP endpoint",
+  "scripts": {
+    "seed": "tsx seed-eval-workspace.ts",
+    "summarize": "tsx summarize-telemetry.ts",
+    "lint": "eslint . --quiet",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@knight-os/auth": "workspace:*",
+    "@knight-os/core": "workspace:*",
+    "@knight-os/data": "workspace:*",
+    "@knight-os/drawing": "workspace:*",
+    "@knight-os/mcp": "workspace:*",
+    "@knight-os/server": "workspace:*",
+    "@modelcontextprotocol/sdk": "catalog:",
+    "yjs": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "@typescript/native": "catalog:",
+    "eslint": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:",
+    "typescript-eslint": "catalog:"
+  }
+}

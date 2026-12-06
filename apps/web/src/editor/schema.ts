@@ -1,4 +1,4 @@
-import { coreMarkSpecs, coreNodeSpecs } from "@knight-os/editor-core"
+import { coreMarkSpecs, coreNodeSpecs, imageWidthOf } from "@knight-os/editor-core"
 import {
   Schema,
   type DOMOutputSpec,
@@ -155,12 +155,11 @@ const schema = new Schema({
           tag: "figure[data-file-image]",
           getAttrs: (dom: HTMLElement | string) => {
             if (typeof dom === "string") return false
-            const width = Number(dom.getAttribute("data-display-width"))
             return {
               ...idFromDom(dom),
               fileId: dom.getAttribute("data-file-id"),
               caption: dom.getAttribute("data-caption") ?? "",
-              displayWidth: Number.isFinite(width) && width > 0 ? width : null,
+              displayWidth: imageWidthOf(dom.getAttribute("data-display-width")),
             }
           },
         },

@@ -5,6 +5,16 @@ const SCHEMA_VERSION = 2
 
 const blockId = { id: { default: null as string | null } }
 
+const MAX_IMAGE_WIDTH = 4096
+
+// Every reader of a stored width (markdown, pasted HTML) goes through this, so a width one
+// accepts the others accept too.
+const imageWidthOf = (value: string | null | undefined) => {
+  if (value === null || value === undefined || !/^\d{1,4}$/.test(value)) return null
+  const width = Number(value)
+  return width > 0 && width <= MAX_IMAGE_WIDTH ? width : null
+}
+
 const coreNodeSpecs = {
   doc: { content: "title block+" },
   title: {
@@ -167,6 +177,7 @@ export {
   coreNodes,
   coreNodeSpecs,
   coreSchema,
+  imageWidthOf,
   SCHEMA_VERSION,
 }
 export type { CoreMarkName, CoreNodeName }

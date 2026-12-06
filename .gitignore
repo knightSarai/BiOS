@@ -52,6 +52,9 @@ data/workspaces/
 # Local blob store uploads
 data/blobs/
 
+# Local MCP eval databases, keys and telemetry
+.mcp-eval/
+
 # Playwright output
 /apps/web/playwright-report/
 /apps/web/test-results/

@@ -1,3 +1,4 @@
+import { apiKey } from "@better-auth/api-key"
 import { betterAuth, type BetterAuthOptions } from "better-auth"
 import { drizzleAdapter } from "better-auth/adapters/drizzle"
 import { APIError } from "better-auth/api"
@@ -17,9 +18,20 @@ const assertValidWorkspaceSlug = (slug: string | undefined) => {
   }
 }
 
+// MCP keys are minted and revoked server-side only; a session must not mint a bearer key that
+// outlives it.
+const apiKeyHttpPaths = [
+  "/api-key/create",
+  "/api-key/update",
+  "/api-key/list",
+  "/api-key/get",
+  "/api-key/delete",
+]
+
 export const buildAuthOptions = (database: DB) =>
   ({
     baseURL: getAppBaseUrl(),
+    disabledPaths: apiKeyHttpPaths,
     database: drizzleAdapter(database, {
       provider: "sqlite",
       usePlural: true,
@@ -35,6 +47,11 @@ export const buildAuthOptions = (database: DB) =>
     },
     plugins: [
       admin(),
+      apiKey({
+        defaultPrefix: "bios_",
+        enableMetadata: true,
+        rateLimit: { enabled: false },
+      }),
       organization({
         ac,
         roles,

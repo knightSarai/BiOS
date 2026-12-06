@@ -18,6 +18,7 @@ import { Route as AuthenticatedWorkspaceRouteRouteImport } from './routes/_authe
 import { Route as AuthenticatedAdminRouteRouteImport } from './routes/_authenticated/admin/route'
 import { Route as AuthenticatedNoWorkspaceRouteImport } from './routes/_authenticated/no-workspace'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
+import { Route as ApiMcpRouteImport } from './routes/api/mcp'
 import { Route as AuthenticatedWorkspaceAppRouteRouteImport } from './routes/_authenticated/$workspace/_app/route'
 import { Route as AuthenticatedWorkspaceSettingsRouteRouteImport } from './routes/_authenticated/$workspace/settings/route'
 import { Route as AuthenticatedAdminIndexRouteImport } from './routes/_authenticated/admin/index'
@@ -102,6 +103,11 @@ const AuthenticatedNoWorkspaceRoute =
 const ApiHealthRoute = ApiHealthRouteImport.update({
   id: '/api/health',
   path: '/api/health',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiMcpRoute = ApiMcpRouteImport.update({
+  id: '/api/mcp',
+  path: '/api/mcp',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AuthenticatedWorkspaceAppRouteRoute =
@@ -341,6 +347,7 @@ export interface FileRoutesByFullPath {
   '/admin': typeof AuthenticatedAdminRouteRouteWithChildren
   '/no-workspace': typeof AuthenticatedNoWorkspaceRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/mcp': typeof ApiMcpRoute
   '/$workspace/settings': typeof AuthenticatedWorkspaceSettingsRouteRouteWithChildren
   '/admin/users': typeof AuthenticatedAdminUsersRouteRouteWithChildren
   '/admin/workspaces': typeof AuthenticatedAdminWorkspacesRouteRouteWithChildren
@@ -388,6 +395,7 @@ export interface FileRoutesByTo {
   '/$workspace': typeof AuthenticatedWorkspaceAppIndexRoute
   '/no-workspace': typeof AuthenticatedNoWorkspaceRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/mcp': typeof ApiMcpRoute
   '/admin/$': typeof AuthenticatedAdminSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/data/$': typeof ApiDataSplatRoute
@@ -428,6 +436,7 @@ export interface FileRoutesById {
   '/_authenticated/admin': typeof AuthenticatedAdminRouteRouteWithChildren
   '/_authenticated/no-workspace': typeof AuthenticatedNoWorkspaceRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/mcp': typeof ApiMcpRoute
   '/_authenticated/$workspace/_app': typeof AuthenticatedWorkspaceAppRouteRouteWithChildren
   '/_authenticated/$workspace/settings': typeof AuthenticatedWorkspaceSettingsRouteRouteWithChildren
   '/_authenticated/admin/users': typeof AuthenticatedAdminUsersRouteRouteWithChildren
@@ -479,6 +488,7 @@ export interface FileRouteTypes {
     | '/admin'
     | '/no-workspace'
     | '/api/health'
+    | '/api/mcp'
     | '/$workspace/settings'
     | '/admin/users'
     | '/admin/workspaces'
@@ -526,6 +536,7 @@ export interface FileRouteTypes {
     | '/$workspace'
     | '/no-workspace'
     | '/api/health'
+    | '/api/mcp'
     | '/admin/$'
     | '/api/auth/$'
     | '/api/data/$'
@@ -565,6 +576,7 @@ export interface FileRouteTypes {
     | '/_authenticated/admin'
     | '/_authenticated/no-workspace'
     | '/api/health'
+    | '/api/mcp'
     | '/_authenticated/$workspace/_app'
     | '/_authenticated/$workspace/settings'
     | '/_authenticated/admin/users'
@@ -613,6 +625,7 @@ export interface RootRouteChildren {
   ResetPasswordRoute: typeof ResetPasswordRoute
   SignInRoute: typeof SignInRoute
   ApiHealthRoute: typeof ApiHealthRoute
+  ApiMcpRoute: typeof ApiMcpRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiDataSplatRoute: typeof ApiDataSplatRoute
   ApiFilesGcRoute: typeof ApiFilesGcRoute
@@ -682,6 +695,13 @@ declare module '@tanstack/react-router' {
       path: '/api/health'
       fullPath: '/api/health'
       preLoaderRoute: typeof ApiHealthRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/mcp': {
+      id: '/api/mcp'
+      path: '/api/mcp'
+      fullPath: '/api/mcp'
+      preLoaderRoute: typeof ApiMcpRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/_authenticated/$workspace/_app': {
@@ -1225,6 +1245,7 @@ const rootRouteChildren: RootRouteChildren = {
   ResetPasswordRoute: ResetPasswordRoute,
   SignInRoute: SignInRoute,
   ApiHealthRoute: ApiHealthRoute,
+  ApiMcpRoute: ApiMcpRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiDataSplatRoute: ApiDataSplatRoute,
   ApiFilesGcRoute: ApiFilesGcRoute,

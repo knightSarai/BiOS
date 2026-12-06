@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm"
+import { and, eq, inArray } from "drizzle-orm"
 import type { UtcDatetime } from "@knight-os/core/datetime"
 import type { DataDb } from "../db/types"
 import { deletions } from "../schema/deletions"
@@ -32,6 +32,15 @@ export const createDeletionsRepo = (db: DataDb, workspaceId: string) => {
         .where(scoped(ownerKey))
         .limit(1)
       return row !== undefined
+    },
+
+    markedAmong: async (ownerKeys: string[]) => {
+      if (ownerKeys.length === 0) return new Set<string>()
+      const rows = await db
+        .select({ ownerKey: deletions.ownerKey })
+        .from(deletions)
+        .where(and(inArray(deletions.ownerKey, ownerKeys), eq(deletions.workspaceId, workspaceId)))
+      return new Set(rows.map((row) => row.ownerKey))
     },
   }
 }

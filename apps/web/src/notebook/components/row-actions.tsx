@@ -46,9 +46,11 @@ type RowActionHandlers = {
   remove: () => void
 }
 
+// System folders are kept by the app: they can hold new items but are never renamed,
+// moved or deleted.
 const folderActions = (
   on: RowActionHandlers,
-  options: { movable: boolean }
+  options: { system: boolean }
 ): RowAction[] => [
   {
     key: "new-document",
@@ -62,32 +64,39 @@ const folderActions = (
     icon: FolderPlus,
     onSelect: on.newFolder,
   },
-  {
-    key: "rename",
-    label: "Rename",
-    icon: Pencil,
-    shortcut: "F2",
-    separatorBefore: true,
-    onSelect: on.rename,
-  },
-  ...(options.movable
-    ? [{ key: "move", label: "Move to", icon: FolderInput, onSelect: on.move }]
-    : []),
+  ...(options.system
+    ? []
+    : [
+        {
+          key: "rename",
+          label: "Rename",
+          icon: Pencil,
+          shortcut: "F2",
+          separatorBefore: true,
+          onSelect: on.rename,
+        },
+        { key: "move", label: "Move to", icon: FolderInput, onSelect: on.move },
+      ]),
   {
     key: "copy-link",
     label: "Copy link",
     icon: Link2,
     offlineSafe: true,
+    separatorBefore: options.system,
     onSelect: on.copyLink,
   },
-  {
-    key: "delete",
-    label: "Delete",
-    icon: Trash2,
-    destructive: true,
-    separatorBefore: true,
-    onSelect: on.remove,
-  },
+  ...(options.system
+    ? []
+    : [
+        {
+          key: "delete",
+          label: "Delete",
+          icon: Trash2,
+          destructive: true,
+          separatorBefore: true,
+          onSelect: on.remove,
+        },
+      ]),
 ]
 
 const documentActions = (on: RowActionHandlers): RowAction[] => [

@@ -22,6 +22,7 @@ import {
   parseCivilDate,
   oneMillisecondAfter,
   oneMillisecondBefore,
+  parseIsoInstant,
   parseUtc,
   sameInstant,
   secondsBetween,
@@ -338,7 +339,50 @@ describe("toLocalDate", () => {
   })
 })
 
+describe("parseIsoInstant", () => {
+  it("normalises Z and numeric offsets to UTC", () => {
+    expect(parseIsoInstant("2026-12-06T09:30:00Z")).toBe("2026-12-06T09:30:00.000Z")
+    expect(parseIsoInstant("2026-12-06T09:30:00+10:00")).toBe("2026-12-05T23:30:00.000Z")
+    expect(parseIsoInstant("2026-12-06T21:30:00-05:00")).toBe("2026-12-07T02:30:00.000Z")
+    expect(parseIsoInstant("2026-12-06T09:30:00+05:45")).toBe("2026-12-06T03:45:00.000Z")
+    expect(parseIsoInstant("2026-12-06t09:30:00z")).toBe("2026-12-06T09:30:00.000Z")
+  })
+
+  it("reads years 0-99 as written, not as 19xx", () => {
+    expect(parseIsoInstant("0050-03-01T12:00:00Z")).toBe("0050-03-01T12:00:00.000Z")
+    expect(parseIsoInstant("0000-01-01T00:00:00Z")).toBe("0000-01-01T00:00:00.000Z")
+    expect(parseIsoInstant("0099-12-31T23:30:00-01:00")).toBe("0100-01-01T00:30:00.000Z")
+  })
+
+  it("keeps milliseconds and truncates finer fractions", () => {
+    expect(parseIsoInstant("2026-12-06T09:30:00.5+01:00")).toBe("2026-12-06T08:30:00.500Z")
+    expect(parseIsoInstant("2026-12-06T09:30:00.123456Z")).toBe("2026-12-06T09:30:00.123Z")
+  })
+
+  it("rejects impossible dates, times and offsets", () => {
+    for (const value of [
+      "2026-02-30T09:30:00Z",
+      "2026-12-06T24:00:00Z",
+      "2026-12-06T09:60:00Z",
+      "2026-12-06T09:30:00+15:00",
+      "2026-12-06T09:30:00+10:60",
+      "2026-12-06T09:30:00",
+      "2026-12-06T09:30Z",
+      "2026-12-06 09:30:00Z",
+      "yesterday",
+    ]) {
+      expect(() => parseIsoInstant(value), value).toThrow(TypeError)
+    }
+  })
+})
+
 describe("localDateTimeToUtc / toLocalTime", () => {
+  it("accepts seconds on the wall-clock time", () => {
+    expect(localDateTimeToUtc("2026-01-15", "18:30:15", "Australia/Sydney")).toBe(
+      "2026-01-15T07:30:15.000Z",
+    )
+  })
+
   it("reads a wall-clock time in the workspace timezone", () => {
     expect(localDateTimeToUtc("2026-01-15", "18:30", "Australia/Sydney")).toBe(
       "2026-01-15T07:30:00.000Z",

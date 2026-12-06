@@ -341,10 +341,8 @@ function TreeRow({
   const setActionSheet = useSetAtom(actionSheetAtom)
   const offline = useIsOffline()
   const dropTarget = useAtomValue(dropTargetAtom)
-  const locked =
-    ctx.touch ||
-    offline ||
-    (node.kind === "folder" && !isMovableFolder(node.folder))
+  const system = node.kind === "folder" && !isMovableFolder(node.folder)
+  const locked = ctx.touch || offline || system
   const draggable = useDraggable({
     id: nodeKey,
     data: { nodeKey } satisfies DragData,
@@ -372,7 +370,7 @@ function TreeRow({
   )
   const rowActions =
     kind === "folder"
-      ? folderActions(handlers, { movable: isMovableFolder(node.folder) })
+      ? folderActions(handlers, { system })
       : documentActions(handlers)
 
   const pressTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined)
@@ -387,7 +385,7 @@ function TreeRow({
         id,
         title,
         anchor: element,
-        movable: kind === "document" || isMovableFolder(node.folder),
+        system,
       })
     }, LONG_PRESS_MS)
   }
@@ -416,7 +414,7 @@ function TreeRow({
         if (ctx.touch) event.preventDefault()
       }}
       onKeyDown={(event) => {
-        if (event.key === "F2") {
+        if (event.key === "F2" && !system) {
           event.preventDefault()
           setRenaming({ kind, id })
         }

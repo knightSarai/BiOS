@@ -1,6 +1,7 @@
 export * from "./activities"
 export * from "./activity-fields"
 export * from "./activity-types"
+export * from "./area-deletion"
 export * from "./areas"
 export * from "./content"
 export * from "./content-compaction"

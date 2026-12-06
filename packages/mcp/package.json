@@ -1,0 +1,33 @@
+{
+  "name": "@knight-os/mcp",
+  "private": true,
+  "type": "module",
+  "description": "Model Context Protocol server exposing workspace data to agents, with workspace and area scope enforced",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "lint": "eslint . --quiet",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@knight-os/auth": "workspace:*",
+    "@knight-os/core": "workspace:*",
+    "@knight-os/data": "workspace:*",
+    "@knight-os/drawing": "catalog:",
+    "@knight-os/editor-core": "workspace:*",
+    "@modelcontextprotocol/sdk": "catalog:",
+    "yjs": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@tursodatabase/database": "catalog:",
+    "@types/node": "catalog:",
+    "@typescript/native": "catalog:",
+    "eslint": "catalog:",
+    "typescript": "catalog:",
+    "typescript-eslint": "catalog:",
+    "vitest": "catalog:"
+  }
+}

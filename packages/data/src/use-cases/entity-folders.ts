@@ -130,9 +130,8 @@ export const planFolderPlacementInTx = async (
   sortKey: string,
   pending: ReadonlyMap<string, boolean>
 ) => {
-  if (!(await repos.folders.existsIncludingDeleted(placement.id))) {
-    return { ...placement, sortKey, operation: "create" as const }
-  }
+  const binned = await repos.folders.byIdIncludingDeleted(placement.id)
+  if (!binned) return { ...placement, sortKey, operation: "create" as const }
   const [folders, documents] = await Promise.all([
     repos.folders.directChildrenIncludingDeleted(placement.id),
     repos.documents.directInFolderIncludingDeleted(placement.id),
@@ -151,6 +150,7 @@ export const planFolderPlacementInTx = async (
     ...placement,
     sortKey,
     operation: "revive" as const,
+    binnedName: binned.name,
     markedFolderIds: folderIds.filter((id) => !isMarked("folder", id)),
     keptFolderIds: folderIds.filter((id) => isMarked("folder", id)),
     markedDocumentIds: documentIds.filter((id) => !isMarked("document", id)),

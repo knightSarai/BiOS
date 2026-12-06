@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { now, parseUtc, utcPlusSeconds } from "@knight-os/core/datetime"
 import {
+  activityKey,
   canonicalJson,
   deleteActivity,
   deleteActivityField,
@@ -22,6 +23,7 @@ import {
   type ActivityTypeDeletionPlan,
   type AreaDeletionPlan,
   type FolderRow,
+  TypeHasSubtypesError,
 } from "@knight-os/data"
 import { atomically, type McpServerContext } from "../context"
 import type { ToolRegistrar } from "../define-tool"
@@ -320,7 +322,22 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
       const binnedLinks = plan.detached.length - attached.length
       const areaFolder = plan.areaFolder ? (plan.areaFolder.followsOwner ? "follows" : "stays") : "none"
       const stayingReason = areaFolder === "stays" ? `${area.name}'s folder was renamed or moved, so ` : ""
-      const revived = plan.folderSteps.filter((step) => step.operation === "revive").map((step) => `"${step.name}"`)
+      const trashed = plan.folderChanges
+        .filter((row) => row.change === "trash")
+        .map((row) => (row.id === plan.areaFolder?.id ? `the "${row.name}" folder` : `${area.name}'s ${row.name} folder`))
+      const renumbered = plan.activities.map(
+        (row) => `${activityKey(area.key, row.fromNumber)} becomes ${activityKey(into.key, row.toNumber)}`
+      )
+      const firstNumber = plan.activities[0]?.toNumber ?? 0
+      const lastNumber = plan.activities.at(-1)?.toNumber ?? 0
+      const revived = plan.folderSteps.flatMap((step) => {
+        if (step.operation !== "revive") return []
+        const label =
+          step.role === "area-activities" ? `${into.name}'s ${step.binnedName} folder` : `the "${step.binnedName}" folder`
+        const renamed = step.binnedName === step.name ? "" : ` as "${step.name}"`
+        const marks = step.markedFolderIds.length + step.markedDocumentIds.length > 0 ? " (its other contents stay binned)" : ""
+        return [`${label} will come back from the bin${renamed}${marks}`]
+      })
       const consequences = [
         `${count(activities, "activity", "activities")} and ${count(documents - staying, "document", "documents")} will move to ${into.name}`,
         ...(staying > 0
@@ -328,15 +345,21 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
               `${stayingReason}${count(staying, "document", "documents")} in it ${staying === 1 ? "stays where it is and no longer belongs" : "stay where they are and no longer belong"} to ${area.name}`,
             ]
           : []),
+        ...(renumbered.length > 0
+          ? [
+              `${renumbered.length === 1 ? "the moved activity gets a new reference" : "moved activities get new references"} (${
+                renumbered.length <= 3
+                  ? listed(renumbered)
+                  : `${activityKey(into.key, firstNumber)} to ${activityKey(into.key, lastNumber)}`
+              })`,
+            ]
+          : []),
+        ...(trashed.length > 0 ? [`${listed(trashed)} will go to the bin`] : []),
         `${count(attached.length, "attached note", "attached notes")}${ownAttached > 0 ? ` (${ownAttached} in its own folders)` : ""} will lose the link to ${area.name}`,
         ...(binnedLinks > 0
           ? [`${count(binnedLinks, "link", "links")} to binned notes will be removed and won't come back if they're restored`]
           : []),
-        ...(revived.length > 0
-          ? [
-              `the ${listed(revived)} ${revived.length === 1 ? "folder" : "folders"} will come back from the bin (${revived.length === 1 ? "its" : "their"} other contents stay binned)`,
-            ]
-          : []),
+        ...revived,
       ]
       return {
         what: area.name,
@@ -368,13 +391,21 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
       const type = await resolveActivityType(ctx, input.ref, lookups)
       const plan = await planActivityTypeDeletion(uc, { id: type.id })
       if (!plan) throw gone("ACTIVITY_TYPE_NOT_FOUND", `The ${type.name} type`)
+      if (plan.subtypeIds.length > 0) throw new TypeHasSubtypesError(type.name)
       const activityCount = plan.untyped.filter((row) => row.live).length
       const binnedActivities = plan.untyped.length - activityCount
-      const binnedClause =
-        binnedActivities > 0 ? `, plus ${count(binnedActivities, "binned activity", "binned activities")} that will come back untyped if restored` : ""
+      const binned = count(binnedActivities, "binned activity", "binned activities")
+      const consequence =
+        activityCount > 0
+          ? `${activityCount} ${activityCount === 1 ? "activity uses" : "activities use"} ${type.name} and will become untyped${
+              binnedActivities > 0 ? `, plus ${binned} that will come back untyped if restored` : ""
+            }.`
+          : binnedActivities > 0
+            ? `${binned} ${binnedActivities === 1 ? "uses" : "use"} ${type.name} and will come back untyped if restored.`
+            : `No activities use ${type.name}.`
       return {
         what: `the ${type.name} type`,
-        consequence: `${activityCount} ${activityCount === 1 ? "activity uses" : "activities use"} ${type.name} and will become untyped${binnedClause}.`,
+        consequence,
         targetId: type.id,
         target: { name: type.name },
         intoAreaId: null,
@@ -393,14 +424,25 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
       if (!plan) throw gone("ACTIVITY_FIELD_NOT_FOUND", `The ${field.name} field`)
       const valueCount = plan.values.filter((row) => row.live).length
       const binnedValues = plan.values.length - valueCount
-      const binnedClause = binnedValues > 0 ? `, plus ${count(binnedValues, "value", "values")} on binned activities` : ""
+      const types = plan.unlinkedTypes.filter((row) => row.live).length
+      const binned = count(binnedValues, "value", "values")
+      const consequences = [
+        ...(types > 0 ? [`${field.name} will be removed from ${count(types, "type", "types")}`] : []),
+        valueCount > 0
+          ? `${count(valueCount, `stored ${field.name} value`, `stored ${field.name} values`)} will be lost${
+              binnedValues > 0 ? `, plus ${binned} on binned activities` : ""
+            }`
+          : binnedValues > 0
+            ? `${binned} on binned activities will be lost`
+            : `no ${field.name} values are stored`,
+      ]
       return {
         what: `the ${field.name} field`,
-        consequence: `${count(valueCount, `stored ${field.name} value`, `stored ${field.name} values`)} will be lost${binnedClause}.`,
+        consequence: `${consequences.join("; ")}.`,
         targetId: field.id,
         target: { name: field.name, kind: field.kind, options: field.options },
         intoAreaId: null,
-        impact: { valueCount, binnedValues, types: plan.unlinkedTypes.filter((row) => row.live).length },
+        impact: { valueCount, binnedValues, types },
         plan,
         run: async () => {
           await deleteActivityField(uc, { fieldId: field.id, expectedPlan: plan })

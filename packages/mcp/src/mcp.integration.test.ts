@@ -2001,6 +2001,56 @@ describe("permanently deleting an area", () => {
     expect(await useCaseContext.repos.documents.byId(note)).toBeNull()
   })
 
+  it("names a revived destination by its binned name and says only when its contents stay binned", async () => {
+    const full = await connect()
+    const world = await buildAreaWorld(full, { destinationFolder: false })
+    const note = str(at(await ok(full, "save_document", { title: `Yard plan ${world.tag}`, owner: { kind: "area", ref: world.into } }), "document", "id"))
+    await ok(full, "trash_item", { kind: "document", ref: note, action: "delete" })
+    const folder = await useCaseContext.repos.folders.byOwner(ownerKeyOf({ kind: "area", id: world.into }))
+    if (!folder) throw new Error("Expected the destination folder")
+    await ok(full, "manage_folder", { action: "rename", folder: folder.id, name: `Old yard ${world.tag}` })
+    await deleteFolder(useCaseContext, { id: folder.id })
+
+    const preview = await call(full, "delete_permanently", world.args)
+    expect(preview.data.nextStep).toContain(`the "Old yard ${world.tag}" folder will come back from the bin as "Yard ${world.tag}".`)
+    expect(preview.data.nextStep).not.toContain("other contents stay binned")
+  })
+
+  it("names the destination's Activities folder when it comes back from the bin", async () => {
+    const full = await connect()
+    const world = await buildAreaWorld(full, { destinationFolder: false })
+    const rake = str(at(await ok(full, "save_activity", { title: `Rake ${world.tag}`, area: world.into }), "activity", "id"))
+    await ok(full, "save_document", { title: `Rake notes ${world.tag}`, owner: { kind: "activity", ref: rake } })
+    const folder = await useCaseContext.repos.folders.byOwner(ownerKeyOf({ kind: "area", id: world.into }))
+    if (!folder) throw new Error("Expected the destination folder")
+    await deleteFolder(useCaseContext, { id: folder.id })
+
+    const preview = await call(full, "delete_permanently", world.args)
+    expect(preview.data.nextStep).toContain(
+      `the "Yard ${world.tag}" folder will come back from the bin (its other contents stay binned); Yard ${world.tag}'s Activities folder will come back from the bin (its other contents stay binned).`
+    )
+  })
+
+  it("says what references moved activities get, listing a few and giving the range for more", async () => {
+    const full = await connect()
+    const world = await buildAreaWorld(full)
+    const source = `P${world.tag}`
+    const into = `Y${world.tag}`
+    const few = await call(full, "delete_permanently", world.args)
+    expect(few.data.nextStep).toContain(
+      `moved activities get new references (${source}-1 becomes ${into}-1 and ${source}-2 becomes ${into}-2);`
+    )
+
+    for (const title of ["Weed", "Water"]) await ok(full, "save_activity", { title: `${title} ${world.tag}`, area: world.source })
+    const many = await call(full, "delete_permanently", world.args)
+    expect(many.data.nextStep).toContain(`moved activities get new references (${into}-1 to ${into}-4);`)
+
+    const single = (await createArea(useCaseContext, { name: `Patch ${world.tag}`, key: `Q${world.tag}`, color: "chart-1" })).id
+    await ok(full, "save_activity", { title: `Hoe ${world.tag}`, area: single })
+    const one = await call(full, "delete_permanently", { kind: "area", ref: single, intoArea: world.into })
+    expect(one.data.nextStep).toContain(`the moved activity gets a new reference (Q${world.tag}-1 becomes ${into}-1);`)
+  })
+
   it("voids a token when something inside a binned destination folder is restored after the preview", async () => {
     const full = await connect()
     const world = await buildAreaWorld(full, { destinationFolder: false })
@@ -2072,6 +2122,10 @@ describe("permanently deleting an area", () => {
     await binnedNoteIn(binnedInto, "Burrow scrap")
     const binnedFolder = await areaFolderOf(binnedInto)
     await deleteFolder(useCaseContext, { id: binnedFolder.id })
+    const preview = await call(full, "delete_permanently", { kind: "area", ref: "Hollow", intoArea: "Burrow" })
+    expect(preview.data.nextStep).toContain(
+      'Tell the user: 0 activities and 0 documents will move to Burrow; the "Hollow" folder will go to the bin; 0 attached notes will lose the link to Hollow;'
+    )
     const trashing = await planAreaDeletion(useCaseContext, { id: empty, intoAreaId: binnedInto })
     expect(trashing).toMatchObject({ folderSteps: [], destination: null, destinationActivities: null })
     expect(trashing.folderChanges).toEqual([expect.objectContaining({ id: emptyFolder.id, change: "trash", rekeyed: null })])
@@ -2284,7 +2338,31 @@ describe("permanently deleting an area", () => {
 
     const preview = await call(full, "delete_permanently", { kind: "activity_field", ref: "Grade" })
     expect(preview.data.impact).toEqual({ valueCount: 1, binnedValues: 1, types: 1 })
-    expect(preview.data.nextStep).toContain("1 stored Grade value will be lost, plus 1 value on binned activities.")
+    expect(preview.data.nextStep).toContain(
+      "Tell the user: Grade will be removed from 1 type; 1 stored Grade value will be lost, plus 1 value on binned activities."
+    )
+  })
+
+  it("says how many types lose a field even when no values are stored", async () => {
+    const full = await connect()
+    await ok(full, "save_activity_type", { name: "Kayak" })
+    await ok(full, "save_activity_type", { name: "Canoe" })
+    await ok(full, "save_activity_field", { name: "Paddle", kind: "number", linkTypes: ["Kayak", "Canoe"] })
+
+    const preview = await call(full, "delete_permanently", { kind: "activity_field", ref: "Paddle" })
+    expect(preview.data.impact).toEqual({ valueCount: 0, binnedValues: 0, types: 2 })
+    expect(preview.data.nextStep).toContain("Tell the user: Paddle will be removed from 2 types; no Paddle values are stored.")
+  })
+
+  it("refuses to preview deleting a type that has subtypes", async () => {
+    const full = await connect()
+    await ok(full, "save_activity_type", { name: "Sport" })
+    await ok(full, "save_activity_type", { name: "Tennis", parent: "Sport" })
+
+    const refused = await call(full, "delete_permanently", { kind: "activity_type", ref: "Sport" })
+    expect(refused.data).toMatchObject({ error: "CONFLICT", message: "Move or delete the subtypes of Sport first." })
+    expect(refused.data.confirmationToken).toBeUndefined()
+    expect((await useCaseContext.repos.activityTypes.list()).map((row) => row.name)).toContain("Sport")
   })
 
   it("says how many binned activities a type delete leaves untyped", async () => {
@@ -2296,7 +2374,7 @@ describe("permanently deleting an area", () => {
     const preview = await call(full, "delete_permanently", { kind: "activity_type", ref: "Stretch" })
     expect(preview.data.impact).toEqual({ activityCount: 0, binnedActivities: 1, subtypes: 0 })
     expect(preview.data.nextStep).toContain(
-      "0 activities use Stretch and will become untyped, plus 1 binned activity that will come back untyped if restored."
+      "Tell the user: 1 binned activity uses Stretch and will come back untyped if restored."
     )
     await ok(full, "delete_permanently", { kind: "activity_type", ref: "Stretch", confirm: true, confirmationToken: str(preview.data.confirmationToken) })
     await ok(full, "trash_item", { kind: "activity", ref: binned, action: "restore" })

@@ -112,6 +112,7 @@ const planInTx = async (repos: Repos, input: { id: string; intoAreaId: string })
 
   const plannedActivities = activities.map((row, index) => ({
     id: row.id,
+    fromNumber: row.number,
     toNumber: highest + 1 + index,
   }))
   const follows = activities.flatMap((row, index) => {

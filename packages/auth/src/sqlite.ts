@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import { mkdirSync } from "node:fs"
 import { dirname, isAbsolute, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -20,10 +21,14 @@ const REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url))
 export const resolveDataPath = (path: string) =>
   isAbsolute(path) ? path : resolve(REPO_ROOT, path)
 
-export const resolveAppDatabasePath = () =>
-  process.env.APP_DATABASE_PATH ??
-  process.env.AUTH_DATABASE_PATH ??
-  "data/app.db"
+export const resolveAppDatabasePath = () => {
+  if (process.env.AUTH_DATABASE_PATH) {
+    throw new Error(
+      "AUTH_DATABASE_PATH is no longer supported; auth and settings share APP_DATABASE_PATH (default: data/app.db). Remove AUTH_DATABASE_PATH from your environment."
+    )
+  }
+  return process.env.APP_DATABASE_PATH ?? "data/app.db"
+}
 
 export const openSqlite = (path: string) => {
   const file = resolveDataPath(path)
@@ -67,8 +72,9 @@ const toBindArgs = (
   ]
 }
 
-// Drizzle reads rows both positionally (`Array.prototype.slice.call(row)`) and by column
-// name (`Object.keys`), so indexes stay non-enumerable like libSQL's own rows.
+// Positional Drizzle builders slice the indexed values (`Array.prototype.slice.call(row)`),
+// while raw `db.all(sql...)` in packages/server returns the row object itself, so named keys
+// stay enumerable to match `@tursodatabase/serverless` rows and indexes stay hidden.
 const toRow = (columns: string[], values: unknown[]): Row => {
   const descriptors: PropertyDescriptorMap = {
     length: { value: values.length, enumerable: false },
@@ -187,14 +193,59 @@ const createLock = () => {
   }
 }
 
+type TransactionScope = {
+  connections: Set<object>
+  parent: TransactionScope | undefined
+}
+
+const transactionScope = new AsyncLocalStorage<TransactionScope>()
+
+const ownsConnection = (connection: object) => {
+  for (
+    let scope = transactionScope.getStore();
+    scope;
+    scope = scope.parent
+  ) {
+    if (scope.connections.has(connection)) return true
+  }
+  return false
+}
+
+// Drizzle awaits `client.transaction()` and then runs the callback in its own async context,
+// so only a scope opened around `db.transaction` reaches both the client and the callback.
+export const scopeTransactions = <
+  TDb extends { transaction: (...args: never[]) => unknown },
+>(
+  db: TDb
+): TDb => {
+  const transaction = db.transaction.bind(db) as (...args: unknown[]) => unknown
+  const scoped = (...args: unknown[]) =>
+    transactionScope.run(
+      { connections: new Set(), parent: transactionScope.getStore() },
+      () => transaction(...args)
+    )
+  return Object.assign(db, { transaction: scoped as TDb["transaction"] })
+}
+
 // One better-sqlite3 connection has one transaction at a time, so every call queues behind
-// an open interactive transaction instead of silently joining it.
+// an open interactive transaction instead of silently joining it. A call from inside that
+// transaction's own callback would queue behind itself forever, so it fails instead.
 export const createBetterSqliteLibsqlClient = (
   sqlite: Database.Database
 ): LibsqlClient => {
   const acquire = createLock()
+  const connection = {}
+
+  const assertOutsideOwnTransaction = () => {
+    if (ownsConnection(connection)) {
+      throw new Error(
+        "Cannot use the outer database client inside an active transaction; use the transaction handle instead"
+      )
+    }
+  }
 
   const withLock = async <T>(fn: () => T): Promise<T> => {
+    assertOutsideOwnTransaction()
     const release = await acquire()
     try {
       return fn()
@@ -223,6 +274,8 @@ export const createBetterSqliteLibsqlClient = (
     })
 
   const transaction = async (mode?: TransactionMode): Promise<Transaction> => {
+    assertOutsideOwnTransaction()
+    const scope = transactionScope.getStore()
     const release = await acquire()
     try {
       sqlite.exec(beginFor(mode))
@@ -230,13 +283,31 @@ export const createBetterSqliteLibsqlClient = (
       release()
       throw error
     }
+    scope?.connections.add(connection)
 
     let closed = false
+    // A failed COMMIT (e.g. a deferred foreign key) leaves the transaction open, and Drizzle's
+    // follow-up rollback is a no-op once closed, so roll back here before releasing the lock.
+    // A connection that cannot even roll back is closed rather than handed on mid-transaction.
     const finish = (sql: "COMMIT" | "ROLLBACK") => {
       if (closed) return
       closed = true
+      scope?.connections.delete(connection)
       try {
         if (sqlite.inTransaction) sqlite.exec(sql)
+      } catch (error) {
+        if (sqlite.inTransaction) {
+          if (sql === "COMMIT") {
+            try {
+              sqlite.exec("ROLLBACK")
+            } catch {
+              sqlite.close()
+            }
+          } else {
+            sqlite.close()
+          }
+        }
+        throw error
       } finally {
         release()
       }
@@ -274,6 +345,75 @@ export const createBetterSqliteLibsqlClient = (
     transaction,
     close: () => {
       sqlite.close()
+    },
+  }
+}
+
+type PoolEntry = {
+  file: string
+  sqlite: Database.Database
+  client: LibsqlClient
+  refs: number
+}
+
+const localPool = new Map<string, PoolEntry>()
+
+const retainLocal = (file: string): PoolEntry => {
+  const existing = localPool.get(file)
+  if (existing?.sqlite.open) {
+    existing.refs += 1
+    return existing
+  }
+  const sqlite = openSqlite(file)
+  const entry = {
+    file,
+    sqlite,
+    client: createBetterSqliteLibsqlClient(sqlite),
+    refs: 1,
+  }
+  localPool.set(file, entry)
+  return entry
+}
+
+const releaseLocal = (entry: PoolEntry) => {
+  entry.refs -= 1
+  if (entry.refs > 0) return
+  if (localPool.get(entry.file) === entry) localPool.delete(entry.file)
+  if (entry.sqlite.open) entry.client.close()
+}
+
+// Auth and settings share one file, and two better-sqlite3 connections to it would block the
+// event loop for busy_timeout whenever one holds a write transaction. Every in-process handle
+// for a path shares one connection and its lock; a connection closed underneath (a rollback
+// that failed) is replaced on the next call.
+export const acquireLocalLibsqlClient = (path: string): LibsqlClient => {
+  const file = resolveDataPath(path)
+  let entry: PoolEntry | null = retainLocal(file)
+
+  const live = () => {
+    if (!entry) throw new Error("The database client is closed")
+    if (!entry.sqlite.open) {
+      releaseLocal(entry)
+      entry = retainLocal(file)
+    }
+    return entry.client
+  }
+
+  return {
+    execute: async (statement: InStatement, args?: InArgs) => {
+      const client = live()
+      return typeof statement === "string"
+        ? client.execute(statement, args)
+        : client.execute(statement)
+    },
+    batch: async (statements, mode) => live().batch(statements, mode),
+    migrate: async (statements) => live().migrate(statements),
+    transaction: async (mode) => live().transaction(mode),
+    close: () => {
+      if (!entry) return
+      const released = entry
+      entry = null
+      releaseLocal(released)
     },
   }
 }

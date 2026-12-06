@@ -9,11 +9,17 @@ import { drizzle as drizzleServerless } from "drizzle-orm/tursodatabase-serverle
 import { migrate as migrateServerless } from "drizzle-orm/tursodatabase-serverless/migrator"
 import { resolveDataPath } from "@knight-os/auth/sqlite"
 import {
-  now,
-  parseUtc,
-  secondsBetween,
-  type UtcDatetime,
-} from "@knight-os/core/datetime"
+  createTursoPlatformClient,
+  resolveTursoEnvConfig,
+  resolveTursoEnvSettings,
+  tokenExpiresSoon,
+  tokenStillValid,
+  tursoDbNameFor,
+  type TursoEnvSettings,
+  type TursoPlatformClient,
+  type TursoToken,
+} from "@knight-os/auth/turso"
+import type { UtcDatetime } from "@knight-os/core/datetime"
 import { BadRequestError } from "@knight-os/core/errors"
 import {
   compactWorkspaceContent,
@@ -27,14 +33,6 @@ import {
   type WithTransaction,
 } from "@knight-os/data/db"
 import { migrationsFolder as dataMigrationsFolder } from "@knight-os/data/migrations-folder"
-import {
-  createTursoPlatformClient,
-  normalizeTursoDbPrefix,
-  resolveTursoEnvConfig,
-  tursoDbNameFor,
-  type TursoPlatformClient,
-  type TursoToken,
-} from "./turso-platform"
 import { logger } from "#services"
 
 export type WorkspaceDatabase = {
@@ -101,7 +99,6 @@ type OpenedWorkspace = {
 type OpenedMeta = Pick<OpenedWorkspace, "dbName" | "hostname" | "tokenExpiresAt">
 
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_-]+$/
-const TOKEN_REFRESH_MARGIN_SECONDS = 3600
 const DEFAULT_COMPACTION_INTERVAL_MS = 5 * 60_000
 
 export const connectLocalWorkspace = async (
@@ -135,25 +132,20 @@ const connectCloud: CloudConnector = async ({
   }
 }
 
+type ResolvedTurso = TursoRegistryOptions & TursoEnvSettings
+
 // Temp-dir callers pass `dataDir` and stay on local files even when Cloud credentials are set.
 const resolveTurso = ({
   dataDir,
   turso,
-}: WorkspaceRegistryOptions): TursoRegistryOptions | null => {
-  if (turso) return turso
+}: WorkspaceRegistryOptions): ResolvedTurso | null => {
+  if (turso) return { ...turso, ...resolveTursoEnvSettings(turso) }
   if (dataDir !== undefined) return null
-  const config = resolveTursoEnvConfig()
-  return config
-    ? { organization: config.organization, apiToken: config.apiToken }
-    : null
+  return resolveTursoEnvConfig()
 }
 
-const expiresSoon = (expiresAt: UtcDatetime) =>
-  secondsBetween(parseUtc(now()), expiresAt) <= TOKEN_REFRESH_MARGIN_SECONDS
-
 const stillValid = (entry: OpenedWorkspace) =>
-  entry.tokenExpiresAt !== null &&
-  secondsBetween(parseUtc(now()), entry.tokenExpiresAt) > 0
+  entry.tokenExpiresAt !== null && tokenStillValid(entry.tokenExpiresAt)
 
 export const createWorkspaceRegistry = (
   options: WorkspaceRegistryOptions = {}
@@ -166,12 +158,9 @@ export const createWorkspaceRegistry = (
   } = options
   const turso = resolveTurso(options)
   const mode: "local" | "turso" = turso ? "turso" : "local"
-  const group = turso?.group ?? (process.env.TURSO_GROUP || "default")
-  const useTursoDb =
-    turso?.useTursoDb ?? process.env.TURSO_USE_TURSODB === "true"
-  const dbPrefix = turso
-    ? normalizeTursoDbPrefix(turso.dbPrefix ?? process.env.TURSO_DB_PREFIX)
-    : ""
+  const group = turso?.group ?? "default"
+  const useTursoDb = turso?.useTursoDb ?? false
+  const dbPrefix = turso?.dbPrefix ?? ""
   const platform: WorkspacePlatform | null = !turso
     ? null
     : "platform" in turso
@@ -200,7 +189,7 @@ export const createWorkspaceRegistry = (
   }
 
   const currentGroupToken = (cloud: WorkspacePlatform) => {
-    if (groupToken && !expiresSoon(groupToken.expiresAt)) {
+    if (groupToken && !tokenExpiresSoon(groupToken.expiresAt)) {
       return Promise.resolve(groupToken)
     }
     refreshingGroupToken ??= cloud
@@ -302,7 +291,7 @@ export const createWorkspaceRegistry = (
     platform ? openCloud(platform, workspaceId) : openLocal(workspaceId)
 
   const isUsable = (entry: OpenedWorkspace) =>
-    entry.tokenExpiresAt === null || !expiresSoon(entry.tokenExpiresAt)
+    entry.tokenExpiresAt === null || !tokenExpiresSoon(entry.tokenExpiresAt)
 
   const ensureOpened = (workspaceId: string): Promise<OpenedWorkspace> => {
     const cached = opened.get(workspaceId)

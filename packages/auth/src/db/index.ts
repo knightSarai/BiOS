@@ -6,17 +6,16 @@ import {
 } from "@tursodatabase/serverless/compat"
 import type { UtcDatetime } from "@knight-os/core/datetime"
 import {
-  createBetterSqliteLibsqlClient,
-  openSqlite,
+  acquireLocalLibsqlClient,
   resolveAppDatabasePath,
   type LibsqlClient,
 } from "../sqlite"
+import { enforceForeignKeys } from "./cloud-client"
 import { constructAuthDb, migrateAuthClient } from "./libsql"
+import { createManagedHandle } from "./managed-handle"
 import {
   defaultTursoAppDb,
   resetDefaultTursoAppDb,
-  tokenExpiresSoon,
-  tokenStillValid,
   type TursoAppDbCoordinator,
 } from "./turso-app-db"
 
@@ -33,6 +32,7 @@ export type AuthDbOptions = {
   localPath?: string
   turso?: TursoAppDbCoordinator
   createCloudClient?: CloudClientFactory
+  refreshBackoffSeconds?: number
 }
 
 type OpenedClient = { client: LibsqlClient; expiresAt: UtcDatetime | null }
@@ -40,10 +40,6 @@ type OpenedClient = { client: LibsqlClient; expiresAt: UtcDatetime | null }
 type Source =
   | { mode: "local"; path: string }
   | { mode: "turso"; coordinator: TursoAppDbCoordinator }
-
-// A refresh starts an hour before the old token expires, so closing the old client after
-// half that leaves in-flight requests on a still-valid token.
-const RETIRED_CLOSE_DELAY_MS = 30 * 60_000
 
 const resolveSource = (options: AuthDbOptions): Source => {
   if (options.turso) return { mode: "turso", coordinator: options.turso }
@@ -58,92 +54,41 @@ const resolveSource = (options: AuthDbOptions): Source => {
 
 const createLazyAuthClient = (options: AuthDbOptions): LibsqlClient => {
   const createCloudClient = options.createCloudClient ?? createClient
-  let source: Source | null = null
-  let current: OpenedClient | null = null
-  let opening: Promise<OpenedClient> | null = null
-  let migrated: Promise<void> | null = null
-  let generation = 0
-  const retired = new Map<LibsqlClient, ReturnType<typeof setTimeout>>()
-
-  const migrateOnce = (client: LibsqlClient) => {
-    migrated ??= migrateAuthClient(client).catch((error: unknown) => {
-      migrated = null
-      throw error
-    })
-    return migrated
-  }
 
   const openClient = async (from: Source): Promise<OpenedClient> => {
     if (from.mode === "local") {
-      return {
-        client: createBetterSqliteLibsqlClient(openSqlite(from.path)),
-        expiresAt: null,
-      }
+      return { client: acquireLocalLibsqlClient(from.path), expiresAt: null }
     }
     const target = await from.coordinator.target()
-    return {
-      client: createCloudClient({ url: target.url, authToken: target.authToken }),
-      expiresAt: target.expiresAt,
-    }
-  }
-
-  const open = async (): Promise<OpenedClient> => {
-    source ??= resolveSource(options)
-    const opened = await openClient(source)
+    const raw = createCloudClient({ url: target.url, authToken: target.authToken })
     try {
-      await migrateOnce(opened.client)
+      return { client: await enforceForeignKeys(raw), expiresAt: target.expiresAt }
     } catch (error) {
-      opened.client.close()
+      raw.close()
       throw error
     }
-    return opened
   }
 
-  const retire = (stale: OpenedClient) => {
-    const timer = setTimeout(() => {
-      retired.delete(stale.client)
-      stale.client.close()
-    }, RETIRED_CLOSE_DELAY_MS)
-    timer.unref()
-    retired.set(stale.client, timer)
-  }
+  const handle = createManagedHandle<Source, OpenedClient>({
+    resolveSource: () => resolveSource(options),
+    open: async (from, { runMigrations }) => {
+      const opened = await openClient(from)
+      if (!runMigrations) return opened
+      try {
+        await migrateAuthClient(opened.client)
+      } catch (error) {
+        opened.client.close()
+        throw error
+      }
+      return opened
+    },
+    close: (opened) => {
+      opened.client.close()
+    },
+    refreshBackoffSeconds: options.refreshBackoffSeconds,
+  })
 
-  const isUsable = (opened: OpenedClient) =>
-    opened.expiresAt === null || !tokenExpiresSoon(opened.expiresAt)
-
-  const ensure = async (): Promise<LibsqlClient> => {
-    if (current && isUsable(current)) return current.client
-    if (!opening) {
-      const openGeneration = generation
-      opening = open()
-        .then(
-          (next) => {
-            if (openGeneration !== generation) {
-              next.client.close()
-              throw new Error("Auth database was closed while opening")
-            }
-            const stale = current
-            current = next
-            if (stale) retire(stale)
-            return next
-          },
-          (error: unknown) => {
-            if (
-              openGeneration === generation &&
-              current?.expiresAt &&
-              tokenStillValid(current.expiresAt)
-            ) {
-              return current
-            }
-            throw error
-          }
-        )
-        .finally(() => {
-          opening = null
-        })
-    }
-    return (await opening).client
-  }
+  const ensure = async () => (await handle.get()).client
 
   return {
     execute: async (statement: InStatement, args?: InArgs) => {
@@ -156,16 +101,7 @@ const createLazyAuthClient = (options: AuthDbOptions): LibsqlClient => {
     migrate: async (statements) => (await ensure()).migrate(statements),
     transaction: async (mode) => (await ensure()).transaction(mode),
     close: () => {
-      generation += 1
-      for (const [client, timer] of retired) {
-        clearTimeout(timer)
-        client.close()
-      }
-      retired.clear()
-      current?.client.close()
-      current = null
-      migrated = null
-      source = null
+      void handle.close()
     },
   }
 }

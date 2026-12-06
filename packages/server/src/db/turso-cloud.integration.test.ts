@@ -8,7 +8,13 @@ import { and, eq, isNull, sql } from "drizzle-orm"
 import { afterAll, describe, expect, it } from "vitest"
 import { buildAuthOptions } from "@knight-os/auth"
 import { discardWorkspaceRecords } from "@knight-os/auth/data-access"
-import { AUTH_MIGRATIONS_TABLE, createAuthDb } from "@knight-os/auth/db"
+import {
+  AUTH_MIGRATIONS_TABLE,
+  createAuthDb,
+  members,
+  organizations,
+} from "@knight-os/auth/db"
+import { isForeignKeyViolation } from "@knight-os/auth/sqlite"
 import { createTursoAppDbCoordinator } from "@knight-os/auth/turso"
 import { now, parseUtc, secondsBetween } from "@knight-os/core/datetime"
 import {
@@ -359,12 +365,23 @@ describe.runIf(hasTursoCloud)("Turso Cloud driver contract & release gate", () =
   })
 })
 
-// A throwaway prefix (e.g. dev-gate-1a2b3c4d-app) so the suite never touches the real
-// <prefix>app control-plane database.
-describe.runIf(hasTursoCloud)("Turso Cloud single control-plane database", () => {
+const MAX_DB_PREFIX_LENGTH = 32
+const GATE_SUFFIX_LENGTH = "gate-".length + 8 + "-".length
+
+// Truncates the configured prefix so `<base>-gate-<hex>-` always fits Turso's 32-character
+// prefix limit and never ends the base on a hyphen.
+const gatePrefixFor = (base: string | undefined) => {
+  const room = MAX_DB_PREFIX_LENGTH - GATE_SUFFIX_LENGTH - "-".length
+  const trimmed = normalizeTursoDbPrefix(base)
+    .replace(/-+$/, "")
+    .slice(0, room)
+    .replace(/-+$/, "")
+  return `${trimmed ? `${trimmed}-` : ""}gate-${randomBytes(4).toString("hex")}-`
+}
+
+const createControlPlaneGate = () => {
   const credentials = { organization: organization ?? "", apiToken: apiToken ?? "" }
-  const platform = createTursoPlatformClient(credentials)
-  const gatePrefix = `${dbPrefix ? normalizeTursoDbPrefix(dbPrefix) : ""}gate-${randomBytes(4).toString("hex")}-`
+  const gatePrefix = gatePrefixFor(dbPrefix)
   const coordinator = createTursoAppDbCoordinator({
     ...credentials,
     group: cloudEnv("TURSO_GROUP") || "default",
@@ -372,10 +389,44 @@ describe.runIf(hasTursoCloud)("Turso Cloud single control-plane database", () =>
     dbPrefix: gatePrefix,
   })
   const authDb = createAuthDb({ turso: coordinator })
-  const appDb = createAppDbHandle({ turso: coordinator })
-  const auth = betterAuth(buildAuthOptions(authDb))
+  return {
+    platform: createTursoPlatformClient(credentials),
+    gatePrefix,
+    coordinator,
+    authDb,
+    appDb: createAppDbHandle({ turso: coordinator }),
+    auth: betterAuth(buildAuthOptions(authDb)),
+  }
+}
+
+// A throwaway prefix (e.g. dev-gate-1a2b3c4d-app) so the suite never touches the real
+// <prefix>app control-plane database. Nothing is built unless Cloud credentials are set.
+describe("Turso Cloud control-plane gate prefix", () => {
+  it("keeps the gate prefix within Turso's limits for any configured prefix", () => {
+    for (const base of [
+      undefined,
+      "dev",
+      "dev-",
+      "a".repeat(18),
+      "b".repeat(31),
+      "ab-".repeat(10),
+    ]) {
+      const prefix = gatePrefixFor(base)
+      expect(prefix.length).toBeLessThanOrEqual(MAX_DB_PREFIX_LENGTH)
+      expect(normalizeTursoDbPrefix(prefix)).toBe(prefix)
+    }
+  })
+})
+
+describe.runIf(hasTursoCloud)("Turso Cloud single control-plane database", () => {
+  const gate = hasTursoCloud ? createControlPlaneGate() : null
+  const requireGate = () => {
+    if (!gate) throw new Error("Turso Cloud is not configured")
+    return gate
+  }
 
   afterAll(async () => {
+    const { authDb, appDb, platform, gatePrefix } = requireGate()
     try {
       authDb.$client.close()
       await appDb.close()
@@ -387,14 +438,50 @@ describe.runIf(hasTursoCloud)("Turso Cloud single control-plane database", () =>
   it(
     "names the throwaway control-plane database after the gate prefix",
     () => {
+      const { coordinator, gatePrefix } = requireGate()
       expect(coordinator.dbName).toBe(`${gatePrefix}app`)
       expect(coordinator.dbName).not.toBe(tursoAppDbNameFor(dbPrefix))
     }
   )
 
   it(
+    "enforces foreign keys on the Cloud auth client",
+    async () => {
+      const { authDb } = requireGate()
+      const { rows } = await authDb.$client.execute("PRAGMA foreign_keys")
+      expect(Number(rows[0]?.[0])).toBe(1)
+
+      const organizationId = `gate-fk-${randomBytes(4).toString("hex")}`
+      await authDb.insert(organizations).values({
+        id: organizationId,
+        name: "Gate FK",
+        slug: organizationId,
+        createdAt: now(),
+      })
+      const orphan = await authDb
+        .insert(members)
+        .values({
+          id: `${organizationId}-member`,
+          organizationId,
+          userId: "missing-user",
+          role: "member",
+          createdAt: now(),
+        })
+        .catch((error: unknown) => error)
+
+      expect(isForeignKeyViolation(orphan)).toBe(true)
+      await authDb.$client.execute({
+        sql: "delete from organizations where id = ?",
+        args: [organizationId],
+      })
+    },
+    CLOUD_TIMEOUT
+  )
+
+  it(
     "serves better-auth, settings and workspace discard from the one Cloud database",
     async () => {
+      const { auth, authDb, appDb } = requireGate()
       const { user } = await auth.api.createUser({
         body: {
           name: "Gate",

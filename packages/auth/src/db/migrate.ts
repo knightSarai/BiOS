@@ -1,13 +1,10 @@
-import {
-  createBetterSqliteLibsqlClient,
-  openSqlite,
-} from "../sqlite"
+import { acquireLocalLibsqlClient } from "../sqlite"
 import { migrateAuthClient } from "./libsql"
 
-export { AUTH_MIGRATIONS_TABLE } from "./libsql"
+export { AUTH_MIGRATIONS_TABLE, migrateAuthClient } from "./libsql"
 
 export const migrateAuthDb = async (path: string) => {
-  const client = createBetterSqliteLibsqlClient(openSqlite(path))
+  const client = acquireLocalLibsqlClient(path)
   try {
     await migrateAuthClient(client)
   } finally {

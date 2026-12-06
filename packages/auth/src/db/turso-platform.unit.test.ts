@@ -445,4 +445,31 @@ describe("createTursoPlatformClient", () => {
       })
     ).rejects.toMatchObject({ name: "TursoPlatformError", status: 400 })
   })
+
+  it("passes an abort signal to every request", async () => {
+    const fetchImpl = fakeFetch({ status: 404 })
+
+    await clientWith(fetchImpl).getDatabase("ws-alpha")
+
+    expect(requestAt(fetchImpl, 0).init.signal).toBeInstanceOf(AbortSignal)
+  })
+
+  it("aborts a Platform API request that outlives the timeout", async () => {
+    const hanging = vi.fn(
+      (_url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason))
+        })
+    )
+    const client = createTursoPlatformClient({
+      organization: "acme",
+      apiToken: "platform-token",
+      fetchImpl: hanging as unknown as typeof fetch,
+      timeoutMs: 20,
+    })
+
+    await expect(client.getDatabase("ws-alpha")).rejects.toMatchObject({
+      name: "TimeoutError",
+    })
+  })
 })

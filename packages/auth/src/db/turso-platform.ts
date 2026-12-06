@@ -15,6 +15,7 @@ const DB_NAME_PREFIX = "ws-"
 const MAX_DB_NAME_LENGTH = 64
 const MAX_DB_PREFIX_LENGTH = 32
 const HASH_LENGTH = 8
+const DEFAULT_TIMEOUT_MS = 10_000
 
 // The production build inlines NODE_ENV, so a built server stays in production even when
 // the deploy lost NODE_ENV together with its Turso env.
@@ -47,6 +48,22 @@ export type TursoEnvConfig = {
   dbPrefix: string
 }
 
+export type TursoEnvSettings = Pick<
+  TursoEnvConfig,
+  "group" | "useTursoDb" | "dbPrefix"
+>
+
+// Explicit settings win; anything left unset falls back to TURSO_GROUP, TURSO_USE_TURSODB
+// and TURSO_DB_PREFIX.
+export const resolveTursoEnvSettings = (
+  overrides: Partial<TursoEnvSettings> = {},
+  env: NodeJS.ProcessEnv = process.env
+): TursoEnvSettings => ({
+  group: overrides.group ?? (env.TURSO_GROUP || "default"),
+  useTursoDb: overrides.useTursoDb ?? env.TURSO_USE_TURSODB === "true",
+  dbPrefix: normalizeTursoDbPrefix(overrides.dbPrefix ?? env.TURSO_DB_PREFIX),
+})
+
 export const resolveTursoEnvConfig = (
   env: NodeJS.ProcessEnv = process.env
 ): TursoEnvConfig | null => {
@@ -66,13 +83,7 @@ export const resolveTursoEnvConfig = (
     }
     return null
   }
-  return {
-    organization,
-    apiToken,
-    group: env.TURSO_GROUP || "default",
-    useTursoDb: env.TURSO_USE_TURSODB === "true",
-    dbPrefix: normalizeTursoDbPrefix(env.TURSO_DB_PREFIX),
-  }
+  return { organization, apiToken, ...resolveTursoEnvSettings({}, env) }
 }
 
 // Turso names are lowercase alphanumerics and hyphens (max 64), while Better Auth ids are
@@ -146,6 +157,7 @@ export type TursoPlatformConfig = {
   apiToken: string
   baseUrl?: string
   fetchImpl?: typeof fetch
+  timeoutMs?: number
 }
 
 const databaseResponseSchema = z.object({
@@ -200,6 +212,7 @@ export const createTursoPlatformClient = ({
   apiToken,
   baseUrl = TURSO_API_URL,
   fetchImpl = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
 }: TursoPlatformConfig) => {
   const org = encodeURIComponent(organization)
 
@@ -219,6 +232,7 @@ export const createTursoPlatformClient = ({
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(timeoutMs),
     })
   }
 

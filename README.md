@@ -11,17 +11,18 @@ pnpm workspace over `apps/*` and `packages/*`.
 | Path | What it is |
 | --- | --- |
 | `apps/web` | `@knight-os/web`: TanStack Start app (React 19, Vite 8, Tailwind v4, Base UI, Jotai) and the tRPC client |
-| `packages/server` | `@knight-os/server`: tRPC routers, use cases, repositories, drizzle schema for `app.db` |
-| `packages/auth` | `@knight-os/auth`: better-auth on `auth.db`, workspaces (better-auth organizations), permissions |
+| `packages/server` | `@knight-os/server`: tRPC routers, use cases, repositories, drizzle schema for the settings tables in the control-plane database |
+| `packages/auth` | `@knight-os/auth`: better-auth tables in the control-plane database, workspaces (better-auth organizations), permissions |
+| `packages/data` | `@knight-os/data`: workspace data schema, migrations and the data router, one database per workspace |
 
 `packages/server/src` is layered on purpose: `db/` (schema and connection), `data-access/` (repositories), `use-cases/` (business logic), `trpc/` (transport). `CLAUDE.md` has the rules for which layer may do what.
 
 ## How data is split
 
-- `data/auth.db`: users, sessions, workspaces and members (better-auth tables). The plugin's `invitations` table exists but stays empty: invitations are turned off.
-- `data/app.db`: everything the app owns. Every table has a `workspace_id`.
+- One control-plane database holds users, sessions, workspaces and members (better-auth tables) next to user and workspace settings. Locally it is `data/app.db` (`APP_DATABASE_PATH`); on Turso Cloud it is `<prefix>app`. Auth and settings track their migrations separately, in `__drizzle_migrations_auth` and `__drizzle_migrations_app`. The plugin's `invitations` table exists but stays empty: invitations are turned off.
+- Each workspace gets its own database for everything it owns: `data/workspaces/ws-<workspaceId>.db` locally (`WORKSPACE_DATABASES_DIR`), `<prefix>ws-<workspaceId>` on Turso Cloud. Every table has a `workspace_id`.
 
-Both paths come from `AUTH_DATABASE_PATH` and `APP_DATABASE_PATH`. Relative paths resolve against the repository root; use absolute paths in production.
+Relative paths resolve against the repository root; use absolute paths in production. With `TURSO_ORGANIZATION` and `TURSO_API_TOKEN` set, every database lives on Turso Cloud and no local files are opened; production requires this. `AUTH_DATABASE_PATH` is no longer supported: while it is set, the server and `pnpm db:migrate` refuse to open the local database.
 
 ## Workspaces
 
@@ -39,11 +40,13 @@ pnpm install
 cp .env.example .env
 ```
 
-Set `BETTER_AUTH_SECRET` in `.env` (`openssl rand -base64 32`), then create both databases:
+Set `BETTER_AUTH_SECRET` in `.env` (`openssl rand -base64 32`). If you have a checkout from before auth and settings shared one database, delete its `data/auth.db` and `data/app.db` first; the server refuses to migrate them. Then create the control-plane database:
 
 ```bash
 pnpm db:migrate
 ```
+
+Workspace databases are created and migrated on first use.
 
 ```bash
 pnpm dev
@@ -65,9 +68,11 @@ Password reset emails are printed to the server log.
 pnpm typecheck    # tsc (TypeScript 7) in every package
 pnpm lint         # eslint (typescript-eslint runs on the TypeScript 6 API)
 pnpm test         # vitest in every package
-pnpm db:generate  # generate migrations from schema changes (auth and server)
-pnpm db:migrate   # apply migrations to auth.db and app.db
+pnpm db:generate  # generate migrations from schema changes (auth, server and data)
+pnpm db:migrate   # apply auth and settings migrations to the local control-plane file (APP_DATABASE_PATH)
 ```
+
+`pnpm db:migrate` only touches the local SQLite file. Turso Cloud databases, and every workspace database, migrate automatically the first time the server opens them.
 
 `pnpm --filter @knight-os/server db:studio` and `pnpm --filter @knight-os/auth db:studio` open drizzle studio on ports 5555 and 5556.
 

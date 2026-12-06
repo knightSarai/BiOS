@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
 import { betterAuth } from "better-auth"
 import { sql } from "drizzle-orm"
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest"
@@ -15,11 +16,12 @@ import {
   organizations,
   users,
 } from "@knight-os/auth/db"
-import { migrateAuthDb } from "@knight-os/auth/db/migrate"
+import { migrateAuthClient, migrateAuthDb } from "@knight-os/auth/db/migrate"
 import { createWorkspaceForOwner } from "@knight-os/auth/services"
 import {
   createBetterSqliteLibsqlClient,
   openSqlite,
+  type LibsqlClient,
 } from "@knight-os/auth/sqlite"
 import {
   createTursoAppDbCoordinator,
@@ -35,6 +37,7 @@ import {
   connectLocalAppDb,
   createAppDbHandle,
   getAppDb,
+  migrateLocalAppClient,
   type AppDB,
   type AppDbHandle,
 } from "./connection"
@@ -146,6 +149,51 @@ describe("single local control-plane database", () => {
   })
 })
 
+describe("pre-consolidation control-plane databases", () => {
+  const legacyFile = (packageTable: string) => {
+    const path = join(scratchDir(), "legacy.db")
+    const sqlite = openSqlite(path)
+    sqlite.exec(
+      `create table __drizzle_migrations (id integer primary key, hash text not null, created_at numeric);
+       create table ${packageTable} (id text primary key);`
+    )
+    sqlite.close()
+    return path
+  }
+
+  it("refuses to migrate auth tables tracked in __drizzle_migrations", async () => {
+    await expect(migrateAuthDb(legacyFile("users"))).rejects.toThrow(
+      /predates consolidation.*__drizzle_migrations_auth \/ __drizzle_migrations_app.*Delete the legacy data\/auth\.db and data\/app\.db/
+    )
+  })
+
+  it("refuses to migrate settings tables tracked in __drizzle_migrations", async () => {
+    await expect(connectLocalAppDb(legacyFile("user_settings"))).rejects.toThrow(
+      /predates consolidation.*"user_settings".*Delete the legacy data\/auth\.db and data\/app\.db/
+    )
+  })
+})
+
+describe("concurrent migrations", () => {
+  it("migrates a fresh file from independent connections racing each other", async () => {
+    const path = join(scratchDir(), "race.db")
+    const left = createBetterSqliteLibsqlClient(openSqlite(path))
+    const right = createBetterSqliteLibsqlClient(openSqlite(path))
+    try {
+      await Promise.all([migrateAuthClient(left), migrateAuthClient(right)])
+      await Promise.all([migrateLocalAppClient(left), migrateLocalAppClient(right)])
+
+      for (const table of [AUTH_MIGRATIONS_TABLE, APP_MIGRATIONS_TABLE]) {
+        const { rows } = await left.execute(`select count(*) as n from ${table}`)
+        expect(rows[0]?.n).toBe(1)
+      }
+    } finally {
+      left.close()
+      right.close()
+    }
+  })
+})
+
 describe("production without Turso", () => {
   afterEach(() => {
     vi.unstubAllEnvs()
@@ -168,18 +216,35 @@ describe("production without Turso", () => {
   })
 })
 
+const deferred = () => {
+  let resolve: () => void = () => undefined
+  const promise = new Promise<void>((resolvePromise) => {
+    resolve = resolvePromise
+  })
+  return { promise, resolve }
+}
+
+const notWithin = async <T>(ms: number, promise: Promise<T>) =>
+  Promise.race([promise, sleep(ms).then(() => "blocked" as const)])
+
 describe("Turso Cloud control-plane database", () => {
   const setup = (ttlSeconds?: number) => {
     const cloud = createFakeTursoCloud()
     if (ttlSeconds !== undefined) cloud.settings.groupTokenTtlSeconds = ttlSeconds
-    const failures = { groupTokens: false }
+    const control = {
+      failGroupTokens: false,
+      holdGroupTokens: null as Promise<void> | null,
+      groupTokenAttempts: 0,
+    }
     const dir = scratchDir()
     const fileFor = (url: string) => join(dir, `${new URL(url).hostname}.db`)
     const coordinator = createTursoAppDbCoordinator({
       platform: {
         ensureDatabase: cloud.platform.ensureDatabase,
         createGroupToken: async (group) => {
-          if (failures.groupTokens) throw new Error("Turso Platform API is unavailable")
+          control.groupTokenAttempts += 1
+          if (control.holdGroupTokens) await control.holdGroupTokens
+          if (control.failGroupTokens) throw new Error("Turso Platform API is unavailable")
           return cloud.platform.createGroupToken(group)
         },
       },
@@ -187,25 +252,65 @@ describe("Turso Cloud control-plane database", () => {
       dbPrefix: "test",
     })
     const authClients: Array<{ url: string; authToken: string }> = []
+    const authQueries: string[] = []
+    const authCloses: string[] = []
     const appConnects: Array<{ url: string; authToken: string; runMigrations: boolean }> = []
+    const appCloses: number[] = []
     const authDb = createAuthDb({
       turso: coordinator,
       createCloudClient: (target) => {
         authClients.push(target)
-        return createBetterSqliteLibsqlClient(openSqlite(fileFor(target.url)))
+        const client = createBetterSqliteLibsqlClient(openSqlite(fileFor(target.url)))
+        const tracked: LibsqlClient = {
+          ...client,
+          execute: (statement: Parameters<LibsqlClient["execute"]>[0], args?: never) => {
+            authQueries.push(target.authToken)
+            return typeof statement === "string"
+              ? client.execute(statement, args)
+              : client.execute(statement)
+          },
+          close: () => {
+            authCloses.push(target.authToken)
+            client.close()
+          },
+        }
+        return tracked
       },
     })
     const appDb = createAppDbHandle({
       turso: coordinator,
       connect: async (target) => {
-        appConnects.push(target)
-        return connectLocalAppDb(fileFor(target.url), {
+        const index = appConnects.push(target) - 1
+        const connection = await connectLocalAppDb(fileFor(target.url), {
           runMigrations: target.runMigrations,
         })
+        return {
+          db: connection.db,
+          close: async () => {
+            appCloses.push(index)
+            await connection.close()
+          },
+        }
       },
     })
     handles.push(appDb)
-    return { cloud, failures, coordinator, authDb, appDb, authClients, appConnects, fileFor }
+    const lastAuthToken = async () => {
+      await authDb.select().from(users)
+      return authQueries.at(-1)
+    }
+    return {
+      cloud,
+      control,
+      coordinator,
+      authDb,
+      appDb,
+      authClients,
+      authCloses,
+      appConnects,
+      appCloses,
+      fileFor,
+      lastAuthToken,
+    }
   }
 
   it("provisions <prefix>app once and shares one group token across auth and app", async () => {
@@ -266,18 +371,31 @@ describe("Turso Cloud control-plane database", () => {
     ).toEqual(["cloud"])
   })
 
-  it("reconnects both handles with a fresh group token before the old one expires", async () => {
-    const { cloud, authDb, appDb, authClients, appConnects } = setup(1800)
+  it("keeps serving both handles while a slow refresh runs, then switches to the fresh token", async () => {
+    const { cloud, control, authDb, appDb, authClients, appConnects, lastAuthToken } =
+      setup(1800)
+    const db = await appDb.get()
+    expect(await lastAuthToken()).toBe("group-token-2")
 
-    await appDb.get()
-    await authDb.select().from(users)
+    const hold = deferred()
+    control.holdGroupTokens = hold.promise
     cloud.settings.groupTokenTtlSeconds = 7 * 86_400
-    await appDb.get()
-    await authDb.select().from(users)
-    await appDb.get()
-    await authDb.select().from(users)
 
-    expect(cloud.calls.groupTokens).toHaveLength(3)
+    expect(await notWithin(200, appDb.get())).toBe(db)
+    expect(await notWithin(200, lastAuthToken())).toBe("group-token-2")
+    expect(await notWithin(200, appDb.get())).toBe(db)
+    expect(control.groupTokenAttempts).toBe(3)
+
+    control.holdGroupTokens = null
+    hold.resolve()
+    await vi.waitFor(() => {
+      expect(appConnects).toHaveLength(2)
+      expect(authClients).toHaveLength(2)
+    })
+
+    const refreshed = await appDb.get()
+    expect(refreshed).not.toBe(db)
+    expect(await lastAuthToken()).toBe("group-token-3")
     expect(appConnects.map((target) => [target.authToken, target.runMigrations])).toEqual([
       ["group-token-1", true],
       ["group-token-3", false],
@@ -286,16 +404,56 @@ describe("Turso Cloud control-plane database", () => {
       "group-token-2",
       "group-token-3",
     ])
+    expect(cloud.calls.groupTokens).toHaveLength(3)
     expect(cloud.calls.ensureDatabase).toHaveLength(1)
   })
 
-  it("keeps serving on a still-valid connection when a refresh fails", async () => {
-    const { failures, appDb, appConnects } = setup(1800)
-
+  it("backs off after a failed refresh instead of calling the Platform API on every query", async () => {
+    const { control, appDb, appConnects, lastAuthToken } = setup(1800)
     const db = await appDb.get()
-    failures.groupTokens = true
+    await lastAuthToken()
+    expect(control.groupTokenAttempts).toBe(2)
+    control.failGroupTokens = true
 
     expect(await appDb.get()).toBe(db)
+    await vi.waitFor(() => expect(control.groupTokenAttempts).toBe(3))
+    await sleep(10)
+    expect(await lastAuthToken()).toBe("group-token-2")
+    await vi.waitFor(() => expect(control.groupTokenAttempts).toBe(4))
+    await sleep(10)
+
+    for (let query = 0; query < 5; query += 1) {
+      expect(await appDb.get()).toBe(db)
+      expect(await lastAuthToken()).toBe("group-token-2")
+    }
+    await sleep(20)
+    expect(control.groupTokenAttempts).toBe(4)
     expect(appConnects).toHaveLength(1)
+  })
+
+  it("opens afresh after close() mid-open and closes the superseded connection", async () => {
+    const { control, authDb, appDb, appConnects, appCloses, authClients, authCloses } = setup()
+    const hold = deferred()
+    control.holdGroupTokens = hold.promise
+
+    const doomedApp = appDb.get()
+    const doomedAuth = authDb.$client.execute("select 1")
+    await appDb.close()
+    authDb.$client.close()
+    const nextApp = appDb.get()
+    const nextAuth = authDb.$client.execute("select 1 as one")
+    control.holdGroupTokens = null
+    hold.resolve()
+
+    await expect(doomedApp).rejects.toThrow("closed while opening")
+    await expect(doomedAuth).rejects.toThrow("closed while opening")
+    expect(await tableNames(await nextApp)).toEqual(CONTROL_PLANE_TABLES)
+    expect((await nextAuth).rows[0]?.one).toBe(1)
+    await vi.waitFor(() => {
+      expect(appCloses).toEqual([0])
+      expect(authCloses).toHaveLength(1)
+    })
+    expect(appConnects).toHaveLength(2)
+    expect(authClients).toHaveLength(2)
   })
 })

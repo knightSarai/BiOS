@@ -1,31 +1,39 @@
-import { fileURLToPath } from "node:url"
 import { connect as connectServerlessClient } from "@tursodatabase/serverless"
+import { sql } from "drizzle-orm"
 import * as driverCore from "drizzle-orm/libsql/driver-core"
 import type { LibSQLDatabase } from "drizzle-orm/libsql/driver-core"
 import { migrate as migrateLibsql } from "drizzle-orm/libsql/migrator"
 import type { SQLiteAsyncDatabase } from "drizzle-orm/sqlite-core"
 import { drizzle as drizzleServerless } from "drizzle-orm/tursodatabase-serverless"
 import { migrate as migrateServerless } from "drizzle-orm/tursodatabase-serverless/migrator"
+import { resetAuthDb } from "@knight-os/auth/db"
 import {
-  createBetterSqliteLibsqlClient,
-  openSqlite,
+  assertNotLegacyControlPlane,
+  migrateRaceSafely,
+  resolveMigrationsFolder,
+  type MigrationQuery,
+} from "@knight-os/auth/migrations"
+import {
+  acquireLocalLibsqlClient,
   resolveAppDatabasePath,
+  scopeTransactions,
   type LibsqlClient,
 } from "@knight-os/auth/sqlite"
 import {
+  createManagedHandle,
   defaultTursoAppDb,
   resetDefaultTursoAppDb,
-  tokenExpiresSoon,
-  tokenStillValid,
   type TursoAppDbCoordinator,
 } from "@knight-os/auth/turso"
 import type { UtcDatetime } from "@knight-os/core/datetime"
 
 export const APP_MIGRATIONS_TABLE = "__drizzle_migrations_app"
 
-export const appMigrationsFolder = fileURLToPath(
-  new URL("./migrations", import.meta.url)
-)
+export const appMigrationsFolder = resolveMigrationsFolder({
+  moduleUrl: import.meta.url,
+  bundleName: "app",
+  layout: "folders",
+})
 
 export type AppDB = SQLiteAsyncDatabase<"async", unknown>
 export type AppDBOrTx =
@@ -44,6 +52,7 @@ export type AppDbHandleOptions = {
   localPath?: string
   turso?: TursoAppDbCoordinator
   connect?: AppCloudConnector
+  refreshBackoffSeconds?: number
 }
 
 type OpenedApp = AppConnection & { expiresAt: UtcDatetime | null }
@@ -60,33 +69,53 @@ const constructLibsql = (
   }
 ).construct
 
-// A refresh starts an hour before the old token expires, so closing the old connection
-// after half that leaves in-flight requests on a still-valid token.
-const RETIRED_CLOSE_DELAY_MS = 30 * 60_000
-
 const assertMigrated = (result: unknown) => {
   if (result !== undefined) {
     throw new Error(`App database migration failed: ${JSON.stringify(result)}`)
   }
 }
 
+const queryWith =
+  (db: AppDB): MigrationQuery =>
+  (statement) =>
+    db.all<Record<string, unknown>>(sql.raw(statement))
+
+const migrateAppDb = async (
+  db: AppDB,
+  migrate: () => Promise<unknown>
+) => {
+  const query = queryWith(db)
+  await assertNotLegacyControlPlane({
+    query,
+    migrationsTable: APP_MIGRATIONS_TABLE,
+    packageTable: "user_settings",
+  })
+  await migrateRaceSafely({
+    query,
+    migrationsTable: APP_MIGRATIONS_TABLE,
+    migrate: async () => assertMigrated(await migrate()),
+  })
+}
+
+export const migrateLocalAppClient = async (client: LibsqlClient) => {
+  const db = constructLibsql(client)
+  await migrateAppDb(db, () =>
+    migrateLibsql(db, {
+      migrationsFolder: appMigrationsFolder,
+      migrationsTable: APP_MIGRATIONS_TABLE,
+    })
+  )
+}
+
 export const connectLocalAppDb = async (
   path: string,
   { runMigrations = true }: { runMigrations?: boolean } = {}
 ): Promise<AppConnection> => {
-  const client = createBetterSqliteLibsqlClient(openSqlite(path))
+  const client = acquireLocalLibsqlClient(path)
   try {
-    const db = constructLibsql(client)
-    if (runMigrations) {
-      assertMigrated(
-        await migrateLibsql(db, {
-          migrationsFolder: appMigrationsFolder,
-          migrationsTable: APP_MIGRATIONS_TABLE,
-        })
-      )
-    }
+    if (runMigrations) await migrateLocalAppClient(client)
     return {
-      db,
+      db: scopeTransactions(constructLibsql(client)),
       close: async () => {
         client.close()
       },
@@ -106,8 +135,8 @@ const connectCloud: AppCloudConnector = async ({
   try {
     const db = drizzleServerless({ client })
     if (runMigrations) {
-      assertMigrated(
-        await migrateServerless(db, {
+      await migrateAppDb(db, () =>
+        migrateServerless(db, {
           migrationsFolder: appMigrationsFolder,
           migrationsTable: APP_MIGRATIONS_TABLE,
         })
@@ -133,80 +162,30 @@ const resolveSource = (options: AppDbHandleOptions): Source => {
 
 export const createAppDbHandle = (options: AppDbHandleOptions = {}) => {
   const connectToCloud = options.connect ?? connectCloud
-  let source: Source | null = null
-  let current: OpenedApp | null = null
-  let opening: Promise<OpenedApp> | null = null
-  let migrated = false
-  const retired = new Map<OpenedApp, ReturnType<typeof setTimeout>>()
 
-  const open = async (): Promise<OpenedApp> => {
-    source ??= resolveSource(options)
-    const runMigrations = !migrated
-    if (source.mode === "local") {
-      const connection = await connectLocalAppDb(source.path, { runMigrations })
-      migrated = true
-      return { ...connection, expiresAt: null }
-    }
-    const target = await source.coordinator.target()
-    const connection = await connectToCloud({
-      url: target.url,
-      authToken: target.authToken,
-      runMigrations,
-    })
-    migrated = true
-    return { ...connection, expiresAt: target.expiresAt }
-  }
-
-  const retire = (stale: OpenedApp) => {
-    const timer = setTimeout(() => {
-      retired.delete(stale)
-      void stale.close().catch(() => undefined)
-    }, RETIRED_CLOSE_DELAY_MS)
-    timer.unref()
-    retired.set(stale, timer)
-  }
-
-  const isUsable = (opened: OpenedApp) =>
-    opened.expiresAt === null || !tokenExpiresSoon(opened.expiresAt)
-
-  const get = async (): Promise<AppDB> => {
-    if (current && isUsable(current)) return current.db
-    opening ??= open()
-      .then(
-        (next) => {
-          const stale = current
-          current = next
-          if (stale) retire(stale)
-          return next
-        },
-        (error: unknown) => {
-          if (current?.expiresAt && tokenStillValid(current.expiresAt)) {
-            return current
-          }
-          throw error
-        }
-      )
-      .finally(() => {
-        opening = null
+  const handle = createManagedHandle<Source, OpenedApp>({
+    resolveSource: () => resolveSource(options),
+    open: async (source, { runMigrations }) => {
+      if (source.mode === "local") {
+        const connection = await connectLocalAppDb(source.path, { runMigrations })
+        return { ...connection, expiresAt: null }
+      }
+      const target = await source.coordinator.target()
+      const connection = await connectToCloud({
+        url: target.url,
+        authToken: target.authToken,
+        runMigrations,
       })
-    return (await opening).db
-  }
+      return { ...connection, expiresAt: target.expiresAt }
+    },
+    close: (opened) => opened.close(),
+    refreshBackoffSeconds: options.refreshBackoffSeconds,
+  })
 
-  const close = async () => {
-    await opening?.catch(() => undefined)
-    const closing = [...retired].map(([stale, timer]) => {
-      clearTimeout(timer)
-      return stale.close().catch(() => undefined)
-    })
-    retired.clear()
-    if (current) closing.push(current.close())
-    current = null
-    migrated = false
-    source = null
-    await Promise.all(closing)
+  return {
+    get: async (): Promise<AppDB> => (await handle.get()).db,
+    close: handle.close,
   }
-
-  return { get, close }
 }
 
 export type AppDbHandle = ReturnType<typeof createAppDbHandle>
@@ -224,10 +203,11 @@ export const closeAppDb = async () => {
 const isTestRuntime =
   process.env.VITEST !== undefined || process.env.NODE_ENV === "test"
 
-// Re-raises the signal once the handle closes, so the default exit still happens when
-// nothing else listens for it.
+// Re-raises the signal once both control-plane handles close, so the default exit still
+// happens when nothing else listens for it.
 const closeOnSignal = (signal: NodeJS.Signals) => {
   process.once(signal, () => {
+    resetAuthDb()
     void closeAppDb().finally(() => {
       if (process.listenerCount(signal) === 0) process.kill(process.pid, signal)
     })

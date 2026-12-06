@@ -5,11 +5,14 @@ import {
   cuesAhead,
   nodesOf,
   runningEntry,
+  sessionOf,
   uuidV7,
   withLaps,
   type Action,
+  type Session,
 } from "@knight-os/data/domain"
 import {
+  armedAsOfFor,
   armRoutine,
   disarmPending,
   disarmRoutine,
@@ -125,6 +128,33 @@ const settleRoutineSession = (
   }
 }
 
+const armFromSession = (
+  queryClient: QueryClient,
+  workspace: string,
+  session: Session,
+  silence: boolean
+) =>
+  armRoutine({
+    workspaceId: workspace,
+    asOf: session.now,
+    running: session.phase === "running",
+    silence,
+    routineId: session.root.id,
+    ids: nodesOf(session.root).map((node) => node.id),
+    sound: session.root.timer.sound,
+    cues: cuesAhead(session),
+    clock: serverNowSeconds,
+    onHandOver: () =>
+      void syncRoutine(queryClient, workspace, session.root.id).catch(
+        (error: unknown) => {
+          if (isNetworkError(error)) return
+          toast.error(
+            `Couldn't move ${session.root.title || "the timer"} on. Reload to catch up.`
+          )
+        }
+      ),
+  })
+
 // Armed from the committed result rather than from a component's callback, so a click that a
 // hand-over sync overtakes, or a page that unmounts, still leaves the right schedule.
 const applyRoutine = async (
@@ -142,26 +172,7 @@ const applyRoutine = async (
   })
   calibrateServerClock(session.now, (sentAt + rawClientSeconds()) / 2)
   settleRoutineSession(queryClient, workspace, session)
-  armRoutine({
-    workspaceId: workspace,
-    asOf: session.now,
-    running: session.phase === "running",
-    silence: silences(action),
-    routineId: session.root.id,
-    ids: nodesOf(session.root).map((node) => node.id),
-    sound: session.root.timer.sound,
-    cues: cuesAhead(session),
-    clock: serverNowSeconds,
-    onHandOver: () =>
-      void syncRoutine(queryClient, workspace, session.root.id).catch(
-        (error: unknown) => {
-          if (isNetworkError(error)) return
-          toast.error(
-            `Couldn't move ${session.root.title || "the timer"} on. Reload to catch up.`
-          )
-        }
-      ),
-  })
+  armFromSession(queryClient, workspace, session, silences(action))
   return session
 }
 
@@ -189,6 +200,29 @@ const isCachedAsRunning = (queryClient: QueryClient, workspace: string) => {
   return active ? Boolean(runningEntry(active.run)) : false
 }
 
+// Reads the routine the armed timer belongs to, without writing, and arms it from what it reads:
+// a skip, jump or Start over made on another device moves the cues and the hand-over here too.
+// The read is never older than the last arm, even if the clock was nudged back since.
+const rearmFromRead = async (
+  queryClient: QueryClient,
+  workspace: string,
+  activityId: string
+) => {
+  const state = await dataClient.routines.state.query({ workspace, activityId })
+  if (!state) {
+    disarmPending(workspace)
+    await invalidateRoutineData(queryClient, workspace)
+    return
+  }
+  const nowSec = Math.max(serverNowSeconds(), armedAsOfFor(workspace))
+  const session = sessionOf(state.root, state.run, nowSec, () => "unsaved")
+  for (const change of routineStatePatches(workspace, state.root.id, state)) {
+    change.apply(queryClient)
+  }
+  armFromSession(queryClient, workspace, session, false)
+  await invalidateAll(queryClient, [dataKeys.routines(workspace)])
+}
+
 // Writes the hand-overs the running routine missed and arms the ones ahead. `force` re-arms
 // one already armed, after its timers or its tree changed; with nothing running, no
 // hand-over stays scheduled, and a timer still shown running (paused on another device) is
@@ -209,9 +243,7 @@ const resyncRunningRoutine = async (
     return
   }
   if (!force && isArmed(workspace, playing)) {
-    await queryClient.invalidateQueries({
-      queryKey: dataKeys.routines(workspace),
-    })
+    await rearmFromRead(queryClient, workspace, playing)
     return
   }
   await syncRoutine(queryClient, workspace, playing)

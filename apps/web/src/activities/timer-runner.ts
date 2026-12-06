@@ -106,7 +106,13 @@ const HAND_OVER_RETRY_MS = 1000
 const isArmed = (workspaceId: string, activityId: string) =>
   armed.get(workspaceId)?.ids.has(activityId) ?? false
 
-const hasArmed = (workspaceId: string) => armed.has(workspaceId)
+// Only a waiting hand-over counts: a routine that finished by itself keeps its entry while the
+// finish cue rings out, with nothing left that could go stale.
+const hasArmed = (workspaceId: string) =>
+  (armed.get(workspaceId)?.handOver ?? null) !== null
+
+const armedAsOfFor = (workspaceId: string) =>
+  armedAsOf.get(workspaceId) ?? -Infinity
 
 // Disconnecting silences sounds already playing and never throws, unlike a second stop().
 const release = (current: Armed, keep: Sounding[] = []) => {
@@ -212,7 +218,7 @@ const armRoutine = ({
   clock: () => number
   onHandOver: () => void
 }) => {
-  if (asOf < (armedAsOf.get(workspaceId) ?? -Infinity)) return
+  if (asOf < armedAsOfFor(workspaceId)) return
   const previous = armed.get(workspaceId) ?? null
   if (!running && previous && !ids.some((id) => previous.ids.has(id))) return
   armedAsOf.set(workspaceId, asOf)
@@ -273,6 +279,7 @@ const armRoutine = ({
 }
 
 export {
+  armedAsOfFor,
   armRoutine,
   disarmPending,
   hasArmed,

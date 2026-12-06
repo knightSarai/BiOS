@@ -135,20 +135,32 @@ type Timer = ReturnType<typeof setTimeout>
 
 const PARKED_RETRY_MS = 5000
 
-// Edits still unsent when their provider is destroyed (an in-app navigation
-// while offline) outlive it here and are resent once the server is reachable.
+// Edits still unsent when their provider is destroyed (an in-app navigation, or one while
+// offline) outlive it here, oldest first per owner. Each batch builds on the ones before it, so
+// an owner has at most one request out and nothing is sent past a batch the server refused.
 type ParkedBatch = {
   transport: ContentTransport
   input: AppendContentInput
   onError?: (message: string) => void
 }
 
-const parked = new Map<string, ParkedBatch>()
+const parked = new Map<string, ParkedBatch[]>()
+// Owners with a request out, and whether it rides keepalive, which survives a page unload.
+const parkedSending = new Map<string, "keepalive" | "append">()
 let parkedTimer: Timer | null = null
 let stopParkedReconnect: (() => void) | null = null
 
+const ownerKey = (workspace: string, owner: ContentOwner) =>
+  `${workspace}:${owner.kind}:${owner.id}`
+
+const isWaiting = (key: string, queue: ParkedBatch[]) =>
+  queue.length > (parkedSending.get(key) === "keepalive" ? 1 : 0)
+
+export const hasParkedContent = () =>
+  [...parked].some(([key, queue]) => isWaiting(key, queue))
+
 const blockUnloadWhileParked = (event: BeforeUnloadEvent) => {
-  if (parked.size === 0) return
+  if (!hasParkedContent()) return
   event.preventDefault()
   event.returnValue = ""
 }
@@ -164,47 +176,68 @@ const releaseParked = () => {
   }
 }
 
-const retryParked = () => {
-  if (parkedTimer !== null) clearTimeout(parkedTimer)
-  parkedTimer = null
-  for (const [id, { transport, input, onError }] of parked) {
-    transport.append(input).then(
-      () => {
-        parked.delete(id)
-        releaseParked()
-      },
-      (error: unknown) => {
-        if (isNetworkError(error)) markOffline()
-        if (!isRejectedRequest(error)) {
-          parkedTimer ??= setTimeout(retryParked, PARKED_RETRY_MS)
-          return
-        }
-        if (!parked.delete(id)) return
-        onError?.(SAVE_ERROR_MESSAGE)
-        releaseParked()
-      }
-    )
-  }
-}
-
-const park = (batch: ParkedBatch) => {
-  if (parked.size === 0 && typeof window !== "undefined") {
-    window.addEventListener("beforeunload", blockUnloadWhileParked)
-  }
-  parked.set(batch.input.id, batch)
+const scheduleParkedRetry = () => {
   stopParkedReconnect ??= onReconnect(retryParked)
   parkedTimer ??= setTimeout(retryParked, PARKED_RETRY_MS)
 }
 
-export const hasParkedContent = () => parked.size > 0
+const parkQueue = (key: string, batches: ParkedBatch[]) => {
+  if (batches.length === 0) return
+  if (parked.size === 0 && typeof window !== "undefined") {
+    window.addEventListener("beforeunload", blockUnloadWhileParked)
+  }
+  parked.set(key, [...(parked.get(key) ?? []), ...batches])
+}
 
-// Sent with keepalive so it survives a page unload as well as an in-app navigation.
-const handOff = (batch: ParkedBatch) => {
-  batch.transport.appendKeepalive(batch.input).catch((error: unknown) => {
-    if (isNetworkError(error)) markOffline()
-    if (isRejectedRequest(error)) batch.onError?.(SAVE_ERROR_MESSAGE)
-    else park(batch)
-  })
+const sendParked = (key: string, via: "keepalive" | "append") => {
+  const queue = parked.get(key)
+  const batch = queue?.[0]
+  if (!batch || parkedSending.has(key)) return
+  parkedSending.set(key, via)
+  const sent =
+    via === "keepalive"
+      ? batch.transport.appendKeepalive(batch.input)
+      : batch.transport.append(batch.input)
+  sent.then(
+    () => {
+      parkedSending.delete(key)
+      const rest = (parked.get(key) ?? []).filter((each) => each !== batch)
+      if (rest.length > 0) parked.set(key, rest)
+      else parked.delete(key)
+      releaseParked()
+      sendParked(key, via)
+    },
+    (error: unknown) => {
+      parkedSending.delete(key)
+      if (isNetworkError(error)) markOffline()
+      if (!isRejectedRequest(error)) {
+        scheduleParkedRetry()
+        return
+      }
+      parked.delete(key)
+      batch.onError?.(SAVE_ERROR_MESSAGE)
+      releaseParked()
+    }
+  )
+}
+
+const retryParked = () => {
+  if (parkedTimer !== null) clearTimeout(parkedTimer)
+  parkedTimer = null
+  for (const key of parked.keys()) sendParked(key, "append")
+}
+
+// Sent with keepalive so it survives a page unload as well as an in-app navigation; batches
+// already held for the same owner go first.
+const handOff = (key: string, batches: ParkedBatch[]) => {
+  if (batches.length === 0) return
+  parkQueue(key, batches)
+  sendParked(key, "keepalive")
+}
+
+const park = (key: string, batches: ParkedBatch[]) => {
+  parkQueue(key, batches)
+  if (parked.has(key)) scheduleParkedRetry()
 }
 
 export type HttpContentProviderOptions = {
@@ -264,6 +297,7 @@ export const createHttpContentProvider = ({
   let loadRetryTimer: Timer | null = null
   let lastUnsaved = false
   let draining: Promise<void> | null = null
+  let keepaliveSending = false
   let pulling: Promise<void> | null = null
   let debounceTimer: Timer | null = null
   let maxWaitTimer: Timer | null = null
@@ -359,8 +393,8 @@ export const createHttpContentProvider = ({
     }
   }
 
-  // Stamped in its own transaction, which is not remote, so its update joins
-  // the first outbound batch next to the edit that caused it.
+  // Stamped in its own transaction, which is not remote, so its update goes out in or ahead of
+  // the first outbound batch.
   const stampOnFirstEdit = () => {
     if (stampChecked || !loaded) return
     stampChecked = true
@@ -491,27 +525,36 @@ export const createHttpContentProvider = ({
     await pullNow()
   }
 
+  // One batch at a time, oldest first: a later batch builds on the one before, so it never goes
+  // out behind one that failed.
+  const sendKeepaliveNext = () => {
+    const batch = outbox[0]
+    if (destroyed || sendHalted || keepaliveSending || !batch) return
+    keepaliveSending = true
+    transport.appendKeepalive(appendInput(batch)).then(
+      (result) => {
+        keepaliveSending = false
+        removeFromOutbox(batch.id)
+        if (!destroyed) {
+          adoptHead(result)
+          if (result.derivedChanged) onDerivedChange?.({ derived: result.derived })
+        }
+        notifySync()
+        sendKeepaliveNext()
+      },
+      (error: unknown) => {
+        keepaliveSending = false
+        if (!destroyed) handleSendError(error, batch)
+      }
+    )
+  }
+
   const sendKeepalive = () => {
     if (!loaded || destroyed) return
     clearBatchTimers()
     takePending()
     notifySync()
-    if (sendHalted) return
-    for (const batch of outbox) {
-      transport
-        .appendKeepalive(appendInput(batch))
-        .then((result) => {
-          removeFromOutbox(batch.id)
-          if (!destroyed) {
-            adoptHead(result)
-            if (result.derivedChanged) onDerivedChange?.({ derived: result.derived })
-          }
-          notifySync()
-        })
-        .catch((error: unknown) => {
-          if (!destroyed) handleSendError(error, batch)
-        })
-    }
+    sendKeepaliveNext()
   }
 
   const handleUpdate = (update: Uint8Array, origin: unknown) => {
@@ -523,9 +566,14 @@ export const createHttpContentProvider = ({
     ) {
       return
     }
-    pending.push(update)
+    // The stamp goes ahead of every unsent edit, so the first batch out carries it even when the
+    // edit that caused it is too big to share a batch.
+    if (origin === STAMP_ORIGIN) pending.unshift(update)
+    else {
+      stampOnFirstEdit()
+      pending.push(update)
+    }
     notifySync()
-    stampOnFirstEdit()
     scheduleFlush()
   }
 
@@ -617,11 +665,10 @@ export const createHttpContentProvider = ({
     if (sendHalted) {
       if (reportedFailureId !== outbox[0]?.id) onError?.(SAVE_ERROR_MESSAGE)
     } else {
-      for (const batch of outbox) {
-        const handed = { transport, input: appendInput(batch), onError }
-        if (waitingForReconnect) park(handed)
-        else handOff(handed)
-      }
+      const remaining = outbox.map((batch) => ({ transport, input: appendInput(batch), onError }))
+      const key = ownerKey(workspace, owner)
+      if (waitingForReconnect) park(key, remaining)
+      else handOff(key, remaining)
     }
     outbox = []
     clearBatchTimers()

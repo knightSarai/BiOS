@@ -12,7 +12,7 @@ import {
   type TRPCClient,
 } from "@trpc/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { disarmRoutine, isArmed } from "@/activities/timer-runner"
+import { armRoutine, disarmRoutine, isArmed } from "@/activities/timer-runner"
 import { registerActiveProvider } from "@/editor/active-providers"
 import {
   useDeleteActivity,
@@ -43,8 +43,14 @@ import {
   folderQuery,
   notebookTreeQuery,
 } from "./notebook-queries"
-import { optimisticMutationOptions, patch } from "./optimistic"
+import { invalidateAll, optimisticMutationOptions, patch } from "./optimistic"
 import { applyRoutine, resyncRunningRoutine } from "./routine-sync"
+
+// Spied on to see what a resync arms; it still arms for real.
+vi.mock("@/activities/timer-runner", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/activities/timer-runner")>()
+  return { ...actual, armRoutine: vi.fn(actual.armRoutine) }
+})
 
 // The hooks only wrap mutation options, so each one is driven by a MutationObserver here.
 vi.mock("@tanstack/react-query", async (importOriginal) => ({
@@ -59,6 +65,7 @@ const { server, callable } = vi.hoisted(() => {
     client: null as unknown,
     // A procedure listed here waits for the test to let it through or refuse it.
     held: new Map<string, Promise<"release" | "refuse">>(),
+    called: [] as string[],
   }
 
   // A refusal from the server, not a dropped connection.
@@ -76,6 +83,7 @@ const { server, callable } = vi.hoisted(() => {
       get: (_, key: string) => {
         if (key === "mutate" || key === "query") {
           return async (input: unknown) => {
+            server.called.push(path.join("."))
             const gate = server.held.get(path.join("."))
             if (gate && (await gate) === "refuse") throw refusal()
             const target = procedure(path) as Record<
@@ -106,6 +114,8 @@ afterEach(async () => {
   vi.unstubAllGlobals()
   server.client = null
   server.held.clear()
+  server.called = []
+  vi.mocked(armRoutine).mockClear()
   await Promise.all(opened.splice(0).map((handle) => handle.close()))
 })
 
@@ -445,6 +455,53 @@ describe("the routine timer shows a tap at once", () => {
     expect(isArmed(workspace, "r6")).toBe(true)
     expect(
       queryClient.getQueryState(routineQuery(workspace, "r6").queryKey)?.isInvalidated
+    ).toBe(true)
+  })
+
+  it("re-arms a skip made on another device on return, without writing", async () => {
+    const caller = await open()
+    const area = await seedActivity(caller, "r7", "Practice")
+    await caller.activities.createMany({
+      workspace,
+      activities: ["r7a", "r7b"].map((id) => ({
+        id,
+        areaId: area.id,
+        goalId: null,
+        parentId: "r7",
+        title: id === "r7a" ? "Scales" : "Pieces",
+        status: "todo" as const,
+        origin: null,
+      })),
+    })
+    for (const id of ["r7a", "r7b"]) {
+      await caller.activities.setTimer({
+        workspace,
+        id,
+        timer: { mode: "down", seconds: 600, sound: "bell" },
+      })
+    }
+    const queryClient = new QueryClient()
+    await applyRoutine(queryClient, workspace, {
+      activityId: "r7",
+      action: { kind: "playAll" },
+    })
+    await queryClient.fetchQuery(routineQuery(workspace, "r7"))
+    const armedCues = () =>
+      vi.mocked(armRoutine).mock.lastCall?.[0].cues.map((each) => each.cue)
+    expect(armedCues()).toEqual(["work", "finish"])
+
+    await caller.routines.act({ workspace, activityId: "r7", action: { kind: "next" } })
+    server.called = []
+    await resyncRunningRoutine(queryClient, workspace, false)
+
+    expect(server.called).not.toContain("routines.act")
+    expect(armedCues()).toEqual(["finish"])
+    expect(isArmed(workspace, "r7")).toBe(true)
+    expect(queryClient.getQueryData(routineQuery(workspace, "r7").queryKey)).toEqual(
+      await caller.routines.state({ workspace, activityId: "r7" })
+    )
+    expect(
+      queryClient.getQueryState(routineQuery(workspace, "r7").queryKey)?.isInvalidated
     ).toBe(true)
   })
 
@@ -858,6 +915,51 @@ describe("changes in flight together", () => {
     await icon
     expect(fetches).toHaveBeenCalledTimes(1)
     expect(shown()).toEqual({ name: "Review", icon: "star" })
+    unsubscribe()
+  })
+
+  it("holds a refetch asked for after a change settles until an overlapping change in flight settles", async () => {
+    const queryClient = new QueryClient()
+    const ITEM = ["overlap", "item"] as const
+    let stored = { name: "Practice", icon: "dot" }
+    const fetches = vi.fn(() => Promise.resolve({ ...stored }))
+    const observer = new QueryObserver(queryClient, { queryKey: [...ITEM], queryFn: fetches })
+    const unsubscribe = observer.subscribe(() => undefined)
+    await waitFor(() => queryClient.getQueryData([...ITEM]) !== undefined)
+    fetches.mockClear()
+
+    type Item = typeof stored
+    let landRename = () => undefined as void
+    const rename = optimisticMutationOptions<string, null>({
+      mutationFn: (name) =>
+        new Promise<null>((resolve) => {
+          landRename = () => {
+            stored = { ...stored, name }
+            resolve(null)
+          }
+        }),
+      patches: (name) => [patch<Item>([...ITEM], (item) => ({ ...item, name }))],
+      invalidates: () => [],
+      onError: () => undefined,
+    })
+    const followUp = optimisticMutationOptions<null, null>({
+      mutationFn: () => Promise.resolve(null),
+      invalidates: () => [],
+      afterSettled: (client) => invalidateAll(client, [["overlap"]]),
+    })
+    const shown = () => queryClient.getQueryData<Item>([...ITEM])
+
+    const renaming = start(queryClient, rename, "Review")
+    await waitFor(() => shown()?.name === "Review")
+    await start(queryClient, followUp, null)
+    await tick()
+    expect(fetches).not.toHaveBeenCalled()
+    expect(shown()).toEqual({ name: "Review", icon: "dot" })
+
+    landRename()
+    await renaming
+    await waitFor(() => fetches.mock.calls.length === 1)
+    expect(shown()).toEqual({ name: "Review", icon: "dot" })
     unsubscribe()
   })
 

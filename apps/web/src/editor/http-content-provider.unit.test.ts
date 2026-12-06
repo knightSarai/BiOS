@@ -11,6 +11,7 @@ import {
 import {
   DOCUMENT_FRAGMENT,
   META_MAP,
+  SCHEMA_VERSION,
   titledContentUpdate,
   updateSchemaVersion,
   versionKey,
@@ -179,6 +180,28 @@ const stamped = () => {
   Y.applyUpdateV2(ydoc, titledContentUpdate("Boxing plan"))
   ydoc.getMap(META_MAP).set(versionKey(1), true)
   return createServer([Y.encodeStateAsUpdateV2(ydoc)])
+}
+
+// The most requests the server ever had open at once.
+const trackConcurrency = (server: ReturnType<typeof createServer>) => {
+  const seen = { open: 0, most: 0 }
+  const track = <T>(request: () => Promise<T>) => {
+    seen.open += 1
+    seen.most = Math.max(seen.most, seen.open)
+    return request().finally(() => {
+      seen.open -= 1
+    })
+  }
+  const { append, appendKeepalive } = server.transport
+  server.transport.append = (input) => track(() => append(input))
+  server.transport.appendKeepalive = (input) => track(() => appendKeepalive(input))
+  return seen
+}
+
+// Two paragraphs that can't share a batch under a 400-byte budget.
+const typeTwoBatches = (ydoc: Y.Doc) => {
+  typeParagraph(ydoc, `Jab ${"x".repeat(250)}`)
+  typeParagraph(ydoc, `Cross ${"x".repeat(250)}`)
 }
 
 const setup = async (
@@ -399,6 +422,41 @@ describe("schema version stamp", () => {
     const saved = server.doc()
     expect(readShapes(saved.getMap<Y.Map<Y.Map<unknown>>>("drawings").get("drawing-1"))).toHaveLength(1)
     expect(saved.getMap(META_MAP).get("v1")).toBe(true)
+  })
+
+  it("sends the stamp first when the first edit is over the byte budget", async () => {
+    const { server, ydoc } = await loaded(seeded(), { maxBatchBytes: 100 })
+
+    typeParagraph(ydoc, "x".repeat(500))
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(server.calls.append).toHaveLength(2)
+    const [first, second] = server.calls.append
+    expect(updateSchemaVersion(base64ToBytes(first.update))).toBe(SCHEMA_VERSION)
+    expect(updateSchemaVersion(base64ToBytes(second.update))).toBe(0)
+    expect(paragraphs(server.doc())).toEqual(["x".repeat(500)])
+  })
+
+  it("sends the stamp first for a large edit made before the load", async () => {
+    let release = () => {}
+    const server = seeded()
+    const original = server.transport.load
+    server.transport.load = (input) =>
+      new Promise((resolve) => {
+        release = () => resolve(original(input))
+      })
+    const { ydoc, provider } = await setup(server, { maxBatchBytes: 100 })
+
+    ydoc.getMap("scratch").set("early", "x".repeat(500))
+    release()
+    await provider.whenLoaded
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(server.calls.append).toHaveLength(2)
+    expect(updateSchemaVersion(base64ToBytes(server.calls.append[0].update))).toBe(
+      SCHEMA_VERSION
+    )
+    expect(server.doc().getMap("scratch").get("early")).toBe("x".repeat(500))
   })
 
   it("stamps only once", async () => {
@@ -696,7 +754,7 @@ describe("offline", () => {
   })
 
   it("sends a single update over the byte budget on its own", async () => {
-    const { server, ydoc } = await loaded(seeded(), { maxBatchBytes: 100 })
+    const { server, ydoc } = await loaded(stamped(), { maxBatchBytes: 100 })
 
     typeParagraph(ydoc, "x".repeat(500))
     typeParagraph(ydoc, "Jab")
@@ -789,6 +847,41 @@ describe("keepalive", () => {
 
     expect(paragraphs(server.doc())).toEqual(["Jab"])
     expect(provider.hasUnsavedChanges()).toBe(false)
+  })
+
+  it("sends hidden-page batches one after another, oldest first", async () => {
+    const server = seeded()
+    const seen = trackConcurrency(server)
+    const { ydoc, provider } = await loaded(server, { maxBatchBytes: 400 })
+
+    typeTwoBatches(ydoc)
+    browser.dispatchEvent(new Event("pagehide"))
+    await settle()
+
+    expect(server.calls.keepalive).toHaveLength(2)
+    expect(seen.most).toBe(1)
+    expect(paragraphs(server.doc()).map((text) => text.split(" ")[0])).toEqual(["Jab", "Cross"])
+    expect(provider.hasUnsavedChanges()).toBe(false)
+  })
+
+  it("sends nothing behind a hidden-page batch the server rejects", async () => {
+    const { server, ydoc, onError } = await loaded(seeded(), { maxBatchBytes: 400 })
+
+    typeTwoBatches(ydoc)
+    server.state.failure = 400
+    browser.dispatchEvent(new Event("pagehide"))
+    await settle()
+    server.state.failure = null
+    browser.dispatchEvent(new Event("pagehide"))
+    page.dispatchEvent(new Event("visibilitychange"))
+    browser.dispatchEvent(new Event("focus"))
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(server.calls.keepalive).toHaveLength(1)
+    expect(server.calls.append).toEqual([])
+    expect(paragraphs(server.doc())).toEqual([])
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")
   })
 
   it("sends nothing when there is nothing to send", async () => {
@@ -1272,6 +1365,97 @@ describe("destroy", () => {
     server.state.failure = null
     await vi.advanceTimersByTimeAsync(5000)
     expect(paragraphs(server.doc())).toEqual(["Jab"])
+    expect(hasParkedContent()).toBe(false)
+  })
+
+  it("hands off its batches one after another, oldest first", async () => {
+    const server = seeded()
+    const seen = trackConcurrency(server)
+    const { ydoc, provider, hasParkedContent, onError } = await loaded(server, {
+      maxBatchBytes: 400,
+    })
+
+    typeTwoBatches(ydoc)
+    provider.destroy()
+    await settle()
+
+    expect(server.calls.keepalive).toHaveLength(2)
+    expect(new Set(server.calls.keepalive.map((call) => call.id)).size).toBe(2)
+    expect(seen.most).toBe(1)
+    expect(paragraphs(server.doc()).map((text) => text.split(" ")[0])).toEqual(["Jab", "Cross"])
+    expect(hasParkedContent()).toBe(false)
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it("hands off nothing behind a batch the server rejects", async () => {
+    const { server, ydoc, provider, hasParkedContent, onError } = await loaded(seeded(), {
+      maxBatchBytes: 400,
+    })
+
+    typeTwoBatches(ydoc)
+    server.state.failure = 413
+    provider.destroy()
+    await settle()
+    server.state.failure = null
+    browser.dispatchEvent(new Event("online"))
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(server.calls.keepalive).toHaveLength(1)
+    expect(server.calls.append).toEqual([])
+    expect(paragraphs(server.doc())).toEqual([])
+    expect(hasParkedContent()).toBe(false)
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")
+  })
+
+  it("resends held batches one after another and drops the rest behind a rejected one", async () => {
+    const server = seeded()
+    const seen = trackConcurrency(server)
+    const { ydoc, provider, hasParkedContent, onError } = await loaded(server, {
+      maxBatchBytes: 400,
+    })
+
+    server.state.failure = "network"
+    typeTwoBatches(ydoc)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(server.calls.append).toHaveLength(1)
+    const firstId = server.calls.append[0].id
+    provider.destroy()
+    await settle()
+    expect(hasParkedContent()).toBe(true)
+
+    server.state.failure = 400
+    await vi.advanceTimersByTimeAsync(5000)
+    server.state.failure = null
+    browser.dispatchEvent(new Event("online"))
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(server.calls.append.map((call) => call.id)).toEqual([firstId, firstId])
+    expect(seen.most).toBe(1)
+    expect(paragraphs(server.doc())).toEqual([])
+    expect(hasParkedContent()).toBe(false)
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")
+  })
+
+  it("resends held batches in order once the server is reachable", async () => {
+    const server = seeded()
+    const seen = trackConcurrency(server)
+    const { ydoc, provider, hasParkedContent } = await loaded(server, { maxBatchBytes: 400 })
+
+    server.state.failure = "network"
+    typeTwoBatches(ydoc)
+    await vi.advanceTimersByTimeAsync(250)
+    provider.destroy()
+    await settle()
+
+    server.state.failure = null
+    browser.dispatchEvent(new Event("online"))
+    await settle()
+
+    expect(server.calls.append).toHaveLength(3)
+    expect(seen.most).toBe(1)
+    expect(paragraphs(server.doc()).map((text) => text.split(" ")[0])).toEqual(["Jab", "Cross"])
     expect(hasParkedContent()).toBe(false)
   })
 })

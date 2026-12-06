@@ -133,7 +133,7 @@ const rollback = (queryClient: QueryClient, pending: Pending) =>
 const keep = (queryClient: QueryClient, pending: Pending) =>
   settle(queryClient, pending, true)
 
-const invalidateAll = (queryClient: QueryClient, keys: readonly QueryKey[]) =>
+const invalidateNow = (queryClient: QueryClient, keys: readonly QueryKey[]) =>
   Promise.all(
     keys.map((queryKey) => queryClient.invalidateQueries({ queryKey }))
   )
@@ -143,19 +143,17 @@ const uniqueKeys = (keys: readonly QueryKey[]) => [
 ]
 
 // A key some change still in flight shows a patch under waits until the last such change
-// settles, which then reads it along with its own.
-const invalidateWhenClear = (
-  queryClient: QueryClient,
-  keys: readonly QueryKey[]
-) => {
+// settles, which then reads it along with its own. Every read asked for goes through here, so a
+// settled change's follow-up work can't refetch over a change still on screen either.
+const invalidateAll = (queryClient: QueryClient, keys: readonly QueryKey[]) => {
   const state = inFlight.get(queryClient)
-  if (!state) return invalidateAll(queryClient, uniqueKeys(keys))
+  if (!state) return invalidateNow(queryClient, uniqueKeys(keys))
   const waiting = uniqueKeys([...state.deferredInvalidations, ...keys])
   const isBlocked = (queryKey: QueryKey) =>
     state.pending.some((each) => overlaps(each, queryKey))
   state.deferredInvalidations = waiting.filter(isBlocked)
   releaseIfIdle(queryClient, state)
-  return invalidateAll(
+  return invalidateNow(
     queryClient,
     waiting.filter((queryKey) => !isBlocked(queryKey))
   )
@@ -220,7 +218,7 @@ const optimisticMutationOptions = <TVariables, TData>(
     _result: { pending: Pending } | undefined,
     { client }: { client: QueryClient }
   ) => {
-    await invalidateWhenClear(client, options.invalidates(variables))
+    await invalidateAll(client, options.invalidates(variables))
     await options.afterSettled?.(client)
   },
 })

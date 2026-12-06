@@ -8,6 +8,7 @@ import {
   armRoutine,
   disarmPending,
   disarmRoutine,
+  hasArmed,
   isArmed,
   unlockAudio,
 } from "./timer-runner"
@@ -242,6 +243,7 @@ describe("the finish cue", () => {
     armAt(0, true)
     const finish = context.oscillators.filter((o) => o.startsAt === 210)
     expect(finish.length).toBeGreaterThan(0)
+    expect(hasArmed(WS)).toBe(true)
     const disconnected = () =>
       finish.filter((o) => vi.mocked(o.disconnect).mock.calls.length > 0)
 
@@ -249,6 +251,7 @@ describe("the finish cue", () => {
     armAt(10, false)
     expect(disconnected()).toEqual([])
     expect(isArmed(WS, "standup")).toBe(true)
+    expect(hasArmed(WS)).toBe(false)
 
     armAt(11, false, true)
     expect(disconnected()).toHaveLength(finish.length)

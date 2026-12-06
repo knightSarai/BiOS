@@ -1,5 +1,5 @@
 import { and, asc, eq } from "drizzle-orm"
-import { db } from "#db"
+import { db, type DB } from "#db"
 import { invitations, members, organizations, users } from "#db/schema"
 import { hasMemberRole } from "#permissions"
 
@@ -20,13 +20,16 @@ export const isWorkspaceSlugTaken = async (slug: string) =>
 
 // Only for undoing a workspace whose creation failed part-way; Better Auth's own
 // organization deletion stays blocked.
-export const discardWorkspaceRecords = (workspaceId: string) =>
-  db.transaction((tx) => {
-    tx.delete(invitations)
+export const discardWorkspaceRecords = async (
+  workspaceId: string,
+  database: DB = db
+) =>
+  database.transaction(async (tx) => {
+    await tx
+      .delete(invitations)
       .where(eq(invitations.organizationId, workspaceId))
-      .run()
-    tx.delete(members).where(eq(members.organizationId, workspaceId)).run()
-    tx.delete(organizations).where(eq(organizations.id, workspaceId)).run()
+    await tx.delete(members).where(eq(members.organizationId, workspaceId))
+    await tx.delete(organizations).where(eq(organizations.id, workspaceId))
   })
 
 export const listUserWorkspaces = async (userId: string) =>

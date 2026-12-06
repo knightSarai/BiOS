@@ -20,10 +20,12 @@
     "./db": "./src/db/index.ts",
     "./db/migrate": "./src/db/migrate.ts",
     "./db/schema": "./src/db/schema.ts",
+    "./migrations": "./src/migrations.ts",
     "./permissions": "./src/permissions/index.ts",
     "./services": "./src/services/index.ts",
     "./sqlite": "./src/sqlite.ts",
     "./system-user": "./src/system-user.ts",
+    "./turso": "./src/db/turso.ts",
     "./use-cases": "./src/use-cases/index.ts",
     "./utils": "./src/utils/index.ts",
     "./validation": "./src/validation.ts"
@@ -31,7 +33,7 @@
   "scripts": {
     "auth:schema": "BETTER_AUTH_URL=${BETTER_AUTH_URL:-http://localhost:3000} pnpm dlx auth@latest generate --config ./src/auth.ts --output ./src/db/better-auth.schema.ts --yes",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate",
+    "db:migrate": "tsx --env-file-if-exists=../../.env src/db/migrate-cli.ts",
     "db:studio": "drizzle-kit studio --port 5556",
     "make-admin": "tsx --env-file-if-exists=../../.env src/scripts/make-admin.ts",
     "lint": "eslint . --quiet",
@@ -39,6 +41,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@knight-os/core": "workspace:*",
+    "@tursodatabase/serverless": "catalog:",
     "better-auth": "catalog:",
     "better-sqlite3": "catalog:",
     "drizzle-orm": "catalog:",

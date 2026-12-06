@@ -4,7 +4,6 @@ import { join } from "node:path"
 
 // The server package opens its default stores on import, so point them at a throwaway folder.
 const dataDir = mkdtempSync(join(tmpdir(), "knight-os-files-test-"))
-process.env.AUTH_DATABASE_PATH = join(dataDir, "auth.db")
 process.env.APP_DATABASE_PATH = join(dataDir, "app.db")
 process.env.WORKSPACE_DATABASES_DIR = join(dataDir, "workspaces")
 process.env.BLOBS_DIR = join(dataDir, "blobs")
@@ -19,6 +18,8 @@ for (const key of [
   "TURSO_API_TOKEN",
   "TURSO_GROUP",
   "TURSO_USE_TURSODB",
+  "TURSO_DB_PREFIX",
+  "AUTH_DATABASE_PATH",
 ]) {
   delete process.env[key]
 }

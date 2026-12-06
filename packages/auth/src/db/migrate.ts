@@ -1,15 +1,13 @@
-import { fileURLToPath } from "node:url"
-import { drizzle } from "drizzle-orm/better-sqlite3"
-import { migrate } from "drizzle-orm/better-sqlite3/migrator"
-import { openSqlite } from "../sqlite"
+import { acquireLocalLibsqlClient } from "../sqlite"
+import { migrateAuthClient } from "./libsql"
 
-const migrationsFolder = fileURLToPath(new URL("./migrations", import.meta.url))
+export { AUTH_MIGRATIONS_TABLE, migrateAuthClient } from "./libsql"
 
-export const migrateAuthDb = (path: string) => {
-  const sqlite = openSqlite(path)
+export const migrateAuthDb = async (path: string) => {
+  const client = acquireLocalLibsqlClient(path)
   try {
-    migrate(drizzle({ client: sqlite }), { migrationsFolder })
+    await migrateAuthClient(client)
   } finally {
-    sqlite.close()
+    client.close()
   }
 }

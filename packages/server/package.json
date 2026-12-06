@@ -27,7 +27,7 @@
   },
   "scripts": {
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate",
+    "db:migrate": "tsx --env-file-if-exists=../../.env src/db/migrate-cli.ts",
     "db:studio": "drizzle-kit studio --port 5555",
     "lint": "eslint . --quiet",
     "test": "LOG_DISABLED=true vitest run",
@@ -38,8 +38,10 @@
     "@types/better-sqlite3": "catalog:",
     "@types/node": "catalog:",
     "@typescript/native": "catalog:",
+    "better-auth": "catalog:",
     "drizzle-kit": "catalog:drizzleRc",
     "eslint": "catalog:",
+    "tsx": "catalog:",
     "typescript": "catalog:",
     "typescript-eslint": "catalog:",
     "vitest": "catalog:"

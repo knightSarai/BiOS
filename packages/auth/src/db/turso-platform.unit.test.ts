@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest"
 import {
   createTursoPlatformClient,
+  normalizeTursoDbPrefix,
+  resolveTursoEnvConfig,
+  tursoAppDbNameFor,
   tursoDbNameFor,
   TursoPlatformError,
 } from "./turso-platform"
@@ -112,6 +115,161 @@ describe("tursoDbNameFor", () => {
     expect(tursoDbNameFor(id)).not.toBe(tursoDbNameFor(id.toLowerCase()))
     expect(tursoDbNameFor("ABC")).not.toBe(tursoDbNameFor("AbC"))
     expect(tursoDbNameFor("a_b")).not.toBe(tursoDbNameFor("a-b"))
+  })
+
+  it("prepends a database prefix", () => {
+    expect(tursoDbNameFor("alpha-123", "dev-")).toBe("dev-ws-alpha-123")
+  })
+
+  it("adds the trailing hyphen a prefix leaves out", () => {
+    expect(tursoDbNameFor("alpha-123", "dev")).toBe("dev-ws-alpha-123")
+  })
+
+  it("keeps the unprefixed name for an empty or missing prefix", () => {
+    expect(tursoDbNameFor("alpha-123", "")).toBe("ws-alpha-123")
+    expect(tursoDbNameFor("alpha-123", undefined)).toBe("ws-alpha-123")
+  })
+
+  it("prefixes hashed names for mixed-case ids", () => {
+    const id = "Ab3dEfGhIjKlMnOpQrStUvWxYz012345"
+    const name = tursoDbNameFor(id, "dev-")
+
+    expect(name).toMatch(/^dev-ws-ab3defghijklmnopqrstuvwxyz012345-[0-9a-f]{8}$/)
+    expect(name.slice("dev-".length)).toBe(tursoDbNameFor(id))
+    expect(name).toMatch(TURSO_DB_NAME)
+  })
+
+  it("keeps prefixed names within 64 characters", () => {
+    const longPrefix = `${"p".repeat(31)}-`
+
+    for (const prefix of ["dev-", longPrefix]) {
+      for (const id of ["a".repeat(56), "a".repeat(61), "B".repeat(100), "___"]) {
+        const name = tursoDbNameFor(id, prefix)
+        expect(name.length).toBeLessThanOrEqual(64)
+        expect(name).toMatch(TURSO_DB_NAME)
+        expect(name.startsWith(`${prefix}ws-`)).toBe(true)
+      }
+    }
+    expect(tursoDbNameFor("a".repeat(56), "dev-")).toBe(`dev-ws-${"a".repeat(56)}`)
+    expect(tursoDbNameFor("a".repeat(57), "dev-")).toMatch(/^dev-ws-a+-[0-9a-f]{8}$/)
+  })
+
+  it("rejects invalid prefixes", () => {
+    for (const prefix of ["Dev", "dev_", "-dev", "dev.", "dev ws"]) {
+      expect(() => tursoDbNameFor("alpha", prefix)).toThrow(
+        `Invalid Turso database prefix: ${prefix}`
+      )
+    }
+    expect(() => tursoDbNameFor("alpha", "p".repeat(32))).toThrow("longer than 32")
+    expect(normalizeTursoDbPrefix("p".repeat(31))).toBe(`${"p".repeat(31)}-`)
+  })
+})
+
+describe("tursoAppDbNameFor", () => {
+  it("names the control-plane database app, after the prefix", () => {
+    expect(tursoAppDbNameFor()).toBe("app")
+    expect(tursoAppDbNameFor("")).toBe("app")
+    expect(tursoAppDbNameFor("dev-")).toBe("dev-app")
+    expect(tursoAppDbNameFor("dev")).toBe("dev-app")
+    expect(tursoAppDbNameFor("dev-gate-1a2b3c4d-")).toBe("dev-gate-1a2b3c4d-app")
+  })
+
+  it("never collides with a workspace database name", () => {
+    for (const prefix of ["", "dev-"]) {
+      const appName = tursoAppDbNameFor(prefix)
+      for (const id of ["app", "a", "pp", "APP", "_app"]) {
+        expect(tursoDbNameFor(id, prefix)).not.toBe(appName)
+      }
+      expect(appName).toMatch(TURSO_DB_NAME)
+    }
+  })
+
+  it("rejects an invalid prefix", () => {
+    expect(() => tursoAppDbNameFor("Dev_")).toThrow(
+      "Invalid Turso database prefix: Dev_"
+    )
+  })
+})
+
+describe("resolveTursoEnvConfig", () => {
+  it("returns null when Turso is not configured", () => {
+    expect(resolveTursoEnvConfig({})).toBeNull()
+    expect(
+      resolveTursoEnvConfig({ TURSO_ORGANIZATION: "", TURSO_API_TOKEN: "" })
+    ).toBeNull()
+  })
+
+  it("refuses to run production without Turso", () => {
+    const message =
+      "Turso is not configured: production needs TURSO_ORGANIZATION and TURSO_API_TOKEN and never falls back to local SQLite files"
+    expect(() => resolveTursoEnvConfig({ NODE_ENV: "production" })).toThrow(
+      message
+    )
+    expect(() =>
+      resolveTursoEnvConfig({
+        NODE_ENV: "production",
+        TURSO_ORGANIZATION: "",
+        TURSO_API_TOKEN: "",
+      })
+    ).toThrow(message)
+    expect(
+      resolveTursoEnvConfig({
+        NODE_ENV: "production",
+        TURSO_ORGANIZATION: "acme",
+        TURSO_API_TOKEN: "secret",
+      })
+    ).toMatchObject({ organization: "acme", apiToken: "secret" })
+  })
+
+  it("refuses half a configuration", () => {
+    const message =
+      "Incomplete Turso configuration: both TURSO_ORGANIZATION and TURSO_API_TOKEN must be set"
+    expect(() => resolveTursoEnvConfig({ TURSO_ORGANIZATION: "acme" })).toThrow(
+      message
+    )
+    expect(() => resolveTursoEnvConfig({ TURSO_API_TOKEN: "secret" })).toThrow(
+      message
+    )
+  })
+
+  it("applies defaults for the optional settings", () => {
+    expect(
+      resolveTursoEnvConfig({ TURSO_ORGANIZATION: "acme", TURSO_API_TOKEN: "secret" })
+    ).toEqual({
+      organization: "acme",
+      apiToken: "secret",
+      group: "default",
+      useTursoDb: false,
+      dbPrefix: "",
+    })
+  })
+
+  it("reads the group, tursodb flag and normalized prefix", () => {
+    expect(
+      resolveTursoEnvConfig({
+        TURSO_ORGANIZATION: "acme",
+        TURSO_API_TOKEN: "secret",
+        TURSO_GROUP: "eu",
+        TURSO_USE_TURSODB: "true",
+        TURSO_DB_PREFIX: "dev",
+      })
+    ).toEqual({
+      organization: "acme",
+      apiToken: "secret",
+      group: "eu",
+      useTursoDb: true,
+      dbPrefix: "dev-",
+    })
+  })
+
+  it("rejects an invalid TURSO_DB_PREFIX", () => {
+    expect(() =>
+      resolveTursoEnvConfig({
+        TURSO_ORGANIZATION: "acme",
+        TURSO_API_TOKEN: "secret",
+        TURSO_DB_PREFIX: "Dev_",
+      })
+    ).toThrow("Invalid Turso database prefix: Dev_")
   })
 })
 
@@ -286,5 +444,32 @@ describe("createTursoPlatformClient", () => {
         authorization: "full-access",
       })
     ).rejects.toMatchObject({ name: "TursoPlatformError", status: 400 })
+  })
+
+  it("passes an abort signal to every request", async () => {
+    const fetchImpl = fakeFetch({ status: 404 })
+
+    await clientWith(fetchImpl).getDatabase("ws-alpha")
+
+    expect(requestAt(fetchImpl, 0).init.signal).toBeInstanceOf(AbortSignal)
+  })
+
+  it("aborts a Platform API request that outlives the timeout", async () => {
+    const hanging = vi.fn(
+      (_url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason))
+        })
+    )
+    const client = createTursoPlatformClient({
+      organization: "acme",
+      apiToken: "platform-token",
+      fetchImpl: hanging as unknown as typeof fetch,
+      timeoutMs: 20,
+    })
+
+    await expect(client.getDatabase("ws-alpha")).rejects.toMatchObject({
+      name: "TimeoutError",
+    })
   })
 })

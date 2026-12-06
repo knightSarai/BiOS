@@ -9,11 +9,17 @@ import { drizzle as drizzleServerless } from "drizzle-orm/tursodatabase-serverle
 import { migrate as migrateServerless } from "drizzle-orm/tursodatabase-serverless/migrator"
 import { resolveDataPath } from "@knight-os/auth/sqlite"
 import {
-  now,
-  parseUtc,
-  secondsBetween,
-  type UtcDatetime,
-} from "@knight-os/core/datetime"
+  createTursoPlatformClient,
+  resolveTursoEnvConfig,
+  resolveTursoEnvSettings,
+  tokenExpiresSoon,
+  tokenStillValid,
+  tursoDbNameFor,
+  type TursoEnvSettings,
+  type TursoPlatformClient,
+  type TursoToken,
+} from "@knight-os/auth/turso"
+import type { UtcDatetime } from "@knight-os/core/datetime"
 import { BadRequestError } from "@knight-os/core/errors"
 import {
   compactWorkspaceContent,
@@ -27,13 +33,8 @@ import {
   type WithTransaction,
 } from "@knight-os/data/db"
 import { migrationsFolder as dataMigrationsFolder } from "@knight-os/data/migrations-folder"
-import {
-  createTursoPlatformClient,
-  tursoDbNameFor,
-  type TursoPlatformClient,
-  type TursoToken,
-} from "./turso-platform"
-import { logger } from "#services"
+import { logger } from "#services/logger"
+import { onShutdown } from "./shutdown"
 
 export type WorkspaceDatabase = {
   db: DataDb
@@ -69,6 +70,7 @@ export type WorkspacePlatform = Pick<
 export type TursoRegistryOptions = {
   group?: string
   useTursoDb?: boolean
+  dbPrefix?: string
   connect?: CloudConnector
 } & (
   | { organization: string; apiToken: string }
@@ -98,7 +100,6 @@ type OpenedWorkspace = {
 type OpenedMeta = Pick<OpenedWorkspace, "dbName" | "hostname" | "tokenExpiresAt">
 
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_-]+$/
-const TOKEN_REFRESH_MARGIN_SECONDS = 3600
 const DEFAULT_COMPACTION_INTERVAL_MS = 5 * 60_000
 
 export const connectLocalWorkspace = async (
@@ -132,29 +133,20 @@ const connectCloud: CloudConnector = async ({
   }
 }
 
+type ResolvedTurso = TursoRegistryOptions & TursoEnvSettings
+
 // Temp-dir callers pass `dataDir` and stay on local files even when Cloud credentials are set.
 const resolveTurso = ({
   dataDir,
   turso,
-}: WorkspaceRegistryOptions): TursoRegistryOptions | null => {
-  if (turso) return turso
+}: WorkspaceRegistryOptions): ResolvedTurso | null => {
+  if (turso) return { ...turso, ...resolveTursoEnvSettings(turso) }
   if (dataDir !== undefined) return null
-  const organization = process.env.TURSO_ORGANIZATION
-  const apiToken = process.env.TURSO_API_TOKEN
-  if (Boolean(organization) !== Boolean(apiToken)) {
-    throw new Error(
-      "Incomplete Turso configuration: both TURSO_ORGANIZATION and TURSO_API_TOKEN must be set"
-    )
-  }
-  return organization && apiToken ? { organization, apiToken } : null
+  return resolveTursoEnvConfig()
 }
 
-const expiresSoon = (expiresAt: UtcDatetime) =>
-  secondsBetween(parseUtc(now()), expiresAt) <= TOKEN_REFRESH_MARGIN_SECONDS
-
 const stillValid = (entry: OpenedWorkspace) =>
-  entry.tokenExpiresAt !== null &&
-  secondsBetween(parseUtc(now()), entry.tokenExpiresAt) > 0
+  entry.tokenExpiresAt !== null && tokenStillValid(entry.tokenExpiresAt)
 
 export const createWorkspaceRegistry = (
   options: WorkspaceRegistryOptions = {}
@@ -167,9 +159,9 @@ export const createWorkspaceRegistry = (
   } = options
   const turso = resolveTurso(options)
   const mode: "local" | "turso" = turso ? "turso" : "local"
-  const group = turso?.group ?? (process.env.TURSO_GROUP || "default")
-  const useTursoDb =
-    turso?.useTursoDb ?? process.env.TURSO_USE_TURSODB === "true"
+  const group = turso?.group ?? "default"
+  const useTursoDb = turso?.useTursoDb ?? false
+  const dbPrefix = turso?.dbPrefix ?? ""
   const platform: WorkspacePlatform | null = !turso
     ? null
     : "platform" in turso
@@ -198,7 +190,7 @@ export const createWorkspaceRegistry = (
   }
 
   const currentGroupToken = (cloud: WorkspacePlatform) => {
-    if (groupToken && !expiresSoon(groupToken.expiresAt)) {
+    if (groupToken && !tokenExpiresSoon(groupToken.expiresAt)) {
       return Promise.resolve(groupToken)
     }
     refreshingGroupToken ??= cloud
@@ -280,7 +272,7 @@ export const createWorkspaceRegistry = (
     cloud: WorkspacePlatform,
     workspaceId: string
   ): Promise<OpenedWorkspace> => {
-    const dbName = tursoDbNameFor(workspaceId)
+    const dbName = tursoDbNameFor(workspaceId, dbPrefix)
     const { hostname } = await cloud.ensureDatabase(dbName, {
       group,
       useTursoDb,
@@ -300,7 +292,7 @@ export const createWorkspaceRegistry = (
     platform ? openCloud(platform, workspaceId) : openLocal(workspaceId)
 
   const isUsable = (entry: OpenedWorkspace) =>
-    entry.tokenExpiresAt === null || !expiresSoon(entry.tokenExpiresAt)
+    entry.tokenExpiresAt === null || !tokenExpiresSoon(entry.tokenExpiresAt)
 
   const ensureOpened = (workspaceId: string): Promise<OpenedWorkspace> => {
     const cached = opened.get(workspaceId)
@@ -455,19 +447,6 @@ export const workspaceRegistry = createWorkspaceRegistry()
 const isTestRuntime =
   process.env.VITEST !== undefined || process.env.NODE_ENV === "test"
 
-// Re-raises the signal once the handles close, so the default exit still happens when
-// nothing else listens for it.
-const closeOnSignal = (signal: NodeJS.Signals) => {
-  process.once(signal, () => {
-    workspaceRegistry.stopCompactionSweep()
-    void workspaceRegistry.closeAll().finally(() => {
-      if (process.listenerCount(signal) === 0) process.kill(process.pid, signal)
-    })
-  })
-}
+if (!isTestRuntime) workspaceRegistry.startCompactionSweep()
 
-if (!isTestRuntime) {
-  workspaceRegistry.startCompactionSweep()
-  closeOnSignal("SIGTERM")
-  closeOnSignal("SIGINT")
-}
+onShutdown(workspaceRegistry.stopCompactionSweep, workspaceRegistry.closeAll)

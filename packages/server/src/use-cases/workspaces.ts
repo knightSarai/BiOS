@@ -52,7 +52,14 @@ export const createWorkspace = async (
       ...input.general,
     })
   } catch (error) {
-    discardWorkspaceRecords(workspace.id)
+    try {
+      await discardWorkspaceRecords(workspace.id)
+    } catch (rollbackError) {
+      ctx.logger.error(
+        { err: rollbackError, workspaceId: workspace.id },
+        "Failed to discard workspace records after settings failed to save"
+      )
+    }
     throw error
   }
 

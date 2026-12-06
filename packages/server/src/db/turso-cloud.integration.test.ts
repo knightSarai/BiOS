@@ -3,9 +3,24 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { connect as connectSync } from "@tursodatabase/sync"
+import { betterAuth } from "better-auth"
 import { and, eq, isNull, sql } from "drizzle-orm"
 import { afterAll, describe, expect, it } from "vitest"
+import { buildAuthOptions } from "@knight-os/auth"
+import { discardWorkspaceRecords } from "@knight-os/auth/data-access"
+import {
+  AUTH_MIGRATIONS_TABLE,
+  createAuthDb,
+  members,
+  organizations,
+} from "@knight-os/auth/db"
+import { isForeignKeyViolation } from "@knight-os/auth/sqlite"
+import { createTursoAppDbCoordinator } from "@knight-os/auth/turso"
 import { now, parseUtc, secondsBetween } from "@knight-os/core/datetime"
+import {
+  DEFAULT_PREFERENCES,
+  DEFAULT_WORKSPACE_GENERAL_SETTINGS,
+} from "@knight-os/core/schemas"
 import {
   base64ToBytes,
   buildReplaceTitleUpdate,
@@ -22,8 +37,12 @@ import {
   schemaVersion,
   timeEntries,
 } from "@knight-os/data/schema"
+import { makeRepos as makeAppRepos } from "#data-access/make-repos"
+import { APP_MIGRATIONS_TABLE, createAppDbHandle } from "./connection"
 import {
   createTursoPlatformClient,
+  normalizeTursoDbPrefix,
+  tursoAppDbNameFor,
   tursoDbNameFor,
 } from "./turso-platform"
 import {
@@ -37,6 +56,7 @@ const cloudEnv = (key: string) => process.env[`TEST_${key}`] ?? process.env[key]
 
 const organization = cloudEnv("TURSO_ORGANIZATION")
 const apiToken = cloudEnv("TURSO_API_TOKEN")
+const dbPrefix = cloudEnv("TURSO_DB_PREFIX")
 const hasTursoCloud = Boolean(organization && apiToken)
 
 const CLOUD_TIMEOUT = 120_000
@@ -47,6 +67,7 @@ describe.runIf(hasTursoCloud)("Turso Cloud driver contract & release gate", () =
     ...credentials,
     group: cloudEnv("TURSO_GROUP") || "default",
     useTursoDb: cloudEnv("TURSO_USE_TURSODB") === "true",
+    dbPrefix,
   }
   const platform = createTursoPlatformClient(credentials)
   const workspaceId = `gate-${randomBytes(4).toString("hex")}`
@@ -75,7 +96,7 @@ describe.runIf(hasTursoCloud)("Turso Cloud driver contract & release gate", () =
     try {
       await Promise.allSettled(registries.map((registry) => registry.closeAll()))
     } finally {
-      await platform.deleteDatabase(tursoDbNameFor(workspaceId))
+      await platform.deleteDatabase(tursoDbNameFor(workspaceId, dbPrefix))
       for (const dir of scratchDirs) rmSync(dir, { recursive: true, force: true })
     }
   }, CLOUD_TIMEOUT)
@@ -342,4 +363,193 @@ describe.runIf(hasTursoCloud)("Turso Cloud driver contract & release gate", () =
       CLOUD_TIMEOUT
     )
   })
+})
+
+const MAX_DB_PREFIX_LENGTH = 32
+const GATE_SUFFIX_LENGTH = "gate-".length + 8 + "-".length
+
+// Truncates the configured prefix so `<base>-gate-<hex>-` always fits Turso's 32-character
+// prefix limit and never ends the base on a hyphen.
+const gatePrefixFor = (base: string | undefined) => {
+  const room = MAX_DB_PREFIX_LENGTH - GATE_SUFFIX_LENGTH - "-".length
+  const trimmed = normalizeTursoDbPrefix(base)
+    .replace(/-+$/, "")
+    .slice(0, room)
+    .replace(/-+$/, "")
+  return `${trimmed ? `${trimmed}-` : ""}gate-${randomBytes(4).toString("hex")}-`
+}
+
+const createControlPlaneGate = () => {
+  const credentials = { organization: organization ?? "", apiToken: apiToken ?? "" }
+  const gatePrefix = gatePrefixFor(dbPrefix)
+  const coordinator = createTursoAppDbCoordinator({
+    ...credentials,
+    group: cloudEnv("TURSO_GROUP") || "default",
+    useTursoDb: cloudEnv("TURSO_USE_TURSODB") === "true",
+    dbPrefix: gatePrefix,
+  })
+  const authDb = createAuthDb({ turso: coordinator })
+  return {
+    platform: createTursoPlatformClient(credentials),
+    gatePrefix,
+    coordinator,
+    authDb,
+    appDb: createAppDbHandle({ turso: coordinator }),
+    auth: betterAuth(buildAuthOptions(authDb)),
+  }
+}
+
+// A throwaway prefix (e.g. dev-gate-1a2b3c4d-app) so the suite never touches the real
+// <prefix>app control-plane database. Nothing is built unless Cloud credentials are set.
+describe("Turso Cloud control-plane gate prefix", () => {
+  it("keeps the gate prefix within Turso's limits for any configured prefix", () => {
+    for (const base of [
+      undefined,
+      "dev",
+      "dev-",
+      "a".repeat(18),
+      "b".repeat(31),
+      "ab-".repeat(10),
+    ]) {
+      const prefix = gatePrefixFor(base)
+      expect(prefix.length).toBeLessThanOrEqual(MAX_DB_PREFIX_LENGTH)
+      expect(normalizeTursoDbPrefix(prefix)).toBe(prefix)
+    }
+  })
+})
+
+describe.runIf(hasTursoCloud)("Turso Cloud single control-plane database", () => {
+  const gate = hasTursoCloud ? createControlPlaneGate() : null
+  const requireGate = () => {
+    if (!gate) throw new Error("Turso Cloud is not configured")
+    return gate
+  }
+
+  afterAll(async () => {
+    const { authDb, appDb, platform, gatePrefix } = requireGate()
+    try {
+      authDb.$client.close()
+      await appDb.close()
+    } finally {
+      await platform.deleteDatabase(tursoAppDbNameFor(gatePrefix))
+    }
+  }, CLOUD_TIMEOUT)
+
+  it(
+    "names the throwaway control-plane database after the gate prefix",
+    () => {
+      const { coordinator, gatePrefix } = requireGate()
+      expect(coordinator.dbName).toBe(`${gatePrefix}app`)
+      expect(coordinator.dbName).not.toBe(tursoAppDbNameFor(dbPrefix))
+    }
+  )
+
+  it(
+    "enforces foreign keys on the Cloud auth client",
+    async () => {
+      const { authDb } = requireGate()
+      const { rows } = await authDb.$client.execute("PRAGMA foreign_keys")
+      expect(Number(rows[0]?.[0])).toBe(1)
+
+      const organizationId = `gate-fk-${randomBytes(4).toString("hex")}`
+      await authDb.insert(organizations).values({
+        id: organizationId,
+        name: "Gate FK",
+        slug: organizationId,
+        createdAt: now(),
+      })
+      const orphan = await authDb
+        .insert(members)
+        .values({
+          id: `${organizationId}-member`,
+          organizationId,
+          userId: "missing-user",
+          role: "member",
+          createdAt: now(),
+        })
+        .catch((error: unknown) => error)
+
+      expect(isForeignKeyViolation(orphan)).toBe(true)
+
+      const inTransaction = await authDb.transaction(async (tx) => {
+        const [pragma] = await tx.all<Record<string, unknown>>("PRAGMA foreign_keys")
+        const failure = await tx
+          .insert(members)
+          .values({
+            id: `${organizationId}-tx-member`,
+            organizationId,
+            userId: "missing-user",
+            role: "member",
+            createdAt: now(),
+          })
+          .catch((error: unknown) => error)
+        return { foreignKeys: Number(Object.values(pragma ?? {})[0]), failure }
+      })
+      expect(inTransaction.foreignKeys).toBe(1)
+      expect(isForeignKeyViolation(inTransaction.failure)).toBe(true)
+
+      await authDb.$client.execute({
+        sql: "delete from organizations where id = ?",
+        args: [organizationId],
+      })
+    },
+    CLOUD_TIMEOUT
+  )
+
+  it(
+    "serves better-auth, settings and workspace discard from the one Cloud database",
+    async () => {
+      const { auth, authDb, appDb } = requireGate()
+      const { user } = await auth.api.createUser({
+        body: {
+          name: "Gate",
+          email: `gate-${randomBytes(4).toString("hex")}@example.test`,
+          password: "correct-horse-battery-staple",
+        },
+      })
+      const organization = await auth.api.createOrganization({
+        body: { name: "Gate", slug: `gate-${randomBytes(4).toString("hex")}`, userId: user.id },
+      })
+      if (!organization) throw new Error("expected an organization")
+
+      const db = await appDb.get()
+      const owner = (await authDb.query.users.findMany()).find((row) => row.id === user.id)
+      if (!owner) throw new Error("expected the owner row")
+      const repos = makeAppRepos(db, { user: owner })
+      await repos.workspaceSettings.saveGeneral(organization.id, {
+        ...DEFAULT_WORKSPACE_GENERAL_SETTINGS,
+        timezone: "Australia/Brisbane",
+      })
+      await repos.userSettings.save(DEFAULT_PREFERENCES)
+
+      expect(
+        (await repos.workspaceSettings.byWorkspaceId(organization.id))?.general.timezone
+      ).toBe("Australia/Brisbane")
+      expect(await repos.userSettings.get()).toEqual(DEFAULT_PREFERENCES)
+      expect(
+        await db.all(sql`select id from organizations where id = ${organization.id}`)
+      ).toEqual([{ id: organization.id }])
+
+      await discardWorkspaceRecords(organization.id, authDb)
+
+      expect(
+        await db.all(sql`select id from organizations where id = ${organization.id}`)
+      ).toEqual([])
+      expect(
+        await db.all(sql`select id from members where organization_id = ${organization.id}`)
+      ).toEqual([])
+
+      for (const table of [AUTH_MIGRATIONS_TABLE, APP_MIGRATIONS_TABLE]) {
+        const [applied] = await db.all<{ count: number }>(
+          sql`select count(*) as count from ${sql.identifier(table)}`
+        )
+        expect(applied?.count).toBeGreaterThan(0)
+      }
+      const legacy = await db.all(
+        sql`select name from sqlite_master where type = 'table' and name = '__drizzle_migrations'`
+      )
+      expect(legacy).toEqual([])
+    },
+    CLOUD_TIMEOUT
+  )
 })

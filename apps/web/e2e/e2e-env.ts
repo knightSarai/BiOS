@@ -20,7 +20,6 @@ const serverEnv = {
   NODE_ENV: "development",
   // Server-side rendering calls the API on this port.
   PORT: String(port),
-  AUTH_DATABASE_PATH: join(dataDir, "auth.db"),
   APP_DATABASE_PATH: join(dataDir, "app.db"),
   WORKSPACE_DATABASES_DIR: join(dataDir, "workspaces"),
   // Uploads land in the run's temp folder and use the local store, never a real bucket or CDN host.
@@ -37,6 +36,7 @@ const serverEnv = {
   TURSO_API_TOKEN: "",
   TURSO_GROUP: "",
   TURSO_USE_TURSODB: "",
+  TURSO_DB_PREFIX: "",
 }
 
 export {

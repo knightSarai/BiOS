@@ -124,29 +124,29 @@ export const appliedMigrationCount = async (
   return Number(row?.n ?? 0)
 }
 
+const CONTROL_PLANE_PACKAGES = [
+  { migrationsTable: "__drizzle_migrations_auth", packageTable: "users" },
+  { migrationsTable: "__drizzle_migrations_app", packageTable: "user_settings" },
+] as const
+
 // A database migrated before auth and settings shared one file has the package's tables but
 // tracks them in `__drizzle_migrations`, so the new table would re-run CREATE TABLE. An empty
-// package table (an aborted drizzle-kit run) tracks nothing either.
-export const assertNotLegacyControlPlane = async ({
-  query,
-  migrationsTable,
-  packageTable,
-}: {
-  query: MigrationQuery
-  migrationsTable: string
-  packageTable: string
-}) => {
-  const legacy =
-    (await tableExists(query, LEGACY_MIGRATIONS_TABLE)) &&
-    (await appliedMigrationCount(query, migrationsTable)) === 0 &&
-    (await tableExists(query, packageTable))
-  if (!legacy) return
-  throw new Error(
-    `This control-plane database predates consolidation: auth and settings now share one database ` +
-      `tracked by separate migration tables (__drizzle_migrations_auth / __drizzle_migrations_app), ` +
-      `but it has "${packageTable}" tracked in ${LEGACY_MIGRATIONS_TABLE}. ` +
-      `Delete the legacy data/auth.db and data/app.db files, then restart.`
-  )
+// package table (an aborted drizzle-kit run) tracks nothing either. Both packages share the
+// file, so each one checks both before either applies DDL.
+export const assertNotLegacyControlPlane = async (query: MigrationQuery) => {
+  if (!(await tableExists(query, LEGACY_MIGRATIONS_TABLE))) return
+  for (const { migrationsTable, packageTable } of CONTROL_PLANE_PACKAGES) {
+    const legacy =
+      (await appliedMigrationCount(query, migrationsTable)) === 0 &&
+      (await tableExists(query, packageTable))
+    if (!legacy) continue
+    throw new Error(
+      `This control-plane database predates consolidation: auth and settings now share one database ` +
+        `tracked by separate migration tables (__drizzle_migrations_auth / __drizzle_migrations_app), ` +
+        `but it has "${packageTable}" tracked in ${LEGACY_MIGRATIONS_TABLE}. ` +
+        `Delete the legacy data/auth.db and data/app.db files, then restart.`
+    )
+  }
 }
 
 // Concurrent initializers (two processes, or Cloud replicas) can both read an empty migration

@@ -452,13 +452,15 @@ describe("Turso Cloud control-plane database", () => {
 
     const doomedApp = appDb.get()
     const doomedAuth = authDb.$client.execute("select 1")
-    await appDb.close()
+    const closingApp = appDb.close()
     authDb.$client.close()
     const nextApp = appDb.get()
     const nextAuth = authDb.$client.execute("select 1 as one")
     control.holdGroupTokens = null
     hold.resolve()
+    await closingApp
 
+    expect(appCloses).toEqual([0])
     await expect(doomedApp).rejects.toThrow("closed while opening")
     await expect(doomedAuth).rejects.toThrow("closed while opening")
     expect(await tableNames(await nextApp)).toEqual(CONTROL_PLANE_TABLES)
@@ -469,6 +471,43 @@ describe("Turso Cloud control-plane database", () => {
     })
     expect(appConnects).toHaveLength(2)
     expect(authClients).toHaveLength(2)
+  })
+  it("waits in close() until a superseded open has closed its connection", async () => {
+    const { coordinator, fileFor } = setup()
+    const connectGate = deferred()
+    const closeGate = deferred()
+    const events: string[] = []
+    const handle = createAppDbHandle({
+      turso: coordinator,
+      connect: async (target) => {
+        await connectGate.promise
+        const connection = await connectLocalAppDb(fileFor(target.url), {
+          runMigrations: target.runMigrations,
+        })
+        return {
+          db: connection.db,
+          close: async () => {
+            events.push("close started")
+            await closeGate.promise
+            await connection.close()
+            events.push("closed")
+          },
+        }
+      },
+    })
+
+    const doomed = handle.get()
+    const closing = handle.close().then(() => {
+      events.push("close resolved")
+    })
+    connectGate.resolve()
+
+    await expect(doomed).rejects.toThrow("closed while opening")
+    await vi.waitFor(() => expect(events).toEqual(["close started"]))
+    expect(await notWithin(50, closing)).toBe("blocked")
+    closeGate.resolve()
+    await closing
+    expect(events).toEqual(["close started", "closed", "close resolved"])
   })
 })
 

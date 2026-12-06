@@ -369,68 +369,179 @@ describe("enforceForeignKeys transactions", () => {
 })
 
 type HranaStep = { stmt: { sql: string } }
-type HranaCursorRequest = { baton: string | null; batch: { steps: HranaStep[] } }
+type HranaRequest = { type: string; sql?: string; batch?: { steps: HranaStep[] } }
+type HranaBody = {
+  baton: string | null
+  batch?: { steps: HranaStep[] }
+  requests?: HranaRequest[]
+}
+type HranaStream = { inTransaction: boolean }
 
-// Speaks just enough Hrana v3 over `fetch` for the real compat client: every successful cursor
-// call hands out a new baton, and a scripted failure drops it like a 503 or an expired stream.
+const TRANSACTION_START = /^\s*BEGIN\b/i
+const TRANSACTION_END = /^\s*(COMMIT|ROLLBACK)\b/i
+
+// Speaks just enough Hrana v3 over `fetch` for the real compat client: every successful call
+// hands out a new baton for the same server stream, the stream tracks whether a transaction is
+// open (answering compat's autocommit probes), and a scripted failure stands in for a 503, an
+// expired baton or a SQL error.
 const fakeHrana = () => {
   const requests: Array<{ baton: string | null; sql: string }> = []
-  const failures: Array<{ sql: string; response: () => Response }> = []
+  const pipelines: Array<{ baton: string | null; key: string }> = []
+  const failures: Array<{ key: string; response: () => Response }> = []
+  const sqlErrors: Array<{ sql: string; message: string; code: string }> = []
+  const streams = new Map<string, HranaStream>()
   let batons = 0
 
   const ndjson = (lines: unknown[]) =>
     new Response(`${lines.map((line) => JSON.stringify(line)).join("\n")}\n`)
 
-  const fetchFake = async (input: string | URL, init?: RequestInit) => {
-    const url = String(input)
-    const body = JSON.parse(String(init?.body)) as HranaCursorRequest & {
-      requests?: Array<{ type: string }>
-    }
-    if (!url.endsWith("/v3/cursor")) {
-      return Response.json({
-        baton: null,
-        base_url: null,
-        results: (body.requests ?? []).map((request) => ({
-          type: "ok",
-          response: { type: request.type, is_autocommit: true },
-        })),
-      })
-    }
-    const sql = body.batch.steps[0]?.stmt.sql ?? ""
-    requests.push({ baton: body.baton, sql })
-    const index = failures.findIndex((failure) => failure.sql === sql)
-    if (index !== -1) {
-      const [failure] = failures.splice(index, 1)
-      if (failure) return failure.response()
-    }
+  const streamFor = (baton: string | null): HranaStream =>
+    (baton === null ? undefined : streams.get(baton)) ?? { inTransaction: false }
+
+  const handOut = (stream: HranaStream) => {
     batons += 1
+    const baton = `baton-${batons}`
+    streams.set(baton, stream)
+    return baton
+  }
+
+  const apply = (stream: HranaStream, sql: string) => {
+    for (const statement of sql.split(";")) {
+      if (TRANSACTION_START.test(statement)) stream.inTransaction = true
+      if (TRANSACTION_END.test(statement)) stream.inTransaction = false
+    }
+  }
+
+  const take = <T extends object>(queue: T[], matches: (entry: T) => boolean) => {
+    const index = queue.findIndex(matches)
+    if (index === -1) return undefined
+    const [entry] = queue.splice(index, 1)
+    return entry
+  }
+
+  const probe = (stream: HranaStream) =>
+    stream.inTransaction
+      ? []
+      : [
+          { type: "step_begin", step: 1, cols: [] },
+          { type: "step_end", step: 1, affected_row_count: 0 },
+        ]
+
+  const cursor = (body: HranaBody) => {
+    const sql = body.batch?.steps[0]?.stmt.sql ?? ""
+    requests.push({ baton: body.baton, sql })
+    const failure = take(failures, (entry) => entry.key === sql)
+    if (failure) return failure.response()
+    const stream = streamFor(body.baton)
+    const baton = handOut(stream)
+    const sqlError = take(sqlErrors, (entry) => entry.sql === sql)
+    if (sqlError) {
+      return ndjson([
+        { baton, base_url: null },
+        { type: "step_begin", step: 0, cols: [] },
+        {
+          type: "step_error",
+          step: 0,
+          error: { message: sqlError.message, code: sqlError.code },
+        },
+        ...probe(stream),
+      ])
+    }
+    apply(stream, sql)
     return ndjson([
-      { baton: `baton-${batons}`, base_url: null },
+      { baton, base_url: null },
       { type: "step_begin", step: 0, cols: [] },
       { type: "step_end", step: 0, affected_row_count: 0 },
-      { type: "step_begin", step: 1, cols: [] },
-      { type: "step_end", step: 1, affected_row_count: 0 },
+      ...probe(stream),
     ])
   }
 
-  const failOnce = (sql: string, response: () => Response) => {
-    failures.push({ sql, response })
+  const pipeline = (body: HranaBody) => {
+    const pipelineRequests = body.requests ?? []
+    const key = `pipeline:${pipelineRequests[0]?.type ?? ""}`
+    pipelines.push({ baton: body.baton, key })
+    const failure = take(failures, (entry) => entry.key === key)
+    if (failure) return failure.response()
+    const stream = streamFor(body.baton)
+    if (key === "pipeline:close") {
+      return Response.json({
+        baton: null,
+        base_url: null,
+        results: [{ type: "ok", response: { type: "close" } }],
+      })
+    }
+    for (const request of pipelineRequests) {
+      if (request.sql) apply(stream, request.sql)
+      for (const step of request.batch?.steps ?? []) apply(stream, step.stmt.sql)
+    }
+    return Response.json({
+      baton: handOut(stream),
+      base_url: null,
+      results: pipelineRequests.map((request) => {
+        if (request.type === "get_autocommit") {
+          return {
+            type: "ok",
+            response: { type: "get_autocommit", is_autocommit: !stream.inTransaction },
+          }
+        }
+        if (request.type === "batch") {
+          const steps = request.batch?.steps ?? []
+          return {
+            type: "ok",
+            response: {
+              type: "batch",
+              result: {
+                step_results: steps.map(() => ({
+                  cols: [],
+                  rows: [],
+                  affected_row_count: 0,
+                  last_insert_rowid: null,
+                })),
+                step_errors: steps.map(() => null),
+              },
+            },
+          }
+        }
+        return { type: "ok", response: { type: request.type } }
+      }),
+    })
   }
-  return { fetchFake, requests, failOnce }
+
+  const fetchFake = async (input: string | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as HranaBody
+    return String(input).endsWith("/v3/cursor") ? cursor(body) : pipeline(body)
+  }
+
+  const failOnce = (key: string, response: () => Response) => {
+    failures.push({ key, response })
+  }
+  const sqlErrorOnce = (sql: string, message: string, code: string) => {
+    sqlErrors.push({ sql, message, code })
+  }
+  return { fetchFake, requests, pipelines, failOnce, sqlErrorOnce }
 }
 
+const unavailable = () => new Response("upstream unavailable", { status: 503 })
+const invalidBaton = () => new Response("Received an invalid baton", { status: 400 })
+
+const compatClient = () =>
+  createClient({ url: "https://test-app.turso.test", authToken: "token" })
+
 describe("enforceForeignKeys over the real compat client", () => {
+  const stubHrana = () => {
+    const hrana = fakeHrana()
+    vi.stubGlobal("fetch", hrana.fetchFake)
+    return hrana
+  }
+
   afterEach(() => {
     vi.unstubAllGlobals()
   })
 
   it("re-sends PRAGMA foreign_keys = ON on the fresh stream after a 503 drops the baton", async () => {
-    const hrana = fakeHrana()
-    vi.stubGlobal("fetch", hrana.fetchFake)
-    hrana.failOnce("select 1", () => new Response("upstream unavailable", { status: 503 }))
-    const enforced = await enforceForeignKeys(
-      createClient({ url: "https://test-app.turso.test", authToken: "token" })
-    )
+    const hrana = stubHrana()
+    hrana.failOnce("select 1", unavailable)
+    const enforced = await enforceForeignKeys(compatClient())
 
     await expect(enforced.execute("select 1")).rejects.toThrow("status: 503")
     await enforced.execute("select 2")
@@ -445,14 +556,11 @@ describe("enforceForeignKeys over the real compat client", () => {
   })
 
   it("retries a statement rejected for an expired stream on a fresh, foreign-key-enabled one", async () => {
-    const hrana = fakeHrana()
-    vi.stubGlobal("fetch", hrana.fetchFake)
+    const hrana = stubHrana()
     hrana.failOnce("select 1", () =>
       Response.json({ message: "The stream has expired due to inactivity" }, { status: 400 })
     )
-    const enforced = await enforceForeignKeys(
-      createClient({ url: "https://test-app.turso.test", authToken: "token" })
-    )
+    const enforced = await enforceForeignKeys(compatClient())
 
     await enforced.execute("select 1")
 
@@ -461,6 +569,212 @@ describe("enforceForeignKeys over the real compat client", () => {
       { baton: "baton-1", sql: "select 1" },
       { baton: null, sql: FOREIGN_KEYS_ON },
       { baton: "baton-2", sql: "select 1" },
+    ])
+    enforced.close()
+  })
+
+  it("retries a plain-text 400 invalid baton once on execute", async () => {
+    const hrana = stubHrana()
+    hrana.failOnce("select 1", invalidBaton)
+    const enforced = await enforceForeignKeys(compatClient())
+
+    await enforced.execute("select 1")
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-1", sql: "select 1" },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-2", sql: "select 1" },
+    ])
+    enforced.close()
+  })
+
+  it("retries a plain-text 400 invalid baton once on BEGIN", async () => {
+    const hrana = stubHrana()
+    hrana.failOnce("BEGIN IMMEDIATE", invalidBaton)
+    const enforced = await enforceForeignKeys(compatClient())
+
+    const tx = await enforced.transaction("write")
+    await tx.commit()
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-1", sql: "BEGIN IMMEDIATE" },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-2", sql: "BEGIN IMMEDIATE" },
+      { baton: "baton-3", sql: "COMMIT" },
+    ])
+    enforced.close()
+  })
+
+  it("retries a documented 404 expired stream once", async () => {
+    const hrana = stubHrana()
+    hrana.failOnce("select 1", () => Response.json({ error: "stream expired" }, { status: 404 }))
+    const enforced = await enforceForeignKeys(compatClient())
+
+    await enforced.execute("select 1")
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-1", sql: "select 1" },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-2", sql: "select 1" },
+    ])
+    enforced.close()
+  })
+
+  it("retries a batch once when the pipeline rejects a reused baton with a 400", async () => {
+    const hrana = stubHrana()
+    hrana.failOnce("pipeline:batch", invalidBaton)
+    const enforced = await enforceForeignKeys(compatClient())
+
+    await enforced.batch(["select 1"])
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+    ])
+    expect(hrana.pipelines).toEqual([
+      { baton: "baton-1", key: "pipeline:batch" },
+      { baton: "baton-2", key: "pipeline:batch" },
+    ])
+    enforced.close()
+  })
+
+  it("does not retry a 400 on a brand-new stream", async () => {
+    const hrana = stubHrana()
+    hrana.failOnce("select 1", unavailable)
+    const enforced = await enforceForeignKeys(compatClient())
+    await expect(enforced.execute("select 1")).rejects.toThrow("status: 503")
+    hrana.failOnce(FOREIGN_KEYS_ON, invalidBaton)
+
+    await expect(enforced.execute("select 2")).rejects.toThrow("status: 400")
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-1", sql: "select 1" },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+    ])
+    enforced.close()
+  })
+
+  it("replaces an idle stream before sending, without a failed round trip", async () => {
+    const hrana = stubHrana()
+    let clock = 0
+    const enforced = await enforceForeignKeys(compatClient(), { nowMs: () => clock })
+    clock = 7_999
+    await enforced.execute("select 1")
+
+    clock += 8_000
+    await enforced.execute("select 2")
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-1", sql: "select 1" },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-3", sql: "select 2" },
+    ])
+    expect(hrana.pipelines).toEqual([{ baton: "baton-2", key: "pipeline:close" }])
+    enforced.close()
+  })
+
+  it("never sends a statement queued behind one that lost the transaction stream", async () => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient())
+    const tx = await enforced.transaction("write")
+    hrana.failOnce("insert into parent (id) values (1)", unavailable)
+
+    const first = tx.execute("insert into parent (id) values (1)")
+    const second = tx.execute("insert into parent (id) values (2)")
+
+    await expect(first).rejects.toThrow("status: 503")
+    await expect(second).rejects.toBeInstanceOf(TransactionStreamLostError)
+    await expect(tx.commit()).rejects.toBeInstanceOf(TransactionStreamLostError)
+    expect(hrana.requests.map(({ sql }) => sql)).not.toContain(
+      "insert into parent (id) values (2)"
+    )
+    enforced.close()
+  })
+
+  it("refuses the next statement when compat drops the transaction after a SQL error", async () => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient())
+    const tx = await enforced.transaction("write")
+    hrana.sqlErrorOnce(
+      "insert into child (id, parent_id) values (1, 404)",
+      "FOREIGN KEY constraint failed",
+      "SQLITE_CONSTRAINT"
+    )
+    hrana.failOnce("pipeline:get_autocommit", unavailable)
+
+    await expect(
+      tx.execute("insert into child (id, parent_id) values (1, 404)")
+    ).rejects.toThrow("FOREIGN KEY constraint failed")
+    await expect(tx.execute("select 1")).rejects.toBeInstanceOf(TransactionStreamLostError)
+
+    expect(hrana.requests.map(({ sql }) => sql)).not.toContain("select 1")
+    await tx.rollback()
+    enforced.close()
+  })
+
+  it("keeps the transaction after a SQL error while compat still tracks it", async () => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient())
+    const tx = await enforced.transaction("write")
+    hrana.sqlErrorOnce(
+      "insert into child (id, parent_id) values (1, 404)",
+      "FOREIGN KEY constraint failed",
+      "SQLITE_CONSTRAINT"
+    )
+
+    await expect(
+      tx.execute("insert into child (id, parent_id) values (1, 404)")
+    ).rejects.toThrow("FOREIGN KEY constraint failed")
+    await tx.execute("select 1")
+    await tx.commit()
+
+    expect(hrana.requests.map(({ sql }) => sql).slice(-2)).toEqual(["select 1", "COMMIT"])
+    enforced.close()
+  })
+
+  it("runs a multi-statement script inside the transaction through compat's sequence", async () => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient())
+
+    const tx = await enforced.transaction("write")
+    await tx.executeMultiple("SELECT 1; SELECT 2")
+    await tx.commit()
+
+    expect(hrana.pipelines).toEqual([{ baton: "baton-2", key: "pipeline:sequence" }])
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-1", sql: "BEGIN IMMEDIATE" },
+      { baton: "baton-3", sql: "COMMIT" },
+    ])
+    enforced.close()
+  })
+
+  it("replaces the stream when ROLLBACK fails so the transaction cannot leak", async () => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient())
+    const tx = await enforced.transaction("write")
+    await tx.execute("insert into parent (id) values (1)")
+    hrana.sqlErrorOnce("ROLLBACK", "database is locked", "SQLITE_BUSY")
+
+    await tx.rollback()
+    await enforced.execute("select 1")
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-1", sql: "BEGIN IMMEDIATE" },
+      { baton: "baton-2", sql: "insert into parent (id) values (1)" },
+      { baton: "baton-3", sql: "ROLLBACK" },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-6", sql: "select 1" },
+    ])
+    expect(hrana.pipelines).toEqual([
+      { baton: "baton-4", key: "pipeline:get_autocommit" },
+      { baton: "baton-5", key: "pipeline:close" },
     ])
     enforced.close()
   })

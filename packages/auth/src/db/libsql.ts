@@ -38,11 +38,7 @@ const queryWith =
 
 export const migrateAuthClient = async (client: LibsqlClient) => {
   const query = queryWith(client)
-  await assertNotLegacyControlPlane({
-    query,
-    migrationsTable: AUTH_MIGRATIONS_TABLE,
-    packageTable: "users",
-  })
+  await assertNotLegacyControlPlane(query)
   await migrateRaceSafely({
     query,
     migrationsTable: AUTH_MIGRATIONS_TABLE,

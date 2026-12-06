@@ -69,10 +69,10 @@ pnpm typecheck    # tsc (TypeScript 7) in every package
 pnpm lint         # eslint (typescript-eslint runs on the TypeScript 6 API)
 pnpm test         # vitest in every package
 pnpm db:generate  # generate migrations from schema changes (auth, server and data)
-pnpm db:migrate   # apply auth and settings migrations to the local control-plane file (APP_DATABASE_PATH)
+pnpm db:migrate   # apply auth and settings migrations to the control-plane database
 ```
 
-`pnpm db:migrate` only touches the local SQLite file. Turso Cloud databases, and every workspace database, migrate automatically the first time the server opens them.
+`pnpm db:migrate` migrates the configured control-plane database: the local SQLite file at `APP_DATABASE_PATH`, or the Turso Cloud `<prefix>app` database when `TURSO_*` is set. With `NODE_ENV=production` it refuses to run without Turso. Workspace databases migrate automatically the first time the server opens them.
 
 `pnpm --filter @knight-os/server db:studio` and `pnpm --filter @knight-os/auth db:studio` open drizzle studio on ports 5555 and 5556.
 

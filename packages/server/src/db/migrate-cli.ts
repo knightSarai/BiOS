@@ -1,5 +1,14 @@
 import { resolveAppDatabasePath } from "@knight-os/auth/sqlite"
-import { connectLocalAppDb } from "./connection"
+import { resolveTursoEnvConfig } from "@knight-os/auth/turso"
+import { closeAppDb, connectLocalAppDb, getAppDb } from "./connection"
 
-const connection = await connectLocalAppDb(resolveAppDatabasePath())
-await connection.close()
+if (resolveTursoEnvConfig()) {
+  try {
+    await getAppDb()
+  } finally {
+    await closeAppDb()
+  }
+} else {
+  const connection = await connectLocalAppDb(resolveAppDatabasePath())
+  await connection.close()
+}

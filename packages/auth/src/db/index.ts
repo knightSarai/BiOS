@@ -11,7 +11,7 @@ import {
   resolveAppDatabasePath,
   type LibsqlClient,
 } from "../sqlite"
-import { enforceForeignKeys } from "./cloud-client"
+import { enforceForeignKeys, type CloudLibsqlClient } from "./cloud-client"
 import { constructAuthDb, migrateAuthClient } from "./libsql"
 import { createManagedHandle } from "./managed-handle"
 import {
@@ -27,7 +27,7 @@ export { AUTH_MIGRATIONS_TABLE } from "./libsql"
 export type CloudClientFactory = (target: {
   url: string
   authToken: string
-}) => LibsqlClient
+}) => CloudLibsqlClient
 
 export type AuthDbOptions = {
   localPath?: string
@@ -37,7 +37,11 @@ export type AuthDbOptions = {
   onRefreshError?: (error: unknown) => void
 }
 
-type OpenedClient = { client: LibsqlClient; expiresAt: UtcDatetime | null }
+type OpenedClient = {
+  client: LibsqlClient
+  close: () => Promise<void>
+  expiresAt: UtcDatetime | null
+}
 
 type Source =
   | { mode: "local"; path: string }
@@ -61,12 +65,20 @@ const createLazyAuthClient = (
 
   const openClient = async (from: Source): Promise<OpenedClient> => {
     if (from.mode === "local") {
-      return { client: acquireLocalLibsqlClient(from.path), expiresAt: null }
+      const client = acquireLocalLibsqlClient(from.path)
+      return {
+        client,
+        close: async () => {
+          client.close()
+        },
+        expiresAt: null,
+      }
     }
     const target = await from.coordinator.target()
     const raw = createCloudClient({ url: target.url, authToken: target.authToken })
     try {
-      return { client: await enforceForeignKeys(raw), expiresAt: target.expiresAt }
+      const client = await enforceForeignKeys(raw)
+      return { client, close: client.closeAsync, expiresAt: target.expiresAt }
     } catch (error) {
       raw.close()
       throw error
@@ -85,16 +97,15 @@ const createLazyAuthClient = (
       try {
         await migrateAuthClient(opened.client)
       } catch (error) {
-        opened.client.close()
+        await opened.close()
         throw error
       }
       return opened
     },
-    close: (opened) => {
-      opened.client.close()
-    },
+    close: (opened) => opened.close(),
     refreshBackoffSeconds: options.refreshBackoffSeconds,
     onRefreshError: options.onRefreshError,
+    shouldBackoff: (source) => source?.mode === "turso",
   })
 
   const ensure = async () => (await handle.get()).client
@@ -119,7 +130,11 @@ const createLazyAuthClient = (
 export const createAuthDb = (options: AuthDbOptions = {}) =>
   constructAuthDb(createLazyAuthClient(options))
 
-const defaultAuthClient = createLazyAuthClient({})
+const defaultAuthClient = createLazyAuthClient({
+  onRefreshError: (error) => {
+    console.warn("[auth] Background auth database token refresh failed", error)
+  },
+})
 
 export const db = constructAuthDb(defaultAuthClient)
 

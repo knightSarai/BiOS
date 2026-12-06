@@ -88,11 +88,7 @@ const migrateAppDb = async (
   migrate: () => Promise<unknown>
 ) => {
   const query = queryWith(db)
-  await assertNotLegacyControlPlane({
-    query,
-    migrationsTable: APP_MIGRATIONS_TABLE,
-    packageTable: "user_settings",
-  })
+  await assertNotLegacyControlPlane(query)
   await migrateRaceSafely({
     query,
     migrationsTable: APP_MIGRATIONS_TABLE,
@@ -190,6 +186,7 @@ export const createAppDbHandle = (options: AppDbHandleOptions = {}) => {
     onRefreshError: (err) => {
       logger.warn({ err }, "Background app database token refresh failed")
     },
+    shouldBackoff: (source) => source?.mode === "turso",
   })
 
   return {

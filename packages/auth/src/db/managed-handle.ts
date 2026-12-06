@@ -16,6 +16,7 @@ export type ManagedHandleOptions<TSource, TOpened extends ManagedOpened> = {
   refreshBackoffSeconds?: number
   beforeGet?: (source: TSource | null) => void
   onRefreshError?: (error: unknown) => void
+  shouldBackoff?: (source: TSource | null) => boolean
 }
 
 // A refresh starts an hour before the old token expires, so closing the old connection
@@ -40,6 +41,7 @@ export const createManagedHandle = <TSource, TOpened extends ManagedOpened>({
   refreshBackoffSeconds = DEFAULT_REFRESH_BACKOFF_SECONDS,
   beforeGet,
   onRefreshError,
+  shouldBackoff = () => true,
 }: ManagedHandleOptions<TSource, TOpened>) => {
   let source: TSource | null = null
   let current: TOpened | null = null
@@ -49,6 +51,7 @@ export const createManagedHandle = <TSource, TOpened extends ManagedOpened>({
   let backoffUntil: UtcDatetime | null = null
   let lastError: { error: unknown } | null = null
   const retired = new Map<TOpened, ReturnType<typeof setTimeout>>()
+  const pendingOpens = new Set<Promise<void>>()
 
   const closeQuietly = async (opened: TOpened) => {
     try {
@@ -72,6 +75,7 @@ export const createManagedHandle = <TSource, TOpened extends ManagedOpened>({
 
   const startOpen = (): Promise<TOpened> => {
     const openGeneration = generation
+    let superseded: TOpened | null = null
     const attempt = (async () => {
       source ??= resolveSource()
       return open(source, { runMigrations: !migrated })
@@ -79,7 +83,7 @@ export const createManagedHandle = <TSource, TOpened extends ManagedOpened>({
     const settled = attempt.then(
       (next) => {
         if (openGeneration !== generation) {
-          void closeQuietly(next)
+          superseded = next
           throw new ManagedHandleClosedError()
         }
         migrated = true
@@ -91,13 +95,22 @@ export const createManagedHandle = <TSource, TOpened extends ManagedOpened>({
         return next
       },
       (error: unknown) => {
-        if (openGeneration === generation) {
+        if (openGeneration === generation && shouldBackoff(source)) {
           backoffUntil = utcPlusSeconds(refreshBackoffSeconds)
           lastError = { error }
         }
         throw error
       }
     )
+    // `close()` waits on this, so a superseded open has closed its connection before it resolves.
+    const cleanedUp = settled.then(
+      () => undefined,
+      async () => {
+        if (superseded) await closeQuietly(superseded)
+      }
+    )
+    pendingOpens.add(cleanedUp)
+    void cleanedUp.finally(() => pendingOpens.delete(cleanedUp))
     opening = settled
     settled
       .finally(() => {
@@ -139,10 +152,11 @@ export const createManagedHandle = <TSource, TOpened extends ManagedOpened>({
     })
     retired.clear()
     if (current) closing.push(closeQuietly(current))
+    const inFlight = [...pendingOpens]
     current = null
     source = null
     migrated = false
-    await Promise.all(closing)
+    await Promise.allSettled([...closing, ...inFlight])
   }
 
   return { get, close }

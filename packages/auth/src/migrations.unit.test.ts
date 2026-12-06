@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { afterAll, describe, expect, it, vi } from "vitest"
+import { migrateAuthClient } from "./db/libsql"
 import {
   appliedMigrationCount,
   assertNotLegacyControlPlane,
@@ -10,6 +11,7 @@ import {
   resolveMigrationsFolder,
   type MigrationQuery,
 } from "./migrations"
+import { createBetterSqliteLibsqlClient, openSqlite } from "./sqlite"
 
 const scratchDirs: string[] = []
 
@@ -208,31 +210,63 @@ const schemaQuery = (tables: Record<string, number>): MigrationQuery => async (s
 }
 
 describe("assertNotLegacyControlPlane", () => {
-  const legacyOptions = { migrationsTable: "__drizzle_migrations_app", packageTable: "user_settings" }
-
   it("refuses a pre-consolidation database whose package migration table is empty", async () => {
     await expect(
-      assertNotLegacyControlPlane({
-        ...legacyOptions,
-        query: schemaQuery({
+      assertNotLegacyControlPlane(
+        schemaQuery({
           __drizzle_migrations: 2,
           __drizzle_migrations_app: 0,
           user_settings: 0,
-        }),
-      })
+        })
+      )
     ).rejects.toThrow(/predates consolidation.*"user_settings"/)
+  })
+
+  it("refuses legacy auth tables too, whichever package runs first", async () => {
+    await expect(
+      assertNotLegacyControlPlane(
+        schemaQuery({
+          __drizzle_migrations: 2,
+          __drizzle_migrations_app: 1,
+          user_settings: 0,
+          users: 0,
+        })
+      )
+    ).rejects.toThrow(/predates consolidation.*"users"/)
   })
 
   it("accepts a consolidated database that has applied package migrations", async () => {
     await expect(
-      assertNotLegacyControlPlane({
-        ...legacyOptions,
-        query: schemaQuery({
+      assertNotLegacyControlPlane(
+        schemaQuery({
           __drizzle_migrations: 2,
+          __drizzle_migrations_auth: 1,
           __drizzle_migrations_app: 1,
+          users: 0,
           user_settings: 0,
-        }),
-      })
+        })
+      )
     ).resolves.toBeUndefined()
+  })
+})
+
+describe("migrateAuthClient on a pre-consolidation app.db", () => {
+  it("refuses legacy settings tables before creating any auth tables", async () => {
+    const sqlite = openSqlite(join(scratchDir(), "app.db"))
+    sqlite.exec(
+      `create table __drizzle_migrations (id integer primary key, hash text not null, created_at numeric);
+       create table user_settings (id text primary key);`
+    )
+    const tables = () =>
+      sqlite
+        .prepare("select name from sqlite_master where type = 'table' order by name")
+        .pluck()
+        .all()
+
+    await expect(migrateAuthClient(createBetterSqliteLibsqlClient(sqlite))).rejects.toThrow(
+      /predates consolidation.*"user_settings"/
+    )
+    expect(tables()).toEqual(["__drizzle_migrations", "user_settings"])
+    sqlite.close()
   })
 })

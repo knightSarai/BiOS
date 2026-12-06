@@ -10,6 +10,11 @@ export default defineConfig({
   dialect: "sqlite",
   casing: "snake_case",
   dbCredentials: {
-    url: resolveDataPath(process.env.AUTH_DATABASE_PATH ?? "data/auth.db"),
+    url: resolveDataPath(
+      process.env.APP_DATABASE_PATH ??
+        process.env.AUTH_DATABASE_PATH ??
+        "data/app.db"
+    ),
   },
+  migrations: { table: "__drizzle_migrations_auth" },
 })

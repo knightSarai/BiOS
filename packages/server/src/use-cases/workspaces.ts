@@ -52,7 +52,7 @@ export const createWorkspace = async (
       ...input.general,
     })
   } catch (error) {
-    discardWorkspaceRecords(workspace.id)
+    await discardWorkspaceRecords(workspace.id)
     throw error
   }
 

@@ -2,7 +2,7 @@ import tseslint from "typescript-eslint"
 import { defineConfig } from "eslint/config"
 
 const driverMessage =
-  "Only src/db and src/sqlite.ts open SQLite. Import the auth db handle from #db instead."
+  "Only src/db and src/sqlite.ts open SQLite or Turso. Import the auth db handle from #db instead."
 
 export default defineConfig(
   { ignores: ["**/dist/**", "**/coverage/**", "src/db/migrations/**"] },
@@ -20,6 +20,11 @@ export default defineConfig(
           paths: [
             { name: "better-sqlite3", message: driverMessage },
             { name: "drizzle-orm/better-sqlite3", message: driverMessage },
+            { name: "@tursodatabase/serverless", message: driverMessage },
+            { name: "@tursodatabase/serverless/compat", message: driverMessage },
+            { name: "drizzle-orm/libsql", message: driverMessage },
+            { name: "drizzle-orm/libsql/driver-core", message: driverMessage },
+            { name: "drizzle-orm/libsql/migrator", message: driverMessage },
           ],
         },
       ],

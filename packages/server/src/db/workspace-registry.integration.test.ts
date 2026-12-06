@@ -77,7 +77,7 @@ describe("compactOpenWorkspaces", () => {
 
 const newCloudRegistry = (
   cloud = createFakeTursoCloud(),
-  options: { group?: string; useTursoDb?: boolean } = {}
+  options: { group?: string; useTursoDb?: boolean; dbPrefix?: string } = {}
 ) => {
   const registry = createWorkspaceRegistry({
     turso: { platform: cloud.platform, connect: cloud.connect, ...options },
@@ -293,5 +293,54 @@ describe("Turso Cloud mode", () => {
     expect(cloud.calls.ensureDatabase.map((call) => call.name)).toEqual([dbName])
     expect(cloud.calls.connects).toHaveLength(1)
     expect(cloud.calls.databaseTokens).toEqual([dbName])
+  })
+
+  it("names databases and sync tokens with the dbPrefix option", async () => {
+    const { registry, cloud } = newCloudRegistry(createFakeTursoCloud(), {
+      dbPrefix: "dev",
+    })
+    const dbName = tursoDbNameFor(workspaceId, "dev-")
+
+    await registry.mintSyncCredentials(workspaceId)
+
+    expect(dbName.startsWith("dev-ws-")).toBe(true)
+    expect(cloud.calls.ensureDatabase.map((call) => call.name)).toEqual([dbName])
+    expect(cloud.calls.databaseTokens).toEqual([dbName])
+  })
+
+  it("reads the database prefix from TURSO_DB_PREFIX", async () => {
+    vi.stubEnv("TURSO_DB_PREFIX", "dev-")
+    const { registry, cloud } = newCloudRegistry()
+    const dbName = tursoDbNameFor(workspaceId, "dev-")
+
+    await registry.mintSyncCredentials(workspaceId)
+
+    expect(cloud.calls.ensureDatabase.map((call) => call.name)).toEqual([dbName])
+    expect(cloud.calls.databaseTokens).toEqual([dbName])
+  })
+
+  it("prefers the dbPrefix option over TURSO_DB_PREFIX", async () => {
+    vi.stubEnv("TURSO_DB_PREFIX", "dev-")
+    const { registry, cloud } = newCloudRegistry(createFakeTursoCloud(), {
+      dbPrefix: "",
+    })
+
+    await registry.ensure(workspaceId)
+
+    expect(cloud.calls.ensureDatabase.map((call) => call.name)).toEqual([
+      tursoDbNameFor(workspaceId),
+    ])
+  })
+
+  it("refuses an invalid TURSO_DB_PREFIX in Turso mode", () => {
+    vi.stubEnv("TURSO_DB_PREFIX", "Dev_")
+
+    expect(() => newCloudRegistry()).toThrow("Invalid Turso database prefix: Dev_")
+  })
+
+  it("ignores TURSO_DB_PREFIX in local mode", () => {
+    vi.stubEnv("TURSO_DB_PREFIX", "Dev_")
+
+    expect(newRegistry().mode).toBe("local")
   })
 })

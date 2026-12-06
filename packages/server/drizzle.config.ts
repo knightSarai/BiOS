@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs"
 import { defineConfig } from "drizzle-kit"
-import { resolveDataPath } from "@knight-os/auth/sqlite"
+import { resolveAppDatabasePath, resolveDataPath } from "@knight-os/auth/sqlite"
 
 if (existsSync("../../.env")) process.loadEnvFile("../../.env")
 
@@ -9,6 +9,7 @@ export default defineConfig({
   out: "./src/db/migrations",
   dialect: "sqlite",
   dbCredentials: {
-    url: resolveDataPath(process.env.APP_DATABASE_PATH ?? "data/app.db"),
+    url: resolveDataPath(resolveAppDatabasePath()),
   },
+  migrations: { table: "__drizzle_migrations_app" },
 })

@@ -15,6 +15,10 @@ const restrictedImportsRule = [
       { name: "drizzle-orm/better-sqlite3", message: driverMessage },
       { name: "@tursodatabase/database", message: driverMessage },
       { name: "drizzle-orm/tursodatabase/database", message: driverMessage },
+      { name: "@tursodatabase/serverless", message: driverMessage },
+      { name: "@tursodatabase/serverless/compat", message: driverMessage },
+      { name: "drizzle-orm/libsql/driver-core", message: driverMessage },
+      { name: "@knight-os/auth/turso", message: driverMessage },
       { name: "@knight-os/auth/sqlite", message: driverMessage },
       {
         name: "@knight-os/auth",

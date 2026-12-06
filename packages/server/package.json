@@ -38,6 +38,7 @@
     "@types/better-sqlite3": "catalog:",
     "@types/node": "catalog:",
     "@typescript/native": "catalog:",
+    "better-auth": "catalog:",
     "drizzle-kit": "catalog:drizzleRc",
     "eslint": "catalog:",
     "typescript": "catalog:",

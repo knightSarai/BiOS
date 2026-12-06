@@ -29,6 +29,7 @@ import {
 import { migrationsFolder as dataMigrationsFolder } from "@knight-os/data/migrations-folder"
 import {
   createTursoPlatformClient,
+  normalizeTursoDbPrefix,
   tursoDbNameFor,
   type TursoPlatformClient,
   type TursoToken,
@@ -69,6 +70,7 @@ export type WorkspacePlatform = Pick<
 export type TursoRegistryOptions = {
   group?: string
   useTursoDb?: boolean
+  dbPrefix?: string
   connect?: CloudConnector
 } & (
   | { organization: string; apiToken: string }
@@ -170,6 +172,9 @@ export const createWorkspaceRegistry = (
   const group = turso?.group ?? (process.env.TURSO_GROUP || "default")
   const useTursoDb =
     turso?.useTursoDb ?? process.env.TURSO_USE_TURSODB === "true"
+  const dbPrefix = turso
+    ? normalizeTursoDbPrefix(turso.dbPrefix ?? process.env.TURSO_DB_PREFIX)
+    : ""
   const platform: WorkspacePlatform | null = !turso
     ? null
     : "platform" in turso
@@ -280,7 +285,7 @@ export const createWorkspaceRegistry = (
     cloud: WorkspacePlatform,
     workspaceId: string
   ): Promise<OpenedWorkspace> => {
-    const dbName = tursoDbNameFor(workspaceId)
+    const dbName = tursoDbNameFor(workspaceId, dbPrefix)
     const { hostname } = await cloud.ensureDatabase(dbName, {
       group,
       useTursoDb,

@@ -11,7 +11,7 @@ import {
   UnauthorizedError,
 } from "@knight-os/core/errors"
 import { DEFAULT_WORKSPACE_GENERAL_SETTINGS } from "@knight-os/core/schemas"
-import { db } from "#db"
+import { getAppDb } from "#db"
 import { makeRepos } from "#data-access/make-repos"
 import { baseProcedure, middleware } from "./init"
 
@@ -21,6 +21,7 @@ const isAuthed = middleware(async ({ ctx, next }) => {
     throw new UnauthorizedError("You must be signed in")
   }
 
+  const db = await getAppDb()
   return next({ ctx: { ...ctx, user, session, db } })
 })
 

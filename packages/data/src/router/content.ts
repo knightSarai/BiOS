@@ -20,11 +20,11 @@ export const contentRouter = createDataRouter({
     .input(
       z.object({
         owner: contentOwnerSchema,
-        stateVector: z.string(),
+        stateVector: z.string().max(1024 * 1024),
         head: z.string().optional(),
       })
     )
-    .query(({ ctx, input }) =>
+    .mutation(({ ctx, input }) =>
       diffContent(ctx.useCaseContext, {
         owner: input.owner,
         stateVector: input.stateVector,
@@ -33,7 +33,13 @@ export const contentRouter = createDataRouter({
     ),
 
   append: workspaceProcedure
-    .input(z.object({ id: z.string().min(1), owner: contentOwnerSchema, update: z.string() }))
+    .input(
+      z.object({
+        id: z.string().min(1),
+        owner: contentOwnerSchema,
+        update: z.string().max(5 * 1024 * 1024),
+      })
+    )
     .mutation(({ ctx, input }) =>
       appendContent(ctx.useCaseContext, {
         id: input.id,

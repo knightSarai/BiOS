@@ -1,4 +1,5 @@
 import {
+  discardWorkspaceRecords,
   findUserByEmail,
   isWorkspaceSlugTaken,
 } from "@knight-os/auth/data-access"
@@ -45,12 +46,24 @@ export const createWorkspace = async (
     ownerId: owner.id,
   })
 
-  await makeRepos(ctx.db, ctx).workspaceSettings.saveGeneral(workspace.id, {
-    ...DEFAULT_WORKSPACE_GENERAL_SETTINGS,
-    ...input.general,
-  })
+  try {
+    await makeRepos(ctx.db, ctx).workspaceSettings.saveGeneral(workspace.id, {
+      ...DEFAULT_WORKSPACE_GENERAL_SETTINGS,
+      ...input.general,
+    })
+  } catch (error) {
+    discardWorkspaceRecords(workspace.id)
+    throw error
+  }
 
-  await ctx.workspaceRegistry.ensure(workspace.id)
+  try {
+    await ctx.workspaceRegistry.ensure(workspace.id)
+  } catch (err) {
+    ctx.logger.warn(
+      { err, workspaceId: workspace.id },
+      "Workspace database provisioning deferred to first access"
+    )
+  }
 
   ctx.logger.info(
     { workspaceId: workspace.id, ownerId: owner.id },

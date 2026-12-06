@@ -4,12 +4,11 @@ import { activityKey } from "../domain/areas"
 import { byFieldName, parseFieldValues } from "../domain/fields"
 import { isOpenStatus, type ActivityStatus } from "../domain/status"
 import { parseTimerConfig, type TimerConfig } from "../domain/timer"
-import type { NewActivityFieldValue, Repos } from "../repositories"
+import type { NewActivityFieldValue, NewActivityRow, Repos } from "../repositories"
 import type {
   ActivityOrigin,
   ActivityRecord,
   GeneratedKind,
-  NewActivityRecord,
 } from "../schema/activities"
 import type { ActivityFieldRow } from "../schema/activity-types"
 import type { ContentOwner } from "../schema/content-updates"
@@ -103,7 +102,6 @@ export const seedContent: WriteContent = (repos, owner, activity) =>
 
 export const insertActivities = async (
   repos: Repos,
-  workspaceId: string,
   activities: readonly NewActivity[],
   writeContent: WriteContent = seedContent
 ) => {
@@ -111,7 +109,7 @@ export const insertActivities = async (
   const batchStart = parseUtc(now())
   const nextNumbers = new Map<string, number>()
   const batchIds = new Set<string>()
-  const rows: NewActivityRecord[] = []
+  const rows: NewActivityRow[] = []
   const values: NewActivityFieldValue[] = []
   const created: CreatedActivity[] = []
 
@@ -137,7 +135,6 @@ export const insertActivities = async (
     await writeContent(repos, ownerOf(id), activity)
     rows.push({
       id,
-      workspaceId,
       areaId: area.id,
       goalId: await requireGoal(repos, activity.goalId ?? null),
       parentId,

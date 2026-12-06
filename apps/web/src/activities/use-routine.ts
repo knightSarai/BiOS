@@ -8,11 +8,16 @@ import {
 import { atom, useAtom, useAtomValue, useSetAtom } from "jotai"
 import { toast } from "sonner"
 import { now, parseUtc, type UtcDatetime } from "@knight-os/core"
-import { toSeconds } from "@knight-os/data/domain"
 import { useRoutineAction } from "@/data/activity-mutations"
 import { activityTypesQuery } from "@/data/activity-queries"
-import { isNetworkError, onReconnect, useIsOffline } from "@/data/connection"
+import {
+  isNetworkError,
+  onReconnect,
+  onReturn,
+  useIsOffline,
+} from "@/data/connection"
 import { resyncRunningRoutine } from "@/data/routine-sync"
+import { serverSecondsAt } from "@/data/server-clock"
 import {
   runningEntry,
   sessionOf,
@@ -70,7 +75,7 @@ const useRoutineSession = (
     ? sessionOf(
         state.root,
         state.run,
-        toSeconds(ticking ?? parseUtc(now())),
+        serverSecondsAt(ticking ?? parseUtc(now())),
         () => "unsaved"
       )
     : null
@@ -132,12 +137,22 @@ const catchUp = (
 
 // A reload forgets what was armed, so a routine still running catches up as soon as the
 // timer's chrome mounts, without waiting for a click; coming back online catches up the
-// hand-overs missed while away.
+// hand-overs missed while away, and coming back to the page picks up a pause or a skip made
+// on another device.
 const resumeAtomFor = (workspaceSlug: string, queryClient: QueryClient) => {
   const resume = atom(null)
   resume.onMount = () => {
     void catchUp(queryClient, workspaceSlug, false)
-    return onReconnect(() => void catchUp(queryClient, workspaceSlug, true))
+    const stopReconnect = onReconnect(
+      () => void catchUp(queryClient, workspaceSlug, true)
+    )
+    const stopReturn = onReturn(
+      () => void catchUp(queryClient, workspaceSlug, true)
+    )
+    return () => {
+      stopReconnect()
+      stopReturn()
+    }
   }
   return resume
 }

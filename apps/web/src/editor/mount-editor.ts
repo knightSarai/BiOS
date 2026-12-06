@@ -49,6 +49,7 @@ import {
 } from "./activity-commands"
 import { trackActivityUndo } from "./activity-undo"
 import { mermaidEditingPlugin } from "./mermaid-view"
+import { applyPreviewTransaction, previewStateOf } from "./newer-version-preview"
 import { createNodeViews } from "./node-views"
 import { schema } from "./schema"
 import { titleAccessoryPlugin } from "./title-accessory"
@@ -151,6 +152,7 @@ const mountEditor = (options: MountEditorOptions) => {
   const ydoc = new Y.Doc()
   const diagramPreviews = diagramPreviewsOf(ydoc)
   let stopUndoTracking = () => {}
+  let stopPreviewRefresh = () => {}
   let disposed = false
   let pruneTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -160,10 +162,78 @@ const mountEditor = (options: MountEditorOptions) => {
   const schedulePrune = () => {
     clearTimeout(pruneTimer)
     pruneTimer = setTimeout(() => {
-      if (view && !view.isDestroyed) {
+      if (view && !view.isDestroyed && !provider.isNewerVersion()) {
         pruneDiagramPreviews(diagramPreviews, view.state.doc)
       }
     }, PRUNE_DELAY_MS)
+  }
+
+  const drawingPreviewsOf = (open: (drawingId: string) => void): DrawingPreviews => ({
+    read: (drawingId) => readShapes(drawingOf(ydoc, drawingId)),
+    observe: (drawingId, onChange) => {
+      const drawings = drawingsOf(ydoc)
+      const onEvents = (events: Y.YEvent<Y.AbstractType<unknown>>[]) => {
+        const touched = events.some((event) =>
+          event.target === drawings
+            ? event.changes.keys.has(drawingId)
+            : event.path[0] === drawingId
+        )
+        if (touched) onChange()
+      }
+      drawings.observeDeep(onEvents)
+      return () => drawings.unobserveDeep(onEvents)
+    },
+    open,
+  })
+
+  const releaseView = () => {
+    clearTimeout(pruneTimer)
+    view?.destroy()
+    view = null
+    stopUndoTracking()
+    stopUndoTracking = () => {}
+  }
+
+  // A body written by a newer version of the app is shown from a copy, with nothing bound to
+  // the live doc, so it is never rewritten or sent back.
+  const openPreview = () => {
+    if (disposed) return
+    releaseView()
+    const plugins = [
+      editorUiPlugin,
+      ...(options.titleAccessory
+        ? [titleAccessoryPlugin(options.titleAccessory)]
+        : []),
+    ]
+    const editor: EditorView = new EditorView(options.element, {
+      state: previewStateOf(ydoc, plugins),
+      editable: () => false,
+      nodeViews: createNodeViews(
+        options.activities,
+        { diagramPreviews, drawingPreviews: drawingPreviewsOf(() => undefined) },
+        options.mentions
+      ),
+      attributes: (state) =>
+        editorAttributes(state, options.slashMenuId, options.height),
+      dispatchTransaction(tr) {
+        if (disposed) return
+        const next = applyPreviewTransaction(editor.state, tr)
+        if (!next) return
+        editor.updateState(next)
+        options.onState({ view: editor, state: next })
+      },
+    })
+    const refresh = () => {
+      if (editor.isDestroyed) return
+      editor.updateState(previewStateOf(ydoc, plugins))
+      options.onState({ view: editor, state: editor.state })
+    }
+    stopPreviewRefresh()
+    ydoc.on("update", refresh)
+    stopPreviewRefresh = () => ydoc.off("update", refresh)
+    view = editor
+    options.onState({ view: editor, state: editor.state })
+    if (options.focusBlockId) scrollToBlock(editor, options.focusBlockId)
   }
 
   const provider = (options.createProvider ?? createHttpContentProvider)({
@@ -172,8 +242,9 @@ const mountEditor = (options: MountEditorOptions) => {
     owner: options.owner,
     onError: options.onError,
     onDerivedChange: () => options.onDerivedChange?.(),
+    // Fires before the newer update reaches the doc, so the bound editor lets go of it first.
     onNewerVersion: () => {
-      view?.setProps({ editable: () => false })
+      if (view) openPreview()
       options.onNewerVersion?.()
     },
   })
@@ -181,25 +252,13 @@ const mountEditor = (options: MountEditorOptions) => {
 
   const open = () => {
     if (disposed) return
+    if (provider.isNewerVersion()) {
+      openPreview()
+      return
+    }
     seedDocument(ydoc)
     const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
-    const drawingPreviews: DrawingPreviews = {
-      read: (drawingId) => readShapes(drawingOf(ydoc, drawingId)),
-      observe: (drawingId, onChange) => {
-        const drawings = drawingsOf(ydoc)
-        const onEvents = (events: Y.YEvent<Y.AbstractType<unknown>>[]) => {
-          const touched = events.some((event) =>
-            event.target === drawings
-              ? event.changes.keys.has(drawingId)
-              : event.path[0] === drawingId
-          )
-          if (touched) onChange()
-        }
-        drawings.observeDeep(onEvents)
-        return () => drawings.unobserveDeep(onEvents)
-      },
-      open: openDrawing,
-    }
+    const drawingPreviews = drawingPreviewsOf(openDrawing)
     const { doc, mapping } = initProseMirrorDoc(fragment, schema)
 
     const state = EditorState.create({
@@ -246,8 +305,6 @@ const mountEditor = (options: MountEditorOptions) => {
 
     const editor: EditorView = new EditorView(options.element, {
       state,
-      // A body written by a newer version of the app is shown but never overwritten.
-      editable: () => !provider.isNewerVersion(),
       nodeViews: createNodeViews(
         options.activities,
         { diagramPreviews, drawingPreviews },
@@ -284,7 +341,6 @@ const mountEditor = (options: MountEditorOptions) => {
     view = editor
     pruneDiagramPreviews(diagramPreviews, editor.state.doc)
     options.onState({ view: editor, state: editor.state })
-    if (provider.isNewerVersion()) options.onNewerVersion?.()
 
     const scrolled = options.focusBlockId
       ? scrollToBlock(editor, options.focusBlockId)
@@ -302,9 +358,8 @@ const mountEditor = (options: MountEditorOptions) => {
 
   return () => {
     disposed = true
-    clearTimeout(pruneTimer)
-    view?.destroy()
-    stopUndoTracking()
+    stopPreviewRefresh()
+    releaseView()
     options.onState(null)
     unregister()
     provider.destroy()

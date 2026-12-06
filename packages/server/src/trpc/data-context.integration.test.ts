@@ -1,15 +1,16 @@
 import { existsSync, mkdtempSync, readdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { auth } from "@knight-os/auth"
 import { createWorkspaceForOwner } from "@knight-os/auth/services"
 import { now, parseUtc } from "@knight-os/core/datetime"
 import { createDataCaller } from "@knight-os/data/router"
 import { CURRENT_SCHEMA_VERSION, deletionKey, deletions, schemaVersion } from "@knight-os/data/schema"
 import { createTestUser, sessionHeaders } from "#db/test-users"
+import { createFakeTursoCloud } from "#db/test-turso-cloud"
 import { createWorkspaceRegistry, type WorkspaceRegistry } from "#db/workspace-registry"
-import { createDataContext } from "./data-context"
+import { createDataContext, releaseAfterResponse } from "./data-context"
 
 const registries: WorkspaceRegistry[] = []
 
@@ -166,5 +167,61 @@ describe("data context workspace resolution", () => {
 
     expect(() => registry.pathFor("../escape")).toThrow("Invalid workspace id")
     expect(databaseFiles(registry)).toEqual([])
+  })
+})
+
+describe("request workspace leases", () => {
+  it("keeps the handle a request resolved open across a refresh until the request releases it", async () => {
+    const cloud = createFakeTursoCloud()
+    cloud.settings.groupTokenTtlSeconds = 30 * 60
+    const registry = createWorkspaceRegistry({
+      turso: { platform: cloud.platform, connect: cloud.connect },
+    })
+    registries.push(registry)
+    const { user, workspace } = await createUserWithWorkspace("leased")
+    const session = await auth.api.getSession({ headers: await sessionHeaders(user.email) })
+    if (!session) throw new Error("No session")
+    const context = createDataContext({ user: session.user, session: session.session, registry })
+
+    const resolved = await context.resolveWorkspace(workspace.slug)
+    cloud.settings.groupTokenTtlSeconds = 7 * 86_400
+    await registry.ensure(workspace.id)
+
+    expect(cloud.calls.closes).toEqual([])
+    expect(await resolved.db.select().from(schemaVersion)).toHaveLength(1)
+
+    context.release()
+
+    expect(cloud.calls.closes).toEqual(["group-token-1"])
+  })
+
+  it("releases once the streamed body has been read to the end", async () => {
+    const release = vi.fn()
+    const response = releaseAfterResponse(
+      new Response("streamed", { status: 200, headers: { "x-test": "kept" } }),
+      release
+    )
+
+    expect(release).not.toHaveBeenCalled()
+    expect(response.headers.get("x-test")).toBe("kept")
+    expect(await response.text()).toBe("streamed")
+    expect(release).toHaveBeenCalledTimes(1)
+  })
+
+  it("releases when the client cancels the body", async () => {
+    const release = vi.fn()
+    const response = releaseAfterResponse(new Response("never read"), release)
+
+    await response.body?.cancel()
+
+    expect(release).toHaveBeenCalledTimes(1)
+  })
+
+  it("releases at once for a response without a body", () => {
+    const release = vi.fn()
+
+    releaseAfterResponse(new Response(null, { status: 204 }), release)
+
+    expect(release).toHaveBeenCalledTimes(1)
   })
 })

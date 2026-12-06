@@ -216,7 +216,7 @@ export const createActivities = (
       repos,
       ctx.workspaceId,
       outsideParents(input.activities),
-      () => insertActivities(repos, ctx.workspaceId, input.activities)
+      () => insertActivities(repos, input.activities)
     )
     const logged = input.logged ?? []
     if (logged.length > 0) {
@@ -250,7 +250,7 @@ export const addSeries = (
     const holderId = input.holder.id ?? uuidV7()
     const seriesId = nested ? holderId : input.parentId
     const created = await adoptInTx(repos, ctx.workspaceId, [input.parentId], () =>
-      insertActivities(repos, ctx.workspaceId, [
+      insertActivities(repos, [
         ...(nested
           ? [
               {
@@ -569,7 +569,7 @@ export const duplicateActivity = (
       repos,
       ctx.workspaceId,
       source.parentId === null ? [] : [source.parentId],
-      () => insertActivities(repos, ctx.workspaceId, copies, copyContent)
+      () => insertActivities(repos, copies, copyContent)
     )
     const rewrite = (targetKey: MentionTargetKey): MentionTargetKey => {
       const copiedId = targetKey.startsWith("activity:")

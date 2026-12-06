@@ -54,6 +54,18 @@ const createOwnerWithWorkspace = async (label: string) => {
   return { user, workspace }
 }
 
+const addMember = async (
+  workspaceId: string,
+  label: string,
+  role: "admin" | "member"
+) => {
+  const user = await createTestUser(`${label}-${unique()}@example.test`)
+  await auth.api.addMember({
+    body: { userId: user.id, role, organizationId: workspaceId },
+  })
+  return user
+}
+
 const callerFor = async (email: string, workspaceRegistry: WorkspaceRegistry) => {
   const headers = await sessionHeaders(email)
   const session = await auth.api.getSession({ headers })
@@ -126,6 +138,36 @@ describe("sync.credentials", () => {
       expiresAt: expect.any(String),
     })
     expect(secondsBetween(parseUtc(now()), credentials.expiresAt)).toBeGreaterThan(0)
+    expect(secondsBetween(parseUtc(now()), credentials.expiresAt)).toBeLessThanOrEqual(3600)
     expect(cloud.calls.databaseTokens).toEqual([dbName])
+  })
+
+  it("mints credentials for a workspace admin", async () => {
+    const { workspace } = await createOwnerWithWorkspace("sync-admin")
+    const admin = await addMember(workspace.id, "sync-admin-member", "admin")
+    const { registry, cloud } = cloudRegistry()
+    const caller = await callerFor(admin.email, registry)
+
+    const credentials = await caller.sync.credentials({ workspace: workspace.slug })
+
+    expect(credentials.authToken).toMatch(/^database-token-/)
+    expect(secondsBetween(parseUtc(now()), credentials.expiresAt)).toBeLessThanOrEqual(3600)
+    expect(cloud.calls.databaseTokens).toEqual([tursoDbNameFor(workspace.id)])
+  })
+
+  it("refuses a plain member without minting a token", async () => {
+    const { workspace } = await createOwnerWithWorkspace("sync-member")
+    const member = await addMember(workspace.id, "sync-plain-member", "member")
+    const { registry, cloud } = cloudRegistry()
+    const caller = await callerFor(member.email, registry)
+
+    await expect(
+      caller.sync.credentials({ workspace: workspace.slug })
+    ).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      message: "Only workspace admins can request sync credentials",
+    })
+    expect(cloud.calls.ensureDatabase).toEqual([])
+    expect(cloud.calls.databaseTokens).toEqual([])
   })
 })

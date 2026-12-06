@@ -141,6 +141,8 @@ export const moveDocument = (
 export const undoDocumentMove = (ctx: UseCaseContext, input: { move: DocumentMove }) =>
   ctx.withTransaction(async (repos) => {
     const { move } = input
+    if (!(await repos.documents.byId(move.documentId))) return
+    await requireFolder(repos, move.previous.folderId)
     const timestamp = parseUtc(now())
     await repos.documents.update(move.documentId, {
       folderId: move.previous.folderId,

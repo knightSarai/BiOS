@@ -7,7 +7,7 @@ export function getBaseUrl() {
   return `http://localhost:${port}`
 }
 
-const getHeaders = createServerFn({ method: "GET" }).handler(async () =>
+const getHeaders = createServerFn({ method: "GET" }).handler(() =>
   Object.fromEntries(getRequestHeaders())
 )
 

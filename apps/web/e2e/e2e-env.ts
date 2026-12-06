@@ -24,6 +24,10 @@ const serverEnv = {
   BETTER_AUTH_URL: baseURL,
   BETTER_AUTH_SECRET: "e2e-only-secret-at-least-32-characters",
   LOG_LEVEL: "warn",
+  TURSO_ORGANIZATION: "",
+  TURSO_API_TOKEN: "",
+  TURSO_GROUP: "",
+  TURSO_USE_TURSODB: "",
 }
 
 export { baseURL, dataDir, E2E_ADMIN, E2E_WORKSPACE, port, serverEnv }

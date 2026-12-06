@@ -404,7 +404,7 @@ const settled = (loaded: Loaded, seconds: number): Outcome => {
 // An entry the engine starts is the user's when their action started it; every other one
 // is a hand-over the routine made on its own.
 const writeEntries = async (
-  { repos, workspaceId }: Tx,
+  { repos }: Tx,
   stored: Map<string, TimeEntryRow>,
   entries: Entry[],
   byUser: ReadonlySet<string>
@@ -418,7 +418,6 @@ const writeEntries = async (
       const startedBy: StartedBy = byUser.has(entry.id) ? "user" : "handover"
       await repos.timeEntries.insert({
         id: entry.id,
-        workspaceId,
         activityId: entry.activityId,
         startedAt,
         endedAt,
@@ -503,7 +502,6 @@ const commit = async (
   if (outcome.laps.length > 0) {
     await insertActivities(
       tx.repos,
-      tx.workspaceId,
       outcome.laps.map((lap) => {
         const parent = loaded.rows.get(lap.parentId)
         return {

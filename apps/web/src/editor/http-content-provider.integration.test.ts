@@ -7,7 +7,12 @@ import { createTRPCClient, httpBatchStreamLink } from "@trpc/client"
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as Y from "yjs"
-import { createDataClientTransport, createHttpContentProvider } from "./http-content-provider"
+import {
+  createDataClientTransport,
+  createHttpContentProvider,
+  isRejectedRequest,
+  KeepaliveAppendError,
+} from "./http-content-provider"
 
 const BASE_URL = "http://localhost:3000"
 const workspace = WORKSPACES.mine
@@ -33,6 +38,7 @@ const serverFetch =
 const setup = async () => {
   const { handle, context, caller } = await openDataCaller()
   opened.push(handle)
+  await caller.documents.create({ workspace, id: owner.id })
   const fetchImpl = vi.fn(serverFetch(context))
   const client = createTRPCClient<DataRouter>({
     links: [httpBatchStreamLink({ url: `${BASE_URL}/api/data`, fetch: fetchImpl })],
@@ -86,9 +92,9 @@ describe("keepalive append against the data route handler", () => {
       expect.objectContaining({ method: "POST", keepalive: true })
     )
     expect(result).toMatchObject({ inserted: true })
-    expect(result?.derived).toMatchObject({ title: "Boxing plan" })
+    expect(result.derived).toMatchObject({ title: "Boxing plan" })
     const loaded = await caller.content.load({ workspace, owner })
-    expect(result?.head).toBe(loaded.head)
+    expect(result.head).toBe(loaded.head)
   })
 
   it("treats a resend of the same batch id as already stored", async () => {
@@ -103,7 +109,7 @@ describe("keepalive append against the data route handler", () => {
     const first = await transport.appendKeepalive(input)
     const second = await transport.appendKeepalive(input)
 
-    expect(second).toMatchObject({ inserted: false, head: first?.head })
+    expect(second).toMatchObject({ inserted: false, head: first.head })
   })
 
   it("sends a body past the keepalive cap as an ordinary request", async () => {
@@ -124,12 +130,47 @@ describe("keepalive append against the data route handler", () => {
     expect(paragraphs(await storedDoc(caller))).toEqual(["x".repeat(70 * 1024)])
   })
 
-  it("returns null when the handler rejects the update", async () => {
+  it("fails with a rejected status when the handler refuses the update", async () => {
+    const { transport } = await setup()
+
+    const error: unknown = await transport
+      .appendKeepalive({ workspace, id: uuidV7(), owner, update: "not base64" })
+      .catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(KeepaliveAppendError)
+    expect(error).toMatchObject({ status: 400 })
+    expect(isRejectedRequest(error)).toBe(true)
+  })
+
+  it("fails with a rejected status when the owner doesn't exist", async () => {
     const { transport } = await setup()
 
     await expect(
-      transport.appendKeepalive({ workspace, id: uuidV7(), owner, update: "not base64" })
-    ).resolves.toBeNull()
+      transport.appendKeepalive({
+        workspace,
+        id: uuidV7(),
+        owner: { kind: "document", id: "missing" },
+        update: bytesToBase64(titledContentUpdate("Boxing plan")),
+      })
+    ).rejects.toMatchObject({ status: 404 })
+  })
+})
+
+describe("diff over the data route handler", () => {
+  it("is sent as a POST so a large state vector never lands in the URL", async () => {
+    const { transport, fetchImpl } = await setup()
+    const ydoc = new Y.Doc()
+    Y.applyUpdateV2(ydoc, titledContentUpdate("Boxing plan"))
+
+    await transport.diff({
+      workspace,
+      owner,
+      stateVector: bytesToBase64(Y.encodeStateVector(ydoc)),
+    })
+
+    const [url, init] = fetchImpl.mock.calls[0]
+    expect(init?.method).toBe("POST")
+    expect(url).toEqual(expect.not.stringContaining("stateVector"))
   })
 })
 

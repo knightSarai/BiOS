@@ -1,4 +1,5 @@
 import { now, parseUtc, type UtcDatetime } from "@knight-os/core/datetime"
+import { NotFoundError } from "@knight-os/core/errors"
 import { titledContentUpdate, type EditorContent } from "@knight-os/editor-core"
 import {
   base64ToBytes,
@@ -139,6 +140,10 @@ export const appendContent = (
   decodeValidUpdateV2(update)
 
   return ctx.withTransaction(async (repos) => {
+    if (!(await storedDerivedFrom(repos, input.owner))) {
+      throw new NotFoundError("That content no longer exists.")
+    }
+    const previousHead = await headOf(repos, input.owner)
     const inserted = await repos.contentUpdates.append({
       id: input.id,
       ownerKind: input.owner.kind,
@@ -152,7 +157,7 @@ export const appendContent = (
       derived !== null && inserted
         ? await writeBackDerived(repos, input.owner, head, derived, parseUtc(now()))
         : false
-    return { head, inserted, derived, derivedChanged }
+    return { head, previousHead, inserted, derived, derivedChanged }
   })
 }
 

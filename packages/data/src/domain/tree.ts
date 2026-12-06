@@ -1,6 +1,5 @@
 import type { OwnerKey } from "./owners"
 
-// Top-level items point at this parent id rather than null, which IndexedDB can't index.
 export const ROOT_FOLDER_ID = "root"
 
 export const FOLDER_ROLES = ["plain", "areas", "goals", "area-activities"] as const

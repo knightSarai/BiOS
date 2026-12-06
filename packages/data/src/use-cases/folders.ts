@@ -127,6 +127,12 @@ export const moveFolder = (
 export const undoFolderMove = (ctx: UseCaseContext, input: { move: FolderMove }) =>
   ctx.withTransaction(async (repos) => {
     const { move } = input
+    const folder = await repos.folders.byId(move.folderId)
+    if (!folder) return
+    if (!isMovableFolder(folder)) throw new SystemFolderMoveError()
+    await requireParent(repos, move.previous.parentId)
+    const byId = indexFolders(await repos.folders.list())
+    if (!canMoveFolder(move.folderId, move.previous.parentId, byId)) throw new FolderLoopError()
     await repos.folders.update(move.folderId, { ...move.previous, updatedAt: parseUtc(now()) })
     const owner = move.attachedOwner
     if (!owner) return

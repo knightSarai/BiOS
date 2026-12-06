@@ -22,6 +22,7 @@ const opened: Array<{ close: () => Promise<void> | void }> = []
 const setup = async () => {
   const { handle, caller } = await openDataCaller()
   opened.push(handle)
+  await caller.documents.create({ workspace: WORKSPACES.mine, id: "doc-1" })
   return { handle, caller }
 }
 
@@ -99,7 +100,7 @@ describe("content.append and content.load", () => {
         excerpt: "Three hard rounds",
         mentions: [{ targetKey: "activity:act-7", blockId: "block-1" }],
       },
-      derivedChanged: false,
+      derivedChanged: true,
     })
     expect(appended.head).not.toBe("")
 
@@ -137,6 +138,85 @@ describe("content.append and content.load", () => {
     expect(again.head).toBe(first.head)
     const rows = await makeRepos(handle.db, WORKSPACES.mine).contentUpdates.listIds(docOwner)
     expect(rows).toEqual(["batch-1"])
+  })
+})
+
+describe("content.append previousHead", () => {
+  it("tells a client its head is stale when another append landed first", async () => {
+    const { caller } = await setup()
+    const base = richClientDoc()
+    const seeded = await caller.content.append({
+      ...mine,
+      id: "h0",
+      owner: docOwner,
+      update: fullUpdate(base),
+    })
+    expect(seeded.previousHead).toBe("")
+    const h0 = seeded.head
+
+    const a = docFrom(fullUpdate(base))
+    const b = docFrom(fullUpdate(base))
+    const bBefore = Y.encodeStateVector(b)
+    typeAt(b, 9, "From B")
+    await caller.content.append({
+      ...mine,
+      id: "u1",
+      owner: docOwner,
+      update: encode(Y.encodeStateAsUpdateV2(b, bBefore)),
+    })
+
+    const aBefore = Y.encodeStateVector(a)
+    typeAt(a, 9, "From A")
+    const fromA = await caller.content.append({
+      ...mine,
+      id: "u2",
+      owner: docOwner,
+      update: encode(Y.encodeStateAsUpdateV2(a, aBefore)),
+    })
+    expect(fromA.inserted).toBe(true)
+    expect(fromA.previousHead).not.toBe(h0)
+
+    const pulled = await caller.content.diff({
+      ...mine,
+      owner: docOwner,
+      stateVector: encode(Y.encodeStateVector(a)),
+      head: h0,
+    })
+    if (pulled.unchanged) throw new Error("expected the missing remote delta")
+    Y.applyUpdateV2(a, base64ToBytes(pulled.update))
+    expect(a.getXmlFragment(DOCUMENT_FRAGMENT).toJSON()).toContain("From B")
+  })
+
+  it("reports the head it built on when nothing else landed", async () => {
+    const { caller } = await setup()
+    const client = richClientDoc()
+    const first = await caller.content.append({
+      ...mine,
+      id: "h0",
+      owner: docOwner,
+      update: fullUpdate(client),
+    })
+    const before = Y.encodeStateVector(client)
+    typeAt(client, 9, "Next")
+    const second = await caller.content.append({
+      ...mine,
+      id: "h1",
+      owner: docOwner,
+      update: encode(Y.encodeStateAsUpdateV2(client, before)),
+    })
+    expect(second.previousHead).toBe(first.head)
+  })
+
+  it("refuses content for an owner that doesn't exist", async () => {
+    const { caller } = await setup()
+    await expect(
+      caller.content.append({
+        ...mine,
+        id: "orphan",
+        owner: { kind: "document", id: "missing" },
+        update: fullUpdate(richClientDoc()),
+      })
+    ).rejects.toMatchObject({ code: "NOT_FOUND" })
   })
 })
 
@@ -330,6 +410,12 @@ describe("invalid input", () => {
       caller.content.diff({ ...mine, owner: docOwner, stateVector: "" })
     ).rejects.toMatchObject({ code: "BAD_REQUEST" })
     await expect(
+      caller.content.diff({ ...mine, owner: docOwner, stateVector: "A".repeat(1024 * 1024 + 4) })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" })
+    await expect(append("A".repeat(5 * 1024 * 1024 + 4))).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+    })
+    await expect(
       // @ts-expect-error goals carry no content
       caller.content.load({ ...mine, owner: { kind: "goal", id: "g" } })
     ).rejects.toMatchObject({ code: "BAD_REQUEST" })
@@ -351,16 +437,17 @@ describe("workspace isolation", () => {
     if (loaded.unchanged) throw new Error("expected content")
     expect(docFrom(loaded.update).getXmlFragment(DOCUMENT_FRAGMENT).length).toBe(0)
 
+    const before = await caller.content.load({ ...mine, owner: docOwner })
     const fresh = new Y.Doc()
     seedDocument(fresh)
-    const appended = await caller.content.append({
-      ...theirs,
-      id: "theirs-1",
-      owner: docOwner,
-      update: fullUpdate(fresh),
-    })
-    expect(appended.derived).toEqual({ title: "", excerpt: "", mentions: [] })
-    const mineAgain = await caller.content.load({ ...mine, owner: docOwner })
-    expect(mineAgain.head).not.toBe(appended.head)
+    await expect(
+      caller.content.append({
+        ...theirs,
+        id: "theirs-1",
+        owner: docOwner,
+        update: fullUpdate(fresh),
+      })
+    ).rejects.toMatchObject({ code: "NOT_FOUND" })
+    expect((await caller.content.load({ ...mine, owner: docOwner })).head).toBe(before.head)
   })
 })

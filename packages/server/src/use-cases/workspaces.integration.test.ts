@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { auth } from "@knight-os/auth"
 import { getWorkspaceMembership } from "@knight-os/auth/data-access"
 import { db } from "#db"
 import { workspaceRegistry } from "#db/workspace-registry"
 import { createTestUser, sessionHeaders } from "#db/test-users"
 import { makeRepos } from "#data-access/make-repos"
+import { WorkspaceSettingsRepository } from "#data-access/workspace-settings"
 import { createLogger } from "#services"
 import {
   createWorkspace,
@@ -26,6 +27,10 @@ const adminContext = async () => {
     logger: createLogger({ enabled: false }),
   }
 }
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
 
 describe("createWorkspace", () => {
   it("creates the workspace with the named user as its owner", async () => {
@@ -85,6 +90,52 @@ describe("createWorkspace", () => {
   })
 })
 
+describe("createWorkspace partial failures", () => {
+  it("still creates the workspace when eager database provisioning fails", async () => {
+    const ctx = await adminContext()
+    const owner = await createTestUser(`deferred-${crypto.randomUUID()}@example.test`)
+    const slug = `deferred-${crypto.randomUUID().slice(0, 8)}`
+    const failingRegistry = {
+      ensure: async () => {
+        throw new Error("Turso Platform API is unavailable")
+      },
+    }
+
+    const created = await createWorkspace(
+      { ...ctx, workspaceRegistry: failingRegistry },
+      { name: "Deferred", slug, ownerEmail: owner.email }
+    )
+
+    expect(created.slug).toBe(slug)
+    const membership = await getWorkspaceMembership(owner.id, slug)
+    expect(membership?.workspace.id).toBe(created.id)
+    await expect(
+      createWorkspace(ctx, { name: "Again", slug, ownerEmail: owner.email })
+    ).rejects.toBeInstanceOf(WorkspaceSlugTakenError)
+  })
+
+  it("frees the address when saving the workspace settings fails", async () => {
+    const ctx = await adminContext()
+    const owner = await createTestUser(`unsaved-${crypto.randomUUID()}@example.test`)
+    const slug = `unsaved-${crypto.randomUUID().slice(0, 8)}`
+    vi.spyOn(WorkspaceSettingsRepository.prototype, "saveGeneral").mockRejectedValueOnce(
+      new Error("disk full")
+    )
+
+    await expect(
+      createWorkspace(ctx, { name: "Unsaved", slug, ownerEmail: owner.email })
+    ).rejects.toThrow("disk full")
+    expect(await getWorkspaceMembership(owner.id, slug)).toBeNull()
+
+    const created = await createWorkspace(ctx, {
+      name: "Saved",
+      slug,
+      ownerEmail: owner.email,
+    })
+    expect((await getWorkspaceMembership(owner.id, slug))?.workspace.id).toBe(created.id)
+  })
+})
+
 describe("better-auth workspace rules", () => {
   it("does not let a signed-in user create a workspace", async () => {
     await createTestUser("self-serve@example.test")
@@ -121,5 +172,27 @@ describe("better-auth workspace rules", () => {
       statusCode: 403,
       message: "Invitations are not available",
     })
+  })
+
+  it("does not let an owner delete their workspace", async () => {
+    const ctx = await adminContext()
+    const owner = await createTestUser("deleter@example.test")
+    const created = await createWorkspace(ctx, {
+      name: "Kept",
+      slug: "kept",
+      ownerEmail: owner.email,
+    })
+    const headers = await sessionHeaders(owner.email)
+
+    await expect(
+      auth.api.deleteOrganization({
+        body: { organizationId: created.id },
+        headers,
+      })
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      message: "Workspace deletion is not available",
+    })
+    expect((await getWorkspaceMembership(owner.id, "kept"))?.workspace.id).toBe(created.id)
   })
 })

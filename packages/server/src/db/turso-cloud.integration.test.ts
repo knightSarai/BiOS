@@ -174,11 +174,16 @@ describe.runIf(hasTursoCloud)("Turso Cloud driver contract & release gate", () =
         const owner = { kind: "document" as const, id: "gate-doc" }
         const update = buildReplaceTitleUpdate([], "Gate notes")
         const batch = { workspace, id: "gate-batch-1", owner, update: bytesToBase64(update) }
+        await primaryCaller.documents.create({ workspace, id: owner.id })
 
         const first = await primaryCaller.content.append(batch)
         const again = await primaryCaller.content.append(batch)
 
-        expect(first).toMatchObject({ inserted: true, derived: { title: "Gate notes" } })
+        expect(first).toMatchObject({
+          inserted: true,
+          derived: { title: "Gate notes" },
+          derivedChanged: true,
+        })
         expect(again).toMatchObject({ inserted: false, head: first.head })
         const { db } = await primary.ensure(workspaceId)
         const stored = await makeRepos(db, workspaceId).contentUpdates.list(owner)

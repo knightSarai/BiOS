@@ -4,14 +4,13 @@ import { addSeconds, now, parseUtc, type UtcDatetime } from "@knight-os/core/dat
 import { sessionOf, toSeconds, type Action } from "../domain/routine"
 import type { ActivityStatus } from "../domain/status"
 import type { TimerConfig } from "../domain/timer"
-import { makeRepos } from "../repositories"
+import { makeRepos, type NewTimeEntryRow } from "../repositories"
 import { uuidV7 } from "../schema/helpers"
-import { timeEntries, type NewTimeEntryRecord } from "../schema/time-entries"
+import { timeEntries } from "../schema/time-entries"
 import { setStatusInTx } from "../use-cases/routines"
 import { openDataCaller, WORKSPACES } from "./data-caller"
 
-// The web repositories' calls, made through the data router against a real local database,
-// so the routine suites read as they did against Dexie.
+// The web repositories' calls, made through the data router against a real local database.
 
 type Caller = Awaited<ReturnType<typeof openDataCaller>>["caller"]
 export type ActivityInput = Parameters<Caller["activities"]["createMany"]>[0]["activities"][number]
@@ -101,8 +100,8 @@ export const openRoutineWorld = async (areaName = "Work") => {
     running: () => caller.timeEntries.running(mine),
     log: (sessions: LoggedInput[]) => caller.timeEntries.log({ ...mine, sessions }),
     listAll: () => repos.timeEntries.listAll(),
-    insert: (entry: Omit<NewTimeEntryRecord, "workspaceId" | "reconciledEnd" | "loggedAt">) =>
-      repos.timeEntries.insert({ workspaceId, reconciledEnd: null, loggedAt: null, ...entry }),
+    insert: (entry: Omit<NewTimeEntryRow, "reconciledEnd" | "loggedAt">) =>
+      repos.timeEntries.insert({ reconciledEnd: null, loggedAt: null, ...entry }),
     // Any entry by id, even one on an activity that's gone.
     raw: async (id: string) => {
       const [row] = await handle.db.select().from(timeEntries).where(eq(timeEntries.id, id))
@@ -120,7 +119,6 @@ export const openRoutineWorld = async (areaName = "Work") => {
       caller.activityTypes.update({ ...mine, id, ...changes }),
   }
 
-  // The stored run, hidden or not, as Dexie's routineRuns.get read it.
   const runRow = (id: string) => repos.routineRuns.byIdIncludingDeleted(id)
 
   return { handle, caller, repos, area, activities, routines, entries, types, runRow }

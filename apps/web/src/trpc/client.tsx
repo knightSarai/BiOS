@@ -1,4 +1,3 @@
-import type { DataRouter } from "@knight-os/data/router"
 import type { AppRouter } from "@knight-os/server/trpc"
 import {
   MutationCache,
@@ -17,7 +16,6 @@ import {
 } from "@/lib/errors"
 import { getAppRouter } from "@/lib/app-router"
 import { isNetworkError, OFFLINE_ACTION_MESSAGE } from "@/data/connection"
-import { dataClient } from "./data-client"
 import { TRPCProvider } from "./react"
 import { forwardRequestHeaders, getBaseUrl } from "./transport"
 
@@ -25,7 +23,7 @@ const OFFLINE_TOAST_ID = "offline-write"
 
 const redirectToSignIn = (error: unknown) => {
   if (!isUnauthorizedError(error)) return false
-  getAppRouter()?.navigate({ to: "/sign-in", reloadDocument: true })
+  void getAppRouter()?.navigate({ to: "/sign-in", reloadDocument: true })
   return true
 }
 
@@ -90,16 +88,10 @@ const trpcOptions = createTRPCOptionsProxy<AppRouter>({
   queryClient: getQueryClient(),
 })
 
-const dataOptions = createTRPCOptionsProxy<DataRouter>({
-  client: dataClient,
-  queryClient: getQueryClient(),
-})
-
 export function getContext() {
   return {
     queryClient: getQueryClient(),
     trpc: trpcOptions,
-    data: dataOptions,
   }
 }
 

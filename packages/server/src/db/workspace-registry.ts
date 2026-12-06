@@ -33,6 +33,7 @@ import {
   type TursoPlatformClient,
   type TursoToken,
 } from "./turso-platform"
+import { logger } from "#services"
 
 export type WorkspaceDatabase = {
   db: DataDb
@@ -80,15 +81,25 @@ export type WorkspaceRegistryOptions = {
   turso?: TursoRegistryOptions
 }
 
+export type WorkspaceLease = {
+  database: WorkspaceDatabase
+  release: () => void
+}
+
 type OpenedWorkspace = {
   database: WorkspaceDatabase
   dbName: string | null
   hostname: string | null
   tokenExpiresAt: UtcDatetime | null
+  leases: number
+  retired: boolean
 }
+
+type OpenedMeta = Pick<OpenedWorkspace, "dbName" | "hostname" | "tokenExpiresAt">
 
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_-]+$/
 const TOKEN_REFRESH_MARGIN_SECONDS = 3600
+const DEFAULT_COMPACTION_INTERVAL_MS = 5 * 60_000
 
 export const connectLocalWorkspace = async (
   path: string,
@@ -130,11 +141,20 @@ const resolveTurso = ({
   if (dataDir !== undefined) return null
   const organization = process.env.TURSO_ORGANIZATION
   const apiToken = process.env.TURSO_API_TOKEN
+  if (Boolean(organization) !== Boolean(apiToken)) {
+    throw new Error(
+      "Incomplete Turso configuration: both TURSO_ORGANIZATION and TURSO_API_TOKEN must be set"
+    )
+  }
   return organization && apiToken ? { organization, apiToken } : null
 }
 
 const expiresSoon = (expiresAt: UtcDatetime) =>
   secondsBetween(parseUtc(now()), expiresAt) <= TOKEN_REFRESH_MARGIN_SECONDS
+
+const stillValid = (entry: OpenedWorkspace) =>
+  entry.tokenExpiresAt !== null &&
+  secondsBetween(parseUtc(now()), entry.tokenExpiresAt) > 0
 
 export const createWorkspaceRegistry = (
   options: WorkspaceRegistryOptions = {}
@@ -164,6 +184,9 @@ export const createWorkspaceRegistry = (
   const opened = new Map<string, OpenedWorkspace>()
   const opening = new Map<string, Promise<OpenedWorkspace>>()
   const sweeping = new Map<string, Promise<unknown>>()
+  const retired = new Set<OpenedWorkspace>()
+  let sweepTimer: ReturnType<typeof setInterval> | null = null
+  let sweepRunning = false
   let groupToken: TursoToken | null = null
   let refreshingGroupToken: Promise<TursoToken> | null = null
 
@@ -190,27 +213,67 @@ export const createWorkspaceRegistry = (
     return refreshingGroupToken
   }
 
+  const closeRetired = async (entry: OpenedWorkspace) => {
+    if (!retired.delete(entry)) return
+    await entry.database.close().catch(() => undefined)
+  }
+
+  const lease = (entry: OpenedWorkspace) => {
+    entry.leases += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      entry.leases -= 1
+      if (entry.retired && entry.leases === 0) void closeRetired(entry)
+    }
+  }
+
+  const retire = async (entry: OpenedWorkspace) => {
+    entry.retired = true
+    retired.add(entry)
+    if (entry.leases === 0) await closeRetired(entry)
+  }
+
   const finishOpen = async (
-    connection: MigratedConnection
-  ): Promise<WorkspaceDatabase> => {
+    connection: MigratedConnection,
+    meta: OpenedMeta
+  ): Promise<OpenedWorkspace> => {
     try {
       await ensureSchemaVersion(connection.db)
     } catch (error) {
       await connection.close()
       throw error
     }
-    return {
-      db: connection.db,
-      withTransaction: createWithTransaction(connection.db, scope),
-      close: connection.close,
+    const withTransaction = createWithTransaction(connection.db, scope)
+    const entry: OpenedWorkspace = {
+      ...meta,
+      leases: 0,
+      retired: false,
+      database: {
+        db: connection.db,
+        withTransaction: async (fn) => {
+          const release = lease(entry)
+          try {
+            return await withTransaction(fn)
+          } finally {
+            release()
+          }
+        },
+        close: connection.close,
+      },
     }
+    return entry
   }
 
   const openLocal = async (workspaceId: string): Promise<OpenedWorkspace> => {
     const path = pathFor(workspaceId)
     mkdirSync(dataDir, { recursive: true })
-    const database = await finishOpen(await connectLocalWorkspace(path, migrationsFolder))
-    return { database, dbName: null, hostname: null, tokenExpiresAt: null }
+    return finishOpen(await connectLocalWorkspace(path, migrationsFolder), {
+      dbName: null,
+      hostname: null,
+      tokenExpiresAt: null,
+    })
   }
 
   const openCloud = async (
@@ -223,14 +286,14 @@ export const createWorkspaceRegistry = (
       useTursoDb,
     })
     const token = await currentGroupToken(cloud)
-    const database = await finishOpen(
+    return finishOpen(
       await connectToCloud({
         url: `https://${hostname}`,
         authToken: token.jwt,
         migrationsFolder,
-      })
+      }),
+      { dbName, hostname, tokenExpiresAt: token.expiresAt }
     )
-    return { database, dbName, hostname, tokenExpiresAt: token.expiresAt }
   }
 
   const open = (workspaceId: string) =>
@@ -247,15 +310,19 @@ export const createWorkspaceRegistry = (
     if (pending) return pending
 
     const next = open(workspaceId)
-      .then(async (entry) => {
-        const stale = opened.get(workspaceId)
-        opened.set(workspaceId, entry)
-        if (stale) {
-          await sweeping.get(workspaceId)?.catch(() => undefined)
-          await stale.database.close().catch(() => undefined)
+      .then(
+        async (entry) => {
+          const stale = opened.get(workspaceId)
+          opened.set(workspaceId, entry)
+          if (stale) await retire(stale)
+          return entry
+        },
+        (error: unknown) => {
+          const current = opened.get(workspaceId)
+          if (current && stillValid(current)) return current
+          throw error
         }
-        return entry
-      })
+      )
       .finally(() => opening.delete(workspaceId))
     opening.set(workspaceId, next)
     return next
@@ -264,6 +331,14 @@ export const createWorkspaceRegistry = (
   const ensure = async (workspaceId: string): Promise<WorkspaceDatabase> =>
     (await ensureOpened(workspaceId)).database
 
+  // Holds the handle open across a token refresh until `release`, so a request that resolved
+  // it never runs on a closed client.
+  const acquire = async (workspaceId: string): Promise<WorkspaceLease> => {
+    const entry = await ensureOpened(workspaceId)
+    if (entry.retired) return acquire(workspaceId)
+    return { database: entry.database, release: lease(entry) }
+  }
+
   const mintSyncCredentials = async (
     workspaceId: string
   ): Promise<SyncCredentials> => {
@@ -271,7 +346,7 @@ export const createWorkspaceRegistry = (
     const { dbName, hostname } = await ensureOpened(workspaceId)
     if (!dbName || !hostname) throw new SyncNotConfiguredError()
     const token = await platform.createDatabaseToken(dbName, {
-      expiration: "1d",
+      expiration: "1h",
       authorization: "full-access",
     })
     return {
@@ -293,6 +368,7 @@ export const createWorkspaceRegistry = (
   const closeAll = async () => {
     const ids = new Set([...opened.keys(), ...opening.keys()])
     await Promise.all([...ids].map(close))
+    await Promise.all([...retired].map(closeRetired))
   }
 
   // Only workspaces already open are swept, so a sweep never opens or migrates a database.
@@ -307,6 +383,7 @@ export const createWorkspaceRegistry = (
         db: entry.database.db,
         withTransaction: entry.database.withTransaction,
       })
+      const release = lease(entry)
       const run = compactWorkspaceContent(ctx, options)
       sweeping.set(workspaceId, run)
       try {
@@ -321,9 +398,39 @@ export const createWorkspaceRegistry = (
         })
       } finally {
         if (sweeping.get(workspaceId) === run) sweeping.delete(workspaceId)
+        release()
       }
     }
     return results
+  }
+
+  const runCompactionSweep = async () => {
+    if (sweepRunning) return
+    sweepRunning = true
+    try {
+      for (const result of await compactOpenWorkspaces()) {
+        if ("error" in result) {
+          logger.warn(
+            { workspaceId: result.workspaceId, error: result.error },
+            "Workspace content compaction failed"
+          )
+        }
+      }
+    } finally {
+      sweepRunning = false
+    }
+  }
+
+  const startCompactionSweep = (intervalMs = DEFAULT_COMPACTION_INTERVAL_MS) => {
+    if (sweepTimer) return
+    sweepTimer = setInterval(() => void runCompactionSweep(), intervalMs)
+    sweepTimer.unref()
+  }
+
+  const stopCompactionSweep = () => {
+    if (!sweepTimer) return
+    clearInterval(sweepTimer)
+    sweepTimer = null
   }
 
   return {
@@ -331,13 +438,36 @@ export const createWorkspaceRegistry = (
     dataDir,
     pathFor,
     ensure,
+    acquire,
     mintSyncCredentials,
     close,
     closeAll,
     compactOpenWorkspaces,
+    startCompactionSweep,
+    stopCompactionSweep,
   }
 }
 
 export type WorkspaceRegistry = ReturnType<typeof createWorkspaceRegistry>
 
 export const workspaceRegistry = createWorkspaceRegistry()
+
+const isTestRuntime =
+  process.env.VITEST !== undefined || process.env.NODE_ENV === "test"
+
+// Re-raises the signal once the handles close, so the default exit still happens when
+// nothing else listens for it.
+const closeOnSignal = (signal: NodeJS.Signals) => {
+  process.once(signal, () => {
+    workspaceRegistry.stopCompactionSweep()
+    void workspaceRegistry.closeAll().finally(() => {
+      if (process.listenerCount(signal) === 0) process.kill(process.pid, signal)
+    })
+  })
+}
+
+if (!isTestRuntime) {
+  workspaceRegistry.startCompactionSweep()
+  closeOnSignal("SIGTERM")
+  closeOnSignal("SIGINT")
+}

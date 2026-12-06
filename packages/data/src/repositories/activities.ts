@@ -6,6 +6,8 @@ import type { DataDb } from "../db/types"
 import { ACTIVITY_STATUSES, isOpenStatus } from "../domain/status"
 import { activities, type ActivityRecord, type NewActivityRecord } from "../schema/activities"
 
+export type NewActivityRow = Omit<NewActivityRecord, "workspaceId">
+
 export type ActivityChanges = Partial<
   Pick<
     NewActivityRecord,
@@ -133,13 +135,13 @@ export const createActivitiesRepo = (db: DataDb, workspaceId: string) => {
       return row?.total ?? 0
     },
 
-    insert: async (row: NewActivityRecord) => {
-      await db.insert(activities).values(row)
+    insert: async (row: NewActivityRow) => {
+      await db.insert(activities).values({ ...row, workspaceId })
     },
 
-    insertMany: async (rows: readonly NewActivityRecord[]) => {
+    insertMany: async (rows: readonly NewActivityRow[]) => {
       if (rows.length === 0) return
-      await db.insert(activities).values([...rows])
+      await db.insert(activities).values(rows.map((row) => ({ ...row, workspaceId })))
     },
 
     update: async (id: string, changes: ActivityChanges) => {

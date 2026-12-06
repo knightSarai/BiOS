@@ -1,12 +1,10 @@
 import type { QueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
-import { now, parseUtc } from "@knight-os/core/datetime"
 import {
   act,
   cuesAhead,
   nodesOf,
   runningEntry,
-  toSeconds,
   uuidV7,
   withLaps,
   type Action,
@@ -22,6 +20,7 @@ import { dataClient } from "@/trpc/data-client"
 import { isNetworkError } from "./connection"
 import { dataKeys } from "./keys"
 import { invalidateAll, patch, type Patch } from "./optimistic"
+import { calibrateServerClock, serverNowSeconds } from "./server-clock"
 import type { RoutineSession, RoutineState } from "./types"
 
 type RoutineRequest = {
@@ -30,8 +29,6 @@ type RoutineRequest = {
   within?: string | null
   reopen?: string | null
 }
-
-const currentSeconds = () => toSeconds(parseUtc(now()))
 
 // Every routine action can tick activities, add laps and move time.
 const routineAffectedKeys = (workspace: string) => [
@@ -104,7 +101,7 @@ const routineActionPatches = (
     state.root,
     state.run,
     action,
-    currentSeconds(),
+    serverNowSeconds(),
     uuidV7,
     within
   )
@@ -137,6 +134,7 @@ const applyRoutine = async (
     within,
     reopen,
   })
+  calibrateServerClock(session.now)
   settleRoutineSession(queryClient, workspace, session)
   armRoutine({
     workspaceId: workspace,
@@ -147,7 +145,7 @@ const applyRoutine = async (
     ids: nodesOf(session.root).map((node) => node.id),
     sound: session.root.timer.sound,
     cues: cuesAhead(session),
-    clock: currentSeconds,
+    clock: serverNowSeconds,
     onHandOver: () =>
       void syncRoutine(queryClient, workspace, session.root.id).catch(
         (error: unknown) => {

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { calibrateServerClock, serverNowSeconds } from "@/data/server-clock"
 import {
   armRoutine,
   disarmPending,
@@ -355,5 +356,52 @@ describe("routines in two workspaces", () => {
     expect(isArmed("ws-2", "practice")).toBe(false)
     vi.advanceTimersByTime(10_000)
     expect(work).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("a browser clock ahead of the server's", () => {
+  it("waits before asking again for a hand-over the server hasn't reached yet", () => {
+    const rearm = () =>
+      armRoutine({
+        workspaceId: WS,
+        asOf: base + 1000,
+        running: true,
+        routineId: "drills",
+        ids: ["drills"],
+        sound: "none",
+        cues: [{ at: base + 1003, cue: "work" }],
+        clock: () => base + 1005,
+        onHandOver,
+      })
+    const onHandOver = vi.fn(rearm)
+    rearm()
+
+    vi.advanceTimersByTime(999)
+    expect(onHandOver).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(4001)
+    expect(onHandOver).toHaveBeenCalledTimes(5)
+  })
+
+  it("schedules the hand-over on the server's clock once calibrated", () => {
+    vi.setSystemTime((base + 1005) * 1000)
+    calibrateServerClock(base + 1000)
+    expect(serverNowSeconds()).toBeCloseTo(base + 1000, 3)
+    const onHandOver = vi.fn()
+    armRoutine({
+      workspaceId: WS,
+      asOf: base + 1000,
+      running: true,
+      routineId: "scales",
+      ids: ["scales"],
+      sound: "none",
+      cues: [{ at: base + 1010, cue: "work" }],
+      clock: serverNowSeconds,
+      onHandOver,
+    })
+
+    vi.advanceTimersByTime(9_900)
+    expect(onHandOver).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(200)
+    expect(onHandOver).toHaveBeenCalledTimes(1)
   })
 })

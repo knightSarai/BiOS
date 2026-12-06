@@ -85,6 +85,33 @@ export const subscribeConnection = subscribeTo(changeListeners)
 
 export const onReconnect = subscribeTo(reconnectListeners)
 
+// Fires once each time the page comes back after being hidden or losing focus; focus and
+// visibility both change on a tab switch, so the two are counted as one return.
+export const onReturn = (listener: Listener): (() => void) => {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return () => undefined
+  }
+  let away = document.visibilityState === "hidden"
+  const leave = () => {
+    away = true
+  }
+  const comeBack = () => {
+    if (!away) return
+    away = false
+    listener()
+  }
+  const controller = new AbortController()
+  const { signal } = controller
+  window.addEventListener("blur", leave, { signal })
+  window.addEventListener("focus", comeBack, { signal })
+  document.addEventListener(
+    "visibilitychange",
+    () => (document.visibilityState === "hidden" ? leave() : comeBack()),
+    { signal }
+  )
+  return () => controller.abort()
+}
+
 export const useIsOffline = () =>
   useSyncExternalStore(subscribeConnection, isOffline, () => false)
 

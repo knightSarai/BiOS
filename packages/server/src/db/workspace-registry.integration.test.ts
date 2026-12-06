@@ -113,6 +113,20 @@ describe("registry mode", () => {
     expect(newRegistry().mode).toBe("local")
   })
 
+  it("refuses a Turso config with only one of the organization and API token", () => {
+    vi.stubEnv("TURSO_ORGANIZATION", "fake-org")
+    vi.stubEnv("TURSO_API_TOKEN", "")
+
+    expect(() => createWorkspaceRegistry()).toThrow(
+      "Incomplete Turso configuration: both TURSO_ORGANIZATION and TURSO_API_TOKEN must be set"
+    )
+
+    vi.stubEnv("TURSO_ORGANIZATION", "")
+    vi.stubEnv("TURSO_API_TOKEN", "fake-api-token")
+
+    expect(() => createWorkspaceRegistry()).toThrow("Incomplete Turso configuration")
+  })
+
   it("refuses sync credentials in local mode", async () => {
     const registry = newRegistry()
 
@@ -200,6 +214,69 @@ describe("Turso Cloud mode", () => {
     expect(await second.db.select().from(schemaVersion)).toHaveLength(1)
   })
 
+  it("keeps serving a still-valid handle when the refresh fails", async () => {
+    const cloud = createFakeTursoCloud()
+    cloud.settings.groupTokenTtlSeconds = 30 * 60
+    const { registry } = newCloudRegistry(cloud)
+
+    const first = await registry.ensure(workspaceId)
+    cloud.settings.unavailable = true
+
+    expect(await registry.ensure(workspaceId)).toBe(first)
+    expect(cloud.calls.closes).toEqual([])
+    expect(await first.db.select().from(schemaVersion)).toHaveLength(1)
+
+    cloud.settings.unavailable = false
+    expect(await registry.ensure(workspaceId)).not.toBe(first)
+    expect(cloud.calls.closes).toEqual(["group-token-1"])
+  })
+
+  it("fails the request when the refresh fails and the cached token has expired", async () => {
+    const cloud = createFakeTursoCloud()
+    cloud.settings.groupTokenTtlSeconds = -60
+    const { registry } = newCloudRegistry(cloud)
+
+    await registry.ensure(workspaceId)
+    cloud.settings.unavailable = true
+
+    await expect(registry.ensure(workspaceId)).rejects.toThrow(
+      "Turso Platform API is unavailable"
+    )
+  })
+
+  it("keeps a leased handle open across a refresh until the lease is released", async () => {
+    const cloud = createFakeTursoCloud()
+    cloud.settings.groupTokenTtlSeconds = 30 * 60
+    const { registry } = newCloudRegistry(cloud)
+
+    const lease = await registry.acquire(workspaceId)
+    cloud.settings.groupTokenTtlSeconds = 7 * 86_400
+    const refreshed = await registry.ensure(workspaceId)
+
+    expect(refreshed).not.toBe(lease.database)
+    expect(cloud.calls.closes).toEqual([])
+    expect(await lease.database.db.select().from(schemaVersion)).toHaveLength(1)
+
+    lease.release()
+    lease.release()
+
+    expect(cloud.calls.closes).toEqual(["group-token-1"])
+    expect(await refreshed.db.select().from(schemaVersion)).toHaveLength(1)
+  })
+
+  it("closes a retired handle that is still leased when the registry closes", async () => {
+    const cloud = createFakeTursoCloud()
+    cloud.settings.groupTokenTtlSeconds = 30 * 60
+    const { registry } = newCloudRegistry(cloud)
+
+    await registry.acquire(workspaceId)
+    cloud.settings.groupTokenTtlSeconds = 7 * 86_400
+    await registry.ensure(workspaceId)
+    await registry.closeAll()
+
+    expect(cloud.calls.closes).toEqual(["group-token-2", "group-token-1"])
+  })
+
   it("mints database-scoped sync credentials for a provisioned workspace", async () => {
     const { registry, cloud } = newCloudRegistry()
     const dbName = tursoDbNameFor(workspaceId)
@@ -212,6 +289,7 @@ describe("Turso Cloud mode", () => {
       expiresAt: expect.any(String),
     })
     expect(secondsBetween(parseUtc(now()), credentials.expiresAt)).toBeGreaterThan(0)
+    expect(secondsBetween(parseUtc(now()), credentials.expiresAt)).toBeLessThanOrEqual(3600)
     expect(cloud.calls.ensureDatabase.map((call) => call.name)).toEqual([dbName])
     expect(cloud.calls.connects).toHaveLength(1)
     expect(cloud.calls.databaseTokens).toEqual([dbName])

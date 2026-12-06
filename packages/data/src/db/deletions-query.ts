@@ -3,8 +3,6 @@ import type { SQLiteColumn, SQLiteTable } from "drizzle-orm/sqlite-core"
 import { deletions } from "../schema/deletions"
 import type { DeletionKind } from "../schema/helpers"
 
-export const MAX_TREE_DEPTH = 64
-
 const keyPrefix = (kind: DeletionKind) => `${kind}:`
 
 export const isNotDeleted = (
@@ -40,15 +38,15 @@ export const hasNoDeletedAncestor = ({
   const workspaceName = sql.identifier(workspaceIdColumn.name)
 
   return sql`not exists (
-    with recursive "ancestors"("id", "parent_id", "depth") as (
-      select "self".${idName}, "self".${parentName}, 0
+    with recursive "ancestors"("id", "parent_id", "visited") as (
+      select "self".${idName}, "self".${parentName}, ',' || "self".${idName} || ','
       from ${source} as "self"
       where "self".${idName} = ${start} and "self".${workspaceName} = ${workspaceId}
       union all
-      select "parent".${idName}, "parent".${parentName}, "ancestors"."depth" + 1
+      select "parent".${idName}, "parent".${parentName}, "ancestors"."visited" || "parent".${idName} || ','
       from ${source} as "parent"
       join "ancestors" on "parent".${idName} = "ancestors"."parent_id"
-      where "parent".${workspaceName} = ${workspaceId} and "ancestors"."depth" < ${sql.raw(String(MAX_TREE_DEPTH))}
+      where "parent".${workspaceName} = ${workspaceId} and instr("ancestors"."visited", ',' || "parent".${idName} || ',') = 0
     )
     select 1 from "ancestors"
     join ${deletions} on ${deletions.ownerKey} = ${keyPrefix(kind)} || "ancestors"."id" and ${deletions.workspaceId} = ${workspaceId}

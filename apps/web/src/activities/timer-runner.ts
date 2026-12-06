@@ -83,6 +83,9 @@ type Armed = {
   ids: Set<string>
   cues: Sounding[]
   handOver: ReturnType<typeof setTimeout> | null
+  // The instant the waiting hand-over is for, and whether its timeout has already fired.
+  handOverAt: number | null
+  handedOver: boolean
   waitingForGesture: AbortController
 }
 
@@ -95,6 +98,10 @@ const armedAsOf = new Map<string, number>()
 
 // setTimeout fires at once for a wait beyond this (about 24.8 days).
 const MAX_TIMEOUT_MS = 2 ** 31 - 1
+
+// A hand-over the server hasn't reached yet comes back as the same cue, or as one already
+// due on this clock; waiting at least this long keeps the two clocks from spinning on it.
+const HAND_OVER_RETRY_MS = 1000
 
 const isArmed = (workspaceId: string, activityId: string) =>
   armed.get(workspaceId)?.ids.has(activityId) ?? false
@@ -157,6 +164,20 @@ const isSounding = (cue: Sounding, asOf: number, audioNow: number) =>
 const sameCue = (a: { at: number; cue: TimerCue }, b: ScheduledCue) =>
   a.cue === b.cue && Math.abs(a.at - b.at) <= CUE_TOLERANCE_SECONDS
 
+const handOverDelayMs = (
+  next: ScheduledCue,
+  now: number,
+  previous: Armed | null
+) => {
+  const due = Math.max(0, next.at - now) * 1000
+  const retried =
+    previous?.handedOver === true &&
+    previous.handOverAt !== null &&
+    Math.abs(previous.handOverAt - next.at) <= CUE_TOLERANCE_SECONDS
+  const wait = due === 0 || retried ? Math.max(due, HAND_OVER_RETRY_MS) : due
+  return Math.min(MAX_TIMEOUT_MS, wait)
+}
+
 // Sounds are scheduled on the audio clock, which stays accurate in background tabs where
 // timeouts are throttled; a timeout only writes the next hand-over to the database, and that
 // write arms the one after. Audio only exists once a tap or click made it (after a reload it
@@ -218,10 +239,15 @@ const armRoutine = ({
     ],
     handOver: next
       ? setTimeout(
-          onHandOver,
-          Math.min(MAX_TIMEOUT_MS, Math.max(0, next.at - now) * 1000)
+          () => {
+            current.handedOver = true
+            onHandOver()
+          },
+          handOverDelayMs(next, now, previous)
         )
       : null,
+    handOverAt: next?.at ?? null,
+    handedOver: false,
     waitingForGesture,
   }
   armed.set(workspaceId, current)

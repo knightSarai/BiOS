@@ -106,7 +106,7 @@ const EXPIRATION_UNIT_SECONDS = {
   w: 604_800,
 } as const
 
-const expirationSeconds = (expiration: TokenExpiration) => {
+export const expirationSeconds = (expiration: TokenExpiration) => {
   const unit = expiration.slice(-1) as keyof typeof EXPIRATION_UNIT_SECONDS
   return Number(expiration.slice(0, -1)) * EXPIRATION_UNIT_SECONDS[unit]
 }

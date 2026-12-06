@@ -76,10 +76,11 @@ const createServer = (initial: Uint8Array[] = []) => {
   }
 
   const store = (input: AppendContentInput) => {
+    const previousHead = head()
     const inserted = !rows.has(input.id)
     if (inserted) rows.set(input.id, base64ToBytes(input.update))
     const { derived } = deriveContentFromUpdates(updates())
-    return { head: head(), inserted, derived, derivedChanged: state.derivedChanged }
+    return { head: head(), previousHead, inserted, derived, derivedChanged: state.derivedChanged }
   }
 
   // Answers on a later microtask, as a request would, and turns a throw into a rejection.
@@ -256,22 +257,74 @@ describe("initial load", () => {
     expect(provider.hasUnsavedChanges()).toBe(false)
   })
 
-  it("rejects and reports when the content can't be loaded", async () => {
+  it("rejects and reports when the server refuses the load", async () => {
     const server = seeded()
-    server.state.failure = 500
+    server.state.failure = 404
     const { provider, onError } = await setup(server)
 
     await expect(provider.whenLoaded).rejects.toBeInstanceOf(TRPCClientError)
     expect(onError).toHaveBeenCalledWith("This document couldn't be opened.")
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(server.calls.load).toBe(1)
   })
 
-  it("marks the connection offline when the load never reached the server", async () => {
+  it("keeps retrying a load the server failed, reporting it once", async () => {
+    const server = seeded()
+    server.state.failure = 500
+    const { ydoc, provider, onError } = await setup(server, { retryDelayMs: 1000 })
+    await settle()
+    expect(server.calls.load).toBe(1)
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith("This document couldn't be opened.")
+
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(server.calls.load).toBe(2)
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(server.calls.load).toBe(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(server.calls.load).toBe(3)
+
+    server.state.failure = null
+    await vi.advanceTimersByTimeAsync(4000)
+    await provider.whenLoaded
+    expect(provider.isLoaded()).toBe(true)
+    expect(titleText(ydoc)).toBe("Boxing plan")
+    expect(onError).toHaveBeenCalledTimes(1)
+  })
+
+  it("loads on reconnect after the first load never reached the server", async () => {
     const server = seeded()
     server.state.failure = "network"
-    const { provider, isOffline } = await setup(server)
-
-    await expect(provider.whenLoaded).rejects.toBeInstanceOf(TypeError)
+    const { ydoc, provider, isOffline, onError } = await setup(server)
+    await settle()
     expect(isOffline()).toBe(true)
+    expect(provider.isLoaded()).toBe(false)
+
+    server.state.failure = null
+    browser.dispatchEvent(new Event("online"))
+    await provider.whenLoaded
+
+    expect(provider.isLoaded()).toBe(true)
+    expect(titleText(ydoc)).toBe("Boxing plan")
+    expect(server.calls.load).toBe(2)
+    expect(onError).toHaveBeenCalledTimes(1)
+
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+  })
+
+  it("stops retrying the load once destroyed", async () => {
+    const server = seeded()
+    server.state.failure = 500
+    const { provider } = await setup(server)
+    await settle()
+    provider.destroy()
+
+    await provider.whenLoaded
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(server.calls.load).toBe(1)
+    expect(provider.isLoaded()).toBe(false)
   })
 
   it("holds an edit made before the load and sends it once loaded", async () => {
@@ -546,7 +599,7 @@ describe("offline", () => {
   it("reports a rejected save once and keeps the batch", async () => {
     const { server, ydoc, provider, onError } = await loaded()
 
-    server.state.failure = 500
+    server.state.failure = 400
     typeParagraph(ydoc, "Jab")
     await vi.advanceTimersByTimeAsync(250)
     typeInto(ydoc, " cross")
@@ -563,6 +616,34 @@ describe("offline", () => {
     server.state.failure = null
     await provider.flush()
     expect(paragraphs(server.doc())).toEqual(["Jab cross"])
+  })
+
+  it("retries a save the server failed, with a growing delay, reporting it once", async () => {
+    const { server, ydoc, provider, onError, isOffline } = await loaded(seeded(), {
+      retryDelayMs: 1000,
+    })
+
+    server.state.failure = 503
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    const saveErrors = () =>
+      onError.mock.calls.filter(([message]) => message === "Changes couldn't be saved.")
+    expect(server.calls.append).toHaveLength(1)
+    expect(saveErrors()).toHaveLength(1)
+    expect(isOffline()).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(server.calls.append).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(server.calls.append).toHaveLength(2)
+
+    server.state.failure = null
+    await vi.advanceTimersByTimeAsync(1)
+    expect(server.calls.append).toHaveLength(3)
+    expect(new Set(server.calls.append.map((call) => call.id)).size).toBe(1)
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+    expect(provider.hasUnsavedChanges()).toBe(false)
+    expect(saveErrors()).toHaveLength(1)
   })
 
   it("doesn't warn on leaving when everything is saved", async () => {
@@ -622,13 +703,23 @@ describe("keepalive", () => {
 })
 
 describe("createDataClientTransport keepalive", () => {
-  const appendResult = { head: "h", inserted: true, derived: null, derivedChanged: false }
+  const appendResult = {
+    head: "h",
+    previousHead: "g",
+    inserted: true,
+    derived: null,
+    derivedChanged: false,
+  }
 
   const transportWith = async (response: Response) => {
-    const { createDataClientTransport } = await load()
+    const modules = await load()
     const { dataClient } = await import("@/trpc/data-client")
     const fetchImpl = vi.fn<typeof fetch>(() => Promise.resolve(response))
-    return { transport: createDataClientTransport(dataClient, "http://test", fetchImpl), fetchImpl }
+    return {
+      ...modules,
+      transport: modules.createDataClientTransport(dataClient, "http://test", fetchImpl),
+      fetchImpl,
+    }
   }
 
   const input = (update: string): AppendContentInput => ({
@@ -664,14 +755,44 @@ describe("createDataClientTransport keepalive", () => {
     expect(fetchImpl.mock.calls[0][1]?.keepalive).toBe(false)
   })
 
-  it("returns null for a reply it can't read", async () => {
-    const { transport } = await transportWith(
-      Response.json({ error: { message: "No" } }, { status: 500 })
+  it("fails with the status of a reply that isn't ok", async () => {
+    const { transport, KeepaliveAppendError, isRejectedRequest } = await transportWith(
+      Response.json({ error: { message: "No" } }, { status: 503 })
     )
-    await expect(transport.appendKeepalive(input("AAAA"))).resolves.toBeNull()
 
+    const error: unknown = await transport.appendKeepalive(input("AAAA")).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(KeepaliveAppendError)
+    expect(error).toMatchObject({ status: 503 })
+    expect(isRejectedRequest(error)).toBe(false)
+  })
+
+  it("fails without a status for a reply it can't read", async () => {
     const { transport: garbled } = await transportWith(new Response("<html>"))
-    await expect(garbled.appendKeepalive(input("AAAA"))).resolves.toBeNull()
+    await expect(garbled.appendKeepalive(input("AAAA"))).rejects.toMatchObject({ status: null })
+
+    const { transport: shapeless } = await transportWith(
+      Response.json({ result: { data: { head: "h" } } })
+    )
+    await expect(shapeless.appendKeepalive(input("AAAA"))).rejects.toMatchObject({
+      status: null,
+    })
+  })
+})
+
+describe("isRejectedRequest", () => {
+  it("only treats a request the server will never accept as rejected", async () => {
+    const { isRejectedRequest, KeepaliveAppendError } = await load()
+
+    for (const status of [400, 404, 413, 422]) {
+      expect(isRejectedRequest(failureFor(status))).toBe(true)
+      expect(isRejectedRequest(new KeepaliveAppendError(status))).toBe(true)
+    }
+    for (const status of [401, 403, 408, 429, 500, 502, 503]) {
+      expect(isRejectedRequest(failureFor(status))).toBe(false)
+      expect(isRejectedRequest(new KeepaliveAppendError(status))).toBe(false)
+    }
+    expect(isRejectedRequest(new KeepaliveAppendError(null))).toBe(false)
+    expect(isRejectedRequest(failureFor("network"))).toBe(false)
   })
 })
 
@@ -757,6 +878,47 @@ describe("polling", () => {
     expect(isOffline()).toBe(false)
   })
 
+  it("reports a pull the server failed once, until a pull succeeds again", async () => {
+    const { server, onError } = await loaded()
+
+    server.state.failure = 500
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(server.calls.diff).toHaveLength(3)
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith("Changes from other devices couldn't be loaded.")
+
+    server.state.failure = null
+    await vi.advanceTimersByTimeAsync(5000)
+    server.state.failure = 500
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(onError).toHaveBeenCalledTimes(2)
+  })
+
+  it("still pulls an edit another device made between our load and our append", async () => {
+    const { server, ydoc, provider } = await loaded()
+    const loadedHead = provider.head()
+
+    server.remoteEdit((remote) => typeParagraph(remote, "From phone"))
+    typeParagraph(ydoc, "From laptop")
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(server.calls.append).toHaveLength(1)
+    expect(provider.head()).toBe(loadedHead)
+
+    await provider.pullNow()
+    expect(paragraphs(ydoc).sort()).toEqual(["From laptop", "From phone"])
+    expect(provider.head()).toBe(server.head())
+  })
+
+  it("moves the head past its own append when nobody else wrote in between", async () => {
+    const { server, ydoc, provider } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(provider.head()).toBe(server.head())
+  })
+
   it("pulls a server-side rename on demand", async () => {
     const { server, ydoc, provider } = await loaded()
 
@@ -788,6 +950,91 @@ describe("schema version gate", () => {
 
     expect(provider.isNewerVersion()).toBe(true)
     expect(onNewerVersion).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("schema version gate protects a newer body", () => {
+  const FUTURE_BLOCK = "future_block"
+
+  const futureBlockIn = (ydoc: Y.Doc) =>
+    ydoc
+      .getXmlFragment(DOCUMENT_FRAGMENT)
+      .toArray()
+      .some((node) => node instanceof Y.XmlElement && node.nodeName === FUTURE_BLOCK)
+
+  const addFutureBlock = (ydoc: Y.Doc) => {
+    ydoc.getMap(META_MAP).set(versionKey(2), true)
+    const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
+    fragment.insert(fragment.length, [new Y.XmlElement(FUTURE_BLOCK)])
+  }
+
+  // What a ProseMirror binding does to a node it can't map to its schema.
+  const dropUnknownBlocks = (ydoc: Y.Doc) => {
+    const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
+    fragment.toArray().forEach((node, index) => {
+      if (node instanceof Y.XmlElement && node.nodeName === FUTURE_BLOCK) {
+        fragment.delete(index, 1)
+      }
+    })
+  }
+
+  it("never sends anything for a body that opens as newer", async () => {
+    const source = new Y.Doc()
+    Y.applyUpdateV2(source, titledContentUpdate("Boxing plan"))
+    addFutureBlock(source)
+    const { server, ydoc, provider } = await loaded(
+      createServer([Y.encodeStateAsUpdateV2(source)])
+    )
+
+    expect(provider.isNewerVersion()).toBe(true)
+    expect(futureBlockIn(ydoc)).toBe(true)
+
+    dropUnknownBlocks(ydoc)
+    typeParagraph(ydoc, "Typed anyway")
+    await vi.advanceTimersByTimeAsync(10_000)
+    browser.dispatchEvent(new Event("pagehide"))
+    provider.destroy()
+    await settle()
+
+    expect(server.calls.append).toEqual([])
+    expect(server.calls.keepalive).toEqual([])
+    expect(futureBlockIn(server.doc())).toBe(true)
+  })
+
+  it("flags a newer pull before it lands and sends nothing after it", async () => {
+    const { server, ydoc, provider, onNewerVersion } = await loaded()
+    const sawBlockWhenFlagged: boolean[] = []
+    onNewerVersion.mockImplementation(() => sawBlockWhenFlagged.push(futureBlockIn(ydoc)))
+
+    server.remoteEdit(addFutureBlock)
+    await provider.pullNow()
+
+    expect(sawBlockWhenFlagged).toEqual([false])
+    expect(provider.isNewerVersion()).toBe(true)
+    expect(futureBlockIn(ydoc)).toBe(true)
+
+    dropUnknownBlocks(ydoc)
+    typeParagraph(ydoc, "Typed anyway")
+    await vi.advanceTimersByTimeAsync(10_000)
+    provider.destroy()
+    await settle()
+
+    expect(server.calls.append).toEqual([])
+    expect(server.calls.keepalive).toEqual([])
+    expect(futureBlockIn(server.doc())).toBe(true)
+  })
+
+  it("still saves edits made before the newer body arrived", async () => {
+    const { server, ydoc, provider } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    server.remoteEdit(addFutureBlock)
+    await provider.pullNow()
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(provider.isNewerVersion()).toBe(true)
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+    expect(futureBlockIn(server.doc())).toBe(true)
   })
 })
 
@@ -841,6 +1088,57 @@ describe("destroy", () => {
     expect(paragraphs(server.doc())).toEqual(["Jab"])
     expect(hasParkedContent()).toBe(false)
     expect(beforeUnload()).toBe(false)
+  })
+
+  it("holds edits whose hand-off the server failed and resends them", async () => {
+    const { server, ydoc, provider, hasParkedContent, onError } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    server.state.failure = 503
+    provider.destroy()
+    await settle()
+    expect(server.calls.keepalive).toHaveLength(1)
+    expect(hasParkedContent()).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(server.calls.append).toHaveLength(1)
+    expect(hasParkedContent()).toBe(true)
+
+    server.state.failure = null
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+    expect(hasParkedContent()).toBe(false)
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it("drops a held batch the server rejects and reports it", async () => {
+    const { server, ydoc, provider, hasParkedContent, onError } = await loaded()
+
+    server.state.failure = "network"
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    provider.destroy()
+    await settle()
+    expect(hasParkedContent()).toBe(true)
+
+    server.state.failure = 400
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(hasParkedContent()).toBe(false)
+    expect(beforeUnload()).toBe(false)
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")
+  })
+
+  it("reports a hand-off the server rejects without holding it", async () => {
+    const { server, ydoc, provider, hasParkedContent, onError } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    server.state.failure = 413
+    provider.destroy()
+    await settle()
+
+    expect(hasParkedContent()).toBe(false)
+    expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")
   })
 
   it("holds edits whose hand-off failed for lack of a connection", async () => {

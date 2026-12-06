@@ -1,6 +1,8 @@
 import {
+  hashKey,
+  partialMatchKey,
+  QueryClient,
   useMutation,
-  type QueryClient,
   type QueryKey,
 } from "@tanstack/react-query"
 
@@ -10,7 +12,24 @@ type Patch = {
   apply: (queryClient: QueryClient) => void
 }
 
-type Snapshot = (readonly [QueryKey, unknown])[]
+type Pending = { patches: readonly Patch[] }
+
+// What each cached query held before any change still in flight, and the changes in the order
+// they were shown, so settling one leaves the others on screen.
+type InFlight = {
+  base: Map<string, readonly [QueryKey, unknown]>
+  pending: Pending[]
+}
+
+const inFlight = new WeakMap<QueryClient, InFlight>()
+
+const inFlightOf = (queryClient: QueryClient) => {
+  const existing = inFlight.get(queryClient)
+  if (existing) return existing
+  const created: InFlight = { base: new Map(), pending: [] }
+  inFlight.set(queryClient, created)
+  return created
+}
 
 const patch = <T>(queryKey: QueryKey, update: (data: T) => T): Patch => ({
   queryKey,
@@ -21,27 +40,82 @@ const patch = <T>(queryKey: QueryKey, update: (data: T) => T): Patch => ({
   },
 })
 
+const touches = (pending: Pending, queryKey: QueryKey) =>
+  pending.patches.some((change) => partialMatchKey(queryKey, change.queryKey))
+
+const replay = (queryClient: QueryClient, pending: readonly Pending[]) => {
+  for (const each of pending) {
+    for (const change of each.patches) change.apply(queryClient)
+  }
+}
+
+const restoreBase = (queryClient: QueryClient, state: InFlight) => {
+  for (const [queryKey, data] of state.base.values()) {
+    queryClient.setQueryData(queryKey, data)
+  }
+}
+
+const keepBaseFor = (state: InFlight) => {
+  for (const [hash, [queryKey]] of state.base) {
+    if (!state.pending.some((each) => touches(each, queryKey)))
+      state.base.delete(hash)
+  }
+}
+
+// A kept change becomes part of what the others go back to, worked out on a scratch cache so
+// the one on screen isn't touched.
+const commitToBase = (state: InFlight, kept: Pending) => {
+  const scratch = new QueryClient()
+  for (const [queryKey, data] of state.base.values())
+    scratch.setQueryData(queryKey, data)
+  replay(scratch, [kept])
+  for (const [hash, [queryKey]] of state.base) {
+    state.base.set(hash, [queryKey, scratch.getQueryData(queryKey)])
+  }
+  scratch.clear()
+}
+
+const settle = (queryClient: QueryClient, settled: Pending, kept: boolean) => {
+  const state = inFlight.get(queryClient)
+  if (!state?.pending.includes(settled)) return
+  state.pending = state.pending.filter((each) => each !== settled)
+  if (kept) {
+    if (state.pending.length > 0) commitToBase(state, settled)
+  } else {
+    restoreBase(queryClient, state)
+    replay(queryClient, state.pending)
+  }
+  keepBaseFor(state)
+  if (state.pending.length === 0) inFlight.delete(queryClient)
+}
+
 // In-flight reads are cancelled first, so a response that left before the change can't land
 // after it and undo it on screen.
 const applyPatches = async (
   queryClient: QueryClient,
   patches: readonly Patch[]
-): Promise<Snapshot> => {
+): Promise<Pending> => {
   await Promise.all(
     patches.map(({ queryKey }) => queryClient.cancelQueries({ queryKey }))
   )
-  const snapshot = patches.flatMap(({ queryKey }) =>
-    queryClient.getQueriesData({ queryKey })
-  )
+  const state = inFlightOf(queryClient)
+  for (const { queryKey } of patches) {
+    for (const [key, data] of queryClient.getQueriesData({ queryKey })) {
+      const hash = hashKey(key)
+      if (!state.base.has(hash)) state.base.set(hash, [key, data])
+    }
+  }
   for (const change of patches) change.apply(queryClient)
-  return snapshot
+  const pending: Pending = { patches }
+  state.pending.push(pending)
+  return pending
 }
 
-const rollback = (queryClient: QueryClient, snapshot: Snapshot) => {
-  for (const [queryKey, data] of snapshot) {
-    queryClient.setQueryData(queryKey, data)
-  }
-}
+const rollback = (queryClient: QueryClient, pending: Pending) =>
+  settle(queryClient, pending, false)
+
+const keep = (queryClient: QueryClient, pending: Pending) =>
+  settle(queryClient, pending, true)
 
 const invalidateAll = (queryClient: QueryClient, keys: readonly QueryKey[]) =>
   Promise.all(
@@ -77,7 +151,7 @@ const optimisticMutationOptions = <TVariables, TData>(
     variables: TVariables,
     { client }: { client: QueryClient }
   ) => ({
-    snapshot: await applyPatches(
+    pending: await applyPatches(
       client,
       options.patches?.(variables, client) ?? []
     ),
@@ -85,23 +159,26 @@ const optimisticMutationOptions = <TVariables, TData>(
   onError: (
     error: Error,
     variables: TVariables,
-    result: { snapshot: Snapshot } | undefined,
+    result: { pending: Pending } | undefined,
     { client }: { client: QueryClient }
   ) => {
-    if (result) rollback(client, result.snapshot)
+    if (result) rollback(client, result.pending)
     options.onError?.(error, variables)
   },
   onSuccess: (
     data: TData,
     variables: TVariables,
-    _result: { snapshot: Snapshot },
+    result: { pending: Pending },
     { client }: { client: QueryClient }
-  ) => options.onSuccess?.(data, variables, client),
+  ) => {
+    keep(client, result.pending)
+    return options.onSuccess?.(data, variables, client)
+  },
   onSettled: async (
     _data: TData | undefined,
     _error: Error | null,
     variables: TVariables,
-    _result: { snapshot: Snapshot } | undefined,
+    _result: { pending: Pending } | undefined,
     { client }: { client: QueryClient }
   ) => {
     await invalidateAll(client, options.invalidates(variables))
@@ -121,4 +198,4 @@ export {
   rollback,
   useOptimisticMutation,
 }
-export type { OptimisticMutationOptions, Patch, Snapshot }
+export type { OptimisticMutationOptions, Patch }

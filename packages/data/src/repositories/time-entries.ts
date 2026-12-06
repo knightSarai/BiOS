@@ -9,6 +9,8 @@ import {
 } from "../schema/time-entries"
 import { isLiveActivity } from "./activities"
 
+export type NewTimeEntryRow = Omit<NewTimeEntryRecord, "workspaceId">
+
 export type TimeEntryChanges = Partial<
   Pick<NewTimeEntryRecord, "activityId" | "endedAt" | "reconciledEnd" | "recording" | "by">
 >
@@ -89,13 +91,13 @@ export const createTimeEntriesRepo = (db: DataDb, workspaceId: string) => {
           .orderBy(...chronological)
       ).map(toTimeEntryRow),
 
-    insert: async (row: NewTimeEntryRecord) => {
-      await db.insert(timeEntries).values(row)
+    insert: async (row: NewTimeEntryRow) => {
+      await db.insert(timeEntries).values({ ...row, workspaceId })
     },
 
-    insertMany: async (rows: readonly NewTimeEntryRecord[]) => {
+    insertMany: async (rows: readonly NewTimeEntryRow[]) => {
       if (rows.length === 0) return
-      await db.insert(timeEntries).values([...rows])
+      await db.insert(timeEntries).values(rows.map((row) => ({ ...row, workspaceId })))
     },
 
     existsIncludingDeleted: async (id: string) => {

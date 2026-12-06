@@ -46,7 +46,6 @@ const setup = async () => {
     const id = uuidV7()
     await repos.timeEntries.insert({
       id,
-      workspaceId: WORKSPACES.mine,
       activityId,
       startedAt: entry.startedAt,
       endedAt: entry.endedAt,

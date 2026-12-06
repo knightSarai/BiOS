@@ -311,17 +311,22 @@ const schema = new Schema({
           },
         },
       ],
-      toDOM: (mark) => [
-        "a",
-        {
-          href: mark.attrs.href as string,
-          title: mark.attrs.href as string,
-          rel: "noopener noreferrer nofollow",
-          class:
-            "text-accent-text underline decoration-accent-text/40 underline-offset-2",
-        },
-        0,
-      ],
+      // Marks synced from another device never pass parseDOM, so the href is checked again here.
+      toDOM: (mark) => {
+        const href: unknown = mark.attrs.href
+        if (typeof href !== "string" || !isSafeHref(href)) return ["span", {}, 0]
+        return [
+          "a",
+          {
+            href,
+            title: href,
+            rel: "noopener noreferrer nofollow",
+            class:
+              "text-accent-text underline decoration-accent-text/40 underline-offset-2",
+          },
+          0,
+        ]
+      },
     },
     strong: {
       ...coreMarkSpecs.strong,

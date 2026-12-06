@@ -247,3 +247,54 @@ describe("isNetworkError", () => {
     expect(isNetworkError(error)).toBe(true)
   })
 })
+
+describe("onReturn", () => {
+  const page = () => {
+    const target = Object.assign(new EventTarget(), {
+      visibilityState: "visible",
+    })
+    vi.stubGlobal("document", target)
+    return {
+      hide: () => {
+        target.visibilityState = "hidden"
+        target.dispatchEvent(new Event("visibilitychange"))
+      },
+      show: () => {
+        target.visibilityState = "visible"
+        target.dispatchEvent(new Event("visibilitychange"))
+      },
+    }
+  }
+
+  it("fires once when a hidden tab comes back, though focus comes back too", async () => {
+    const tab = page()
+    const { onReturn } = await load()
+    const listener = vi.fn()
+    onReturn(listener)
+
+    tab.hide()
+    browser.dispatchEvent(new Event("blur"))
+    tab.show()
+    browser.dispatchEvent(new Event("focus"))
+
+    expect(listener).toHaveBeenCalledOnce()
+  })
+
+  it("fires when the window gets focus back, and not after it stops listening", async () => {
+    page()
+    const { onReturn } = await load()
+    const listener = vi.fn()
+    const stop = onReturn(listener)
+
+    browser.dispatchEvent(new Event("focus"))
+    expect(listener).not.toHaveBeenCalled()
+    browser.dispatchEvent(new Event("blur"))
+    browser.dispatchEvent(new Event("focus"))
+    expect(listener).toHaveBeenCalledOnce()
+
+    stop()
+    browser.dispatchEvent(new Event("blur"))
+    browser.dispatchEvent(new Event("focus"))
+    expect(listener).toHaveBeenCalledOnce()
+  })
+})

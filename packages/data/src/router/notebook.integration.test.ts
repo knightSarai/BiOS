@@ -1080,3 +1080,112 @@ describe("content write-back (SL6)", () => {
     expect(rows.every((row) => row.id === `activity:${copy!.id}>${row.targetKey}`)).toBe(true)
   })
 })
+
+describe("undoing moves", () => {
+  it("refuses an undo that would put a folder inside itself", async () => {
+    const { caller } = await setup()
+    const a = await caller.folders.create({ ...mine, name: "A" })
+    const b = await caller.folders.create({ ...mine, name: "B" })
+    const f = await caller.folders.create({ ...mine, parentId: a.id, name: "F" })
+
+    const first = await caller.folders.move({ ...mine, folderId: f.id, parentId: b.id })
+    await caller.folders.move({ ...mine, folderId: a.id, parentId: f.id })
+
+    await expect(caller.folders.undoMove({ ...mine, move: first!.move })).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      message: "A folder can't go inside itself.",
+    })
+    const byId = indexFolders(await caller.folders.list(mine))
+    expect(byId.get(f.id)?.parentId).toBe(b.id)
+    expect(byId.get(a.id)?.parentId).toBe(f.id)
+    expect(pathTo(a.id, byId).map((folder) => folder.name)).toEqual(["B", "F", "A"])
+  })
+
+  it("refuses to undo a move onto a system folder", async () => {
+    const { caller, activityId, createDocumentFor } = await setup()
+    await createDocumentFor({ kind: "activity", id: activityId })
+    const knowledge = await caller.folders.create({ ...mine, name: "Knowledge" })
+
+    await expect(
+      caller.folders.undoMove({
+        ...mine,
+        move: {
+          folderId: AREAS_FOLDER_ID,
+          previous: { parentId: knowledge.id, sortKey: "a0", followsOwner: false },
+          attachedOwner: null,
+          attachedDocumentIds: [],
+        },
+      })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST", message: "This folder can't be moved." })
+    expect((await caller.folders.byId({ ...mine, id: AREAS_FOLDER_ID }))?.folder.parentId).toBe(
+      ROOT_FOLDER_ID
+    )
+  })
+
+  it("refuses to undo a folder move back into a deleted parent", async () => {
+    const { caller } = await setup()
+    const from = await caller.folders.create({ ...mine, name: "From" })
+    const to = await caller.folders.create({ ...mine, name: "To" })
+    const f = await caller.folders.create({ ...mine, parentId: from.id, name: "F" })
+    const result = await caller.folders.move({ ...mine, folderId: f.id, parentId: to.id })
+    await caller.folders.delete({ ...mine, id: from.id })
+
+    await expect(caller.folders.undoMove({ ...mine, move: result!.move })).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    })
+    expect((await caller.folders.byId({ ...mine, id: f.id }))?.folder.parentId).toBe(to.id)
+  })
+
+  it("refuses to undo a document move back into a deleted folder", async () => {
+    const { caller, documentFolder } = await setup()
+    const from = await caller.folders.create({ ...mine, name: "From" })
+    const to = await caller.folders.create({ ...mine, name: "To" })
+    const document = await caller.documents.create({ ...mine, folderId: from.id })
+    const result = await caller.documents.move({ ...mine, documentId: document.id, folderId: to.id })
+    await caller.folders.delete({ ...mine, id: from.id })
+
+    await expect(caller.documents.undoMove({ ...mine, move: result!.move })).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    })
+    expect(await documentFolder(document.id)).toBe(to.id)
+  })
+
+  it("ignores an undo for a folder or document that is gone", async () => {
+    const { caller } = await setup()
+    const a = await caller.folders.create({ ...mine, name: "A" })
+    const b = await caller.folders.create({ ...mine, name: "B" })
+    const folderMove = await caller.folders.move({ ...mine, folderId: b.id, parentId: a.id })
+    const document = await caller.documents.create({ ...mine, folderId: a.id })
+    const documentMove = await caller.documents.move({
+      ...mine,
+      documentId: document.id,
+      folderId: ROOT_FOLDER_ID,
+    })
+    await caller.folders.delete({ ...mine, id: b.id })
+    await caller.documents.delete({ ...mine, id: document.id })
+
+    await expect(caller.folders.undoMove({ ...mine, move: folderMove!.move })).resolves.toBeUndefined()
+    await expect(
+      caller.documents.undoMove({ ...mine, move: documentMove!.move })
+    ).resolves.toBeUndefined()
+  })
+})
+
+describe("deep folder trees", () => {
+  it("hides every folder under a deleted root, however deep", async () => {
+    const { caller } = await setup()
+    let parentId: string = ROOT_FOLDER_ID
+    const chain: string[] = []
+    for (let depth = 0; depth < 66; depth++) {
+      const folder = await caller.folders.create({ ...mine, parentId, name: `Level ${depth}` })
+      chain.push(folder.id)
+      parentId = folder.id
+    }
+
+    await caller.folders.delete({ ...mine, id: chain[0]! })
+
+    const ids = (await caller.folders.list(mine)).map((folder) => folder.id)
+    expect(ids).not.toContain(chain[chain.length - 1])
+    expect(ids.some((id) => chain.includes(id))).toBe(false)
+  })
+})

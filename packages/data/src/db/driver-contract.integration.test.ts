@@ -9,7 +9,7 @@ import { deletionKey, deletions, schemaVersion } from "../schema"
 import { CURRENT_SCHEMA_VERSION } from "../schema/helpers"
 import { migrationsFolder } from "../migrations-folder"
 import { openMigratedDb, tempDbPath } from "../test/local-db"
-import { hasNoDeletedAncestor, isNotDeleted, MAX_TREE_DEPTH } from "./deletions-query"
+import { hasNoDeletedAncestor, isNotDeleted } from "./deletions-query"
 import { ensureSchemaVersion } from "./schema-version"
 import { NestedTransactionError } from "./transaction"
 import type { DataDb } from "./types"
@@ -311,9 +311,9 @@ describe("deletion markers", () => {
     expect(await activeFolderIds(db)).toEqual(["loner", "plain"])
   })
 
-  it("stops walking ancestors past the depth limit", async () => {
+  it("hides a folder under a deleted ancestor however deep the chain goes", async () => {
     const { db } = await openWithTables()
-    const chain = Array.from({ length: MAX_TREE_DEPTH + 3 }, (_, index) => ({
+    const chain = Array.from({ length: 66 }, (_, index) => ({
       id: `f${String(index).padStart(3, "0")}`,
       workspaceId: "ws",
       parentId: index === 0 ? null : `f${String(index - 1).padStart(3, "0")}`,
@@ -321,8 +321,6 @@ describe("deletion markers", () => {
     await db.insert(folders).values(chain)
     await markDeleted(db, "f000")
 
-    const active = await activeFolderIds(db)
-    expect(active).not.toContain(chain[MAX_TREE_DEPTH]!.id)
-    expect(active).toContain(chain[MAX_TREE_DEPTH + 1]!.id)
+    expect(await activeFolderIds(db)).toEqual([])
   })
 })

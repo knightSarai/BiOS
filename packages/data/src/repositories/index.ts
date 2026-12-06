@@ -34,7 +34,12 @@ export const makeRepos = (db: DataDb, workspaceId: string) => ({
 
 export type Repos = ReturnType<typeof makeRepos>
 
-export type { ActivitiesRepo, ActivityChanges, DerivedChanges } from "./activities"
+export type {
+  ActivitiesRepo,
+  ActivityChanges,
+  DerivedChanges,
+  NewActivityRow,
+} from "./activities"
 export { isLiveActivity } from "./activities"
 export type { ActivityFieldValuesRepo, NewActivityFieldValue } from "./activity-field-values"
 export type { ActivityTypeFieldsRepo, NewActivityTypeField } from "./activity-type-fields"
@@ -55,5 +60,5 @@ export { isLiveFolder } from "./folders"
 export type { GoalChanges, GoalsRepo } from "./goals"
 export type { MentionsRepo, MentionTarget } from "./mentions"
 export type { RoutineRunsRepo } from "./routine-runs"
-export type { TimeEntriesRepo, TimeEntryChanges } from "./time-entries"
+export type { NewTimeEntryRow, TimeEntriesRepo, TimeEntryChanges } from "./time-entries"
 export { toTimeEntryRow } from "./time-entries"

@@ -2,7 +2,11 @@ import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { utcPlusSeconds } from "@knight-os/core/datetime"
-import type { DatabaseOptions, TursoDatabase } from "./turso-platform"
+import {
+  expirationSeconds,
+  type DatabaseOptions,
+  type TursoDatabase,
+} from "./turso-platform"
 import {
   connectLocalWorkspace,
   type CloudConnector,
@@ -10,7 +14,6 @@ import {
 } from "./workspace-registry"
 
 const SEVEN_DAYS_SECONDS = 7 * 86_400
-const ONE_DAY_SECONDS = 86_400
 
 // A stand-in Turso Cloud: the platform API is in memory and every "remote" database is a
 // local file keyed by hostname, so Cloud-mode registry logic runs without the network.
@@ -24,7 +27,7 @@ export const createFakeTursoCloud = () => {
     connects: [] as Array<{ url: string; authToken: string }>,
     closes: [] as string[],
   }
-  const settings = { groupTokenTtlSeconds: SEVEN_DAYS_SECONDS }
+  const settings = { groupTokenTtlSeconds: SEVEN_DAYS_SECONDS, unavailable: false }
   let issued = 0
 
   return {
@@ -34,6 +37,7 @@ export const createFakeTursoCloud = () => {
     platform: {
       ensureDatabase: async (name, options) => {
         calls.ensureDatabase.push({ name, ...options })
+        if (settings.unavailable) throw new Error("Turso Platform API is unavailable")
         const existing = databases.get(name)
         if (existing) return existing
         const created = {
@@ -53,12 +57,12 @@ export const createFakeTursoCloud = () => {
           expiresAt: utcPlusSeconds(settings.groupTokenTtlSeconds),
         }
       },
-      createDatabaseToken: async (name) => {
+      createDatabaseToken: async (name, options) => {
         calls.databaseTokens.push(name)
         issued += 1
         return {
           jwt: `database-token-${issued}`,
-          expiresAt: utcPlusSeconds(ONE_DAY_SECONDS),
+          expiresAt: utcPlusSeconds(expirationSeconds(options.expiration)),
         }
       },
     } satisfies WorkspacePlatform,

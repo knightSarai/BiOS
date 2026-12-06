@@ -8,6 +8,8 @@ import {
 } from "#db/workspace-registry"
 import { WorkspaceNotFoundError } from "./procedures"
 
+export type LeasedDataContext = DataContext & { release: () => void }
+
 export const createDataContext = ({
   user,
   session,
@@ -15,23 +17,69 @@ export const createDataContext = ({
 }: {
   user: AuthUser | null
   session: AuthSession | null
-  registry?: Pick<WorkspaceRegistry, "ensure">
-}): DataContext => ({
-  resolveWorkspace: async (slug) => {
-    if (!user || !session) throw new UnauthorizedError("You must be signed in")
+  registry?: Pick<WorkspaceRegistry, "acquire">
+}): LeasedDataContext => {
+  const releases: Array<() => void> = []
 
-    const membership = await getWorkspaceMembership(user.id, slug)
-    if (!membership) throw new WorkspaceNotFoundError()
+  return {
+    resolveWorkspace: async (slug) => {
+      if (!user || !session) throw new UnauthorizedError("You must be signed in")
 
-    const { db, withTransaction } = await registry.ensure(
-      membership.workspace.id
-    )
+      const membership = await getWorkspaceMembership(user.id, slug)
+      if (!membership) throw new WorkspaceNotFoundError()
 
-    return {
-      id: membership.workspace.id,
-      slug: membership.workspace.slug,
-      db,
-      withTransaction,
-    }
-  },
-})
+      const { database, release } = await registry.acquire(
+        membership.workspace.id
+      )
+      releases.push(release)
+
+      return {
+        id: membership.workspace.id,
+        slug: membership.workspace.slug,
+        db: database.db,
+        withTransaction: database.withTransaction,
+      }
+    },
+    release: () => {
+      for (const release of releases.splice(0)) release()
+    },
+  }
+}
+
+// Releases the request's workspace leases once the (possibly streamed) body is fully sent
+// or cancelled, since batched procedures keep running after the handler returns.
+export const releaseAfterResponse = (
+  response: Response,
+  release: () => void
+): Response => {
+  if (!response.body) {
+    release()
+    return response
+  }
+  const reader = response.body.getReader()
+  const body = new ReadableStream<Uint8Array>({
+    pull: async (controller) => {
+      try {
+        const { done, value } = await reader.read()
+        if (done) {
+          controller.close()
+          release()
+          return
+        }
+        controller.enqueue(value)
+      } catch (error) {
+        controller.error(error)
+        release()
+      }
+    },
+    cancel: async (reason) => {
+      release()
+      await reader.cancel(reason)
+    },
+  })
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  })
+}

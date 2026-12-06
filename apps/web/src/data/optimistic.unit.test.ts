@@ -8,7 +8,7 @@ import {
   type TRPCClient,
 } from "@trpc/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { disarmRoutine } from "@/activities/timer-runner"
+import { disarmRoutine, isArmed } from "@/activities/timer-runner"
 import { registerActiveProvider } from "@/editor/active-providers"
 import {
   useDeleteActivity,
@@ -38,6 +38,8 @@ import {
   folderQuery,
   notebookTreeQuery,
 } from "./notebook-queries"
+import { optimisticMutationOptions, patch } from "./optimistic"
+import { applyRoutine, resyncRunningRoutine } from "./routine-sync"
 
 // The hooks only wrap mutation options, so each one is driven by a MutationObserver here.
 vi.mock("@tanstack/react-query", async (importOriginal) => ({
@@ -361,6 +363,27 @@ describe("the routine timer shows a tap at once", () => {
     expect(running(queryClient, "r1")).toBe(false)
   })
 
+  it("disarms once it catches up with a pause made on another device", async () => {
+    const caller = await open()
+    await timed(caller, "r3")
+    const queryClient = new QueryClient()
+    await applyRoutine(queryClient, workspace, {
+      activityId: "r3",
+      action: { kind: "playAll" },
+    })
+    expect(isArmed(workspace, "r3")).toBe(true)
+
+    await caller.routines.act({
+      workspace,
+      activityId: "r3",
+      action: { kind: "pause" },
+    })
+    expect(isArmed(workspace, "r3")).toBe(true)
+
+    await resyncRunningRoutine(queryClient, workspace, true)
+    expect(isArmed(workspace, "r3")).toBe(false)
+  })
+
   it("stops showing it playing when the server refuses", async () => {
     const caller = await open()
     await timed(caller, "r2")
@@ -647,5 +670,104 @@ describe("areasQuery", () => {
     expect(areas).toEqual([
       expect.objectContaining({ id: area.id, openCount: 2 }),
     ])
+  })
+})
+
+describe("changes in flight together", () => {
+  const LIST = ["overlap", "list"] as const
+
+  type Deferred = { resolve: () => void; reject: () => void }
+
+  const tagMutation = () => {
+    const calls = new Map<string, Deferred>()
+    const options = optimisticMutationOptions<string, null>({
+      mutationFn: (tag) =>
+        new Promise<null>((resolve, reject) => {
+          calls.set(tag, {
+            resolve: () => resolve(null),
+            reject: () => reject(new Error("Refused")),
+          })
+        }),
+      patches: (tag) => [patch<string[]>([...LIST], (tags) => [...tags, tag])],
+      invalidates: () => [],
+      onError: () => undefined,
+    })
+    return { calls, options }
+  }
+
+  type Tagged = ReturnType<typeof tagMutation> & { queryClient: QueryClient }
+
+  // Resolves once the change is on screen, with the mutation itself left to settle.
+  const begin = async (tagged: Tagged, tag: string) => {
+    const done = start(tagged.queryClient, tagged.options, tag)
+    await waitFor(() => tagged.calls.has(tag))
+    return { done }
+  }
+
+  const setup = () => {
+    const queryClient = new QueryClient()
+    queryClient.setQueryData([...LIST], [])
+    const tagged: Tagged = { ...tagMutation(), queryClient }
+    const shown = () => queryClient.getQueryData<string[]>([...LIST])
+    return { tagged, shown }
+  }
+
+  it("keeps the second change when the first is refused, and never brings the first back", async () => {
+    const { tagged, shown } = setup()
+    const first = await begin(tagged, "practice")
+    const second = await begin(tagged, "review")
+    expect(shown()).toEqual(["practice", "review"])
+
+    tagged.calls.get("practice")?.reject()
+    await first.done
+    expect(shown()).toEqual(["review"])
+
+    tagged.calls.get("review")?.reject()
+    await second.done
+    expect(shown()).toEqual([])
+  })
+
+  it("keeps the second change once it lands after the first was refused", async () => {
+    const { tagged, shown } = setup()
+    const first = await begin(tagged, "practice")
+    const second = await begin(tagged, "review")
+
+    tagged.calls.get("practice")?.reject()
+    await first.done
+    tagged.calls.get("review")?.resolve()
+    await second.done
+    expect(shown()).toEqual(["review"])
+  })
+
+  it("goes back to the first change, not before it, when it landed and the second is refused", async () => {
+    const { tagged, shown } = setup()
+    const first = await begin(tagged, "practice")
+    const second = await begin(tagged, "review")
+
+    tagged.calls.get("practice")?.resolve()
+    await first.done
+    expect(shown()).toEqual(["practice", "review"])
+    tagged.calls.get("review")?.reject()
+    await second.done
+    expect(shown()).toEqual(["practice"])
+  })
+
+  it("leaves a key the refused change never touched as the server last left it", async () => {
+    const { tagged, shown } = setup()
+    const queryClient = tagged.queryClient
+    const first = await begin(tagged, "practice")
+    tagged.calls.get("practice")?.resolve()
+    await first.done
+    queryClient.setQueryData([...LIST], ["practice", "from-server"])
+
+    const other = optimisticMutationOptions<string, null>({
+      mutationFn: () => Promise.reject(new Error("Refused")),
+      patches: () => [patch<string[]>(["overlap", "other"], (tags) => tags)],
+      invalidates: () => [],
+      onError: () => undefined,
+    })
+    queryClient.setQueryData(["overlap", "other"], [])
+    await start(queryClient, other, "x")
+    expect(shown()).toEqual(["practice", "from-server"])
   })
 })

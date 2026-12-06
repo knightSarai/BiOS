@@ -18,6 +18,7 @@ import { AREAS_FOLDER_ID, ownerFolderId, type FolderRow } from "../schema/notebo
 import type { UseCaseContext } from "./context"
 import {
   describeOwnerInTx,
+  markersAfterSteps,
   ownerFolderPlacement,
   placeFolderInTx,
   planFolderPlacementInTx,
@@ -80,31 +81,33 @@ const planInTx = async (repos: Repos, input: { id: string; intoAreaId: string })
   const folderSteps: FolderPlacementStep[] = []
   const ensure = async (placement: FolderPlacement) => {
     if (placed.has(placement.id)) return
-    const step = await planFolderPlacementInTx(repos, placement, nextSortKey(placement.parentId))
+    const sortKey = nextSortKey(placement.parentId)
+    const step = await planFolderPlacementInTx(repos, placement, sortKey, markersAfterSteps(folderSteps))
     folderSteps.push(step)
     placed.set(step.id, step)
   }
 
-  const needsDestination = areaFolder !== null || followingFolders.length > 0
+  // The destination is created or revived only when something moves into it, so a folder the
+  // user binned never comes back unannounced.
   const destinationId = intoFolder?.id ?? ownerFolderId(intoKey)
-  if (needsDestination && !intoFolder) {
-    await ensure(systemFolderPlacement({ role: "areas" }))
-    await ensure(ownerFolderPlacement(intoSummary, AREAS_FOLDER_ID))
+  const ensureDestination = async () => {
+    if (!intoFolder) {
+      await ensure(systemFolderPlacement({ role: "areas" }))
+      await ensure(ownerFolderPlacement(intoSummary, AREAS_FOLDER_ID))
+    }
+    return { folderId: destinationId, path: pathTo(destinationId, placed).map((folder) => folder.id) }
   }
-  const destination = needsDestination
-    ? { folderId: destinationId, path: pathTo(destinationId, placed).map((folder) => folder.id) }
-    : null
 
+  const followDestination = followingFolders.length > 0 ? await ensureDestination() : null
   const activitiesPlacement = systemFolderPlacement({
     role: "area-activities",
     areaId: into.id,
     parentId: destinationId,
   })
-  if (destination && followingFolders.length > 0) await ensure(activitiesPlacement)
-  const destinationActivities =
-    destination && followingFolders.length > 0
-      ? { folderId: activitiesPlacement.id, parentId: placed.get(activitiesPlacement.id)!.parentId }
-      : null
+  if (followDestination) await ensure(activitiesPlacement)
+  const destinationActivities = followDestination
+    ? { folderId: activitiesPlacement.id, parentId: placed.get(activitiesPlacement.id)!.parentId }
+    : null
 
   const plannedActivities = activities.map((row, index) => ({
     id: row.id,
@@ -142,38 +145,52 @@ const planInTx = async (repos: Repos, input: { id: string; intoAreaId: string })
   const holdsDocuments = new Set(documents.map((row) => row.folderId))
   const isEmpty = (id: string) => childrenOf(id).length === 0 && !holdsDocuments.has(id)
 
-  const releasable =
-    areaFolder && destination
-      ? [
-          ...childrenOf(areaFolder.id).filter((child) => child.role === "area-activities"),
-          placed.get(areaFolder.id)!,
-        ]
-      : []
-  const pointingAt = await Promise.all(
-    releasable.map(async (folder) => ({
-      folders: await repos.folders.directChildrenIncludingDeleted(folder.id),
-      documents: await repos.documents.directInFolderIncludingDeleted(folder.id),
-    }))
+  const releasable = areaFolder
+    ? [
+        ...childrenOf(areaFolder.id).filter((child) => child.role === "area-activities"),
+        placed.get(areaFolder.id)!,
+      ]
+    : []
+  const decided = releasable.map((child) => {
+    const change = isEmpty(child.id) ? ("trash" as const) : ("release" as const)
+    if (change === "trash") trashed.add(child.id)
+    const followsArea = change === "release" && child.id === areaFolder?.id && areaFolder.followsOwner
+    return { child, change, followsArea }
+  })
+  const destination =
+    followDestination ?? (decided.some((row) => row.followsArea) ? await ensureDestination() : null)
+
+  const pointingAt = new Map(
+    await Promise.all(
+      decided
+        .filter((row) => row.change === "release")
+        .map(async ({ child }) => {
+          const [childFolders, childDocuments] = await Promise.all([
+            repos.folders.directChildrenIncludingDeleted(child.id),
+            repos.documents.directInFolderIncludingDeleted(child.id),
+          ])
+          return [child.id, { folders: childFolders, documents: childDocuments }] as const
+        })
+    )
   )
   // Releasing rekeys the folder and repoints every row inside it, binned ones too, so those
   // rows are part of what the delete changes.
-  const rekeyedBy = (id: string, index: number) => ({
-    folderIds: [
-      ...new Set([
-        ...pointingAt[index]!.folders.filter((row) => !placed.has(row.id)).map((row) => row.id),
-        ...[...placed.values()].filter((folder) => folder.parentId === id).map((folder) => folder.id),
-      ]),
-    ].sort(),
-    documentIds: pointingAt[index]!.documents.map((row) => row.id).sort(),
-  })
-  const releases = releasable.map((child, index) => {
-    const change = isEmpty(child.id) ? ("trash" as const) : ("release" as const)
-    const followsArea = change === "release" && child.id === areaFolder?.id && areaFolder.followsOwner
+  const rekeyedBy = (id: string) => {
+    const pointing = pointingAt.get(id)!
+    return {
+      folderIds: [
+        ...new Set([
+          ...pointing.folders.filter((row) => !placed.has(row.id)).map((row) => row.id),
+          ...[...placed.values()].filter((folder) => folder.parentId === id).map((folder) => folder.id),
+        ]),
+      ].sort(),
+      documentIds: pointing.documents.map((row) => row.id).sort(),
+    }
+  }
+  const releases = decided.map(({ child, change, followsArea }) => {
     const toParentId = followsArea && destination ? destination.folderId : child.parentId
     const toSortKey = toParentId === child.parentId ? child.sortKey : nextSortKey(toParentId)
-    const rekeyed = change === "release" ? rekeyedBy(child.id, index) : null
-    if (change === "trash") trashed.add(child.id)
-    else moveTo(child.id, toParentId, toSortKey)
+    if (change === "release") moveTo(child.id, toParentId, toSortKey)
     return {
       id: child.id,
       change,
@@ -182,7 +199,7 @@ const planInTx = async (repos: Repos, input: { id: string; intoAreaId: string })
       toName: child.name,
       toParentId,
       toSortKey,
-      rekeyed,
+      rekeyed: change === "release" ? rekeyedBy(child.id) : null,
     }
   })
   const folderChanges = [...follows, ...releases]

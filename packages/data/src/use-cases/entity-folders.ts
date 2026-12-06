@@ -121,11 +121,14 @@ export const ownerFolderPlacement = (summary: OwnerSummary, parentId: string): F
 })
 
 // A derived id that was deleted comes back for its entity. What was inside it stays deleted:
-// each item gets its own marker before the folder's is lifted, so nothing returns unasked.
+// each item not binned on its own gets a marker before the folder's is lifted, and one that
+// was keeps its own marker and deletion time. `pending` is the marker state earlier steps of
+// the same plan leave behind, which the stored markers don't show yet.
 export const planFolderPlacementInTx = async (
   repos: Repos,
   placement: FolderPlacement,
-  sortKey: string
+  sortKey: string,
+  pending: ReadonlyMap<string, boolean>
 ) => {
   if (!(await repos.folders.existsIncludingDeleted(placement.id))) {
     return { ...placement, sortKey, operation: "create" as const }
@@ -134,16 +137,45 @@ export const planFolderPlacementInTx = async (
     repos.folders.directChildrenIncludingDeleted(placement.id),
     repos.documents.directInFolderIncludingDeleted(placement.id),
   ])
+  const folderIds = folders.map((row) => row.id).sort()
+  const documentIds = documents.map((row) => row.id).sort()
+  const stored = await repos.deletions.markedAmong([
+    ...folderIds.map((id) => deletionKey("folder", id)),
+    ...documentIds.map((id) => deletionKey("document", id)),
+  ])
+  const isMarked = (kind: "folder" | "document", id: string) => {
+    const key = deletionKey(kind, id)
+    return pending.get(key) ?? stored.has(key)
+  }
   return {
     ...placement,
     sortKey,
     operation: "revive" as const,
-    markedFolderIds: folders.map((row) => row.id),
-    markedDocumentIds: documents.map((row) => row.id),
+    markedFolderIds: folderIds.filter((id) => !isMarked("folder", id)),
+    keptFolderIds: folderIds.filter((id) => isMarked("folder", id)),
+    markedDocumentIds: documentIds.filter((id) => !isMarked("document", id)),
+    keptDocumentIds: documentIds.filter((id) => isMarked("document", id)),
   }
 }
 
 export type FolderPlacementStep = Awaited<ReturnType<typeof planFolderPlacementInTx>>
+
+export const markersAfterSteps = (steps: readonly FolderPlacementStep[]) =>
+  new Map(
+    steps.flatMap((step) =>
+      step.operation === "create"
+        ? []
+        : [
+            ...[...step.markedFolderIds, ...step.keptFolderIds].map(
+              (id) => [deletionKey("folder", id), true] as const
+            ),
+            ...[...step.markedDocumentIds, ...step.keptDocumentIds].map(
+              (id) => [deletionKey("document", id), true] as const
+            ),
+            [deletionKey("folder", step.id), false] as const,
+          ]
+    )
+  )
 
 export const placeFolderInTx = async (
   repos: Repos,
@@ -176,7 +208,8 @@ export const placeFolderInTx = async (
 const reviveOrCreate = async (repos: Repos, placement: FolderPlacement) => {
   const timestamp = parseUtc(now())
   const sortKey = keyBetween(await repos.folders.lastSortKey(placement.parentId), null)
-  return placeFolderInTx(repos, await planFolderPlacementInTx(repos, placement, sortKey), timestamp)
+  const step = await planFolderPlacementInTx(repos, placement, sortKey, new Map())
+  return placeFolderInTx(repos, step, timestamp)
 }
 
 export const systemFolderPlacement = (spec: SystemFolderSpec): FolderPlacement => {

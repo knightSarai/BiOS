@@ -19,8 +19,10 @@ import {
   loadContent,
   moveActivityToArea,
   moveFolder,
+  ownerFolderId,
   ownerKeyOf,
   planAreaDeletion,
+  restoreDocument,
   type UseCaseContext,
 } from "@knight-os/data"
 import { openDataCaller } from "@knight-os/data/testing"
@@ -1995,6 +1997,118 @@ describe("permanently deleting an area", () => {
     expect(await useCaseContext.repos.documents.byId(note)).toBeNull()
   })
 
+  it("voids a token when something inside a binned destination folder is restored after the preview", async () => {
+    const full = await connect()
+    const world = await buildAreaWorld(full, { destinationFolder: false })
+    const yardNote = async (title: string) => {
+      const id = str(at(await ok(full, "save_document", { title: `${title} ${world.tag}`, owner: { kind: "area", ref: world.into } }), "document", "id"))
+      await ok(full, "trash_item", { kind: "document", ref: id, action: "delete" })
+      return id
+    }
+    const restored = await yardNote("Old plan")
+    const kept = await yardNote("Older plan")
+    const destination = await useCaseContext.repos.folders.byOwner(ownerKeyOf({ kind: "area", id: world.into }))
+    if (!destination) throw new Error("Expected the destination folder")
+    const folderIn = async (name: string) =>
+      str(at(await ok(full, "manage_folder", { action: "create", name: `${name} ${world.tag}`, parent: destination.id }), "folder", "id"))
+    const nested = await folderIn("Rows")
+    const binnedNested = await folderIn("Old rows")
+    await ok(full, "trash_item", { kind: "folder", ref: binnedNested, action: "delete" })
+    await deleteFolder(useCaseContext, { id: destination.id })
+
+    const preview = await call(full, "delete_permanently", world.args)
+    const reviveStep = async () =>
+      (await planAreaDeletion(useCaseContext, { id: world.source, intoAreaId: world.into })).folderSteps.find(
+        (step) => step.id === destination.id
+      )
+    expect(await reviveStep()).toEqual(
+      expect.objectContaining({
+        operation: "revive",
+        markedFolderIds: [nested],
+        keptFolderIds: [binnedNested],
+        markedDocumentIds: [],
+        keptDocumentIds: [restored, kept].sort(),
+      })
+    )
+
+    expect(await restoreDocument(useCaseContext, { id: restored })).toBe(true)
+    const stale = await confirmWith(full, world.args, str(preview.data.confirmationToken))
+    expect(stale.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(await areaLives(world.source)).toBe(true)
+    expect(await reviveStep()).toEqual(
+      expect.objectContaining({ markedDocumentIds: [restored], keptDocumentIds: [kept] })
+    )
+
+    await ok(full, "delete_permanently", { ...world.args, confirm: true, confirmationToken: str(stale.data.confirmationToken) })
+    const { repos } = useCaseContext
+    expect(await repos.folders.byId(destination.id)).not.toBeNull()
+    expect(await repos.folders.byId(nested)).toBeNull()
+    expect(await repos.folders.byId(binnedNested)).toBeNull()
+    expect(await repos.documents.byId(restored)).toBeNull()
+    expect(await repos.documents.byId(kept)).toBeNull()
+  })
+
+  it("leaves a binned or missing destination alone when nothing moves into it", async () => {
+    const full = await connect()
+    const { repos } = useCaseContext
+    const areaFolderOf = async (id: string) => {
+      const folder = await repos.folders.byOwner(ownerKeyOf({ kind: "area", id }))
+      if (!folder) throw new Error("Expected an area folder")
+      return folder
+    }
+    const binnedNoteIn = async (area: string, title: string) => {
+      const note = str(at(await ok(full, "save_document", { title, owner: { kind: "area", ref: area } }), "document", "id"))
+      await ok(full, "trash_item", { kind: "document", ref: note, action: "delete" })
+    }
+
+    const empty = (await createArea(useCaseContext, { name: "Hollow", key: "HLW", color: "chart-1" })).id
+    const binnedInto = (await createArea(useCaseContext, { name: "Burrow", key: "BRW", color: "chart-2" })).id
+    await binnedNoteIn(empty, "Hollow scrap")
+    const emptyFolder = await areaFolderOf(empty)
+    await binnedNoteIn(binnedInto, "Burrow scrap")
+    const binnedFolder = await areaFolderOf(binnedInto)
+    await deleteFolder(useCaseContext, { id: binnedFolder.id })
+    const trashing = await planAreaDeletion(useCaseContext, { id: empty, intoAreaId: binnedInto })
+    expect(trashing).toMatchObject({ folderSteps: [], destination: null, destinationActivities: null })
+    expect(trashing.folderChanges).toEqual([expect.objectContaining({ id: emptyFolder.id, change: "trash", rekeyed: null })])
+    await deleteArea(useCaseContext, { id: empty, intoAreaId: binnedInto, expectedPlan: trashing })
+    expect(await repos.folders.byId(binnedFolder.id)).toBeNull()
+    expect(await repos.folders.byId(emptyFolder.id)).toBeNull()
+
+    const renamed = (await createArea(useCaseContext, { name: "Thicket", key: "THK", color: "chart-3" })).id
+    const bare = (await createArea(useCaseContext, { name: "Clearing", key: "CLR", color: "chart-4" })).id
+    await ok(full, "save_document", { title: "Thicket map", owner: { kind: "area", ref: renamed } })
+    const renamedFolder = await areaFolderOf(renamed)
+    await ok(full, "manage_folder", { action: "rename", folder: renamedFolder.id, name: "Thicket notes" })
+    const releasing = await planAreaDeletion(useCaseContext, { id: renamed, intoAreaId: bare })
+    expect(releasing).toMatchObject({ folderSteps: [], destination: null })
+    expect(releasing.folderChanges).toEqual([
+      expect.objectContaining({ id: renamedFolder.id, change: "release", toParentId: renamedFolder.parentId }),
+    ])
+    expect(releasing.documents).toEqual([expect.objectContaining({ stays: true })])
+    await deleteArea(useCaseContext, { id: renamed, intoAreaId: bare, expectedPlan: releasing })
+    expect(await repos.folders.existsIncludingDeleted(ownerFolderId(ownerKeyOf({ kind: "area", id: bare })))).toBe(false)
+  })
+
+  it("repoints binned folders inside a released area folder", async () => {
+    const full = await connect()
+    const world = await buildAreaWorld(full)
+    const binnedChild = str(at(await ok(full, "manage_folder", { action: "create", name: `Old beds ${world.tag}`, parent: world.areaFolder }), "folder", "id"))
+    await deleteFolder(useCaseContext, { id: binnedChild })
+    const preview = await call(full, "delete_permanently", world.args)
+    const plan = await planAreaDeletion(useCaseContext, { id: world.source, intoAreaId: world.into })
+    const released = plan.folderChanges.find((folder) => folder.id === world.areaFolder)
+    expect(released?.change).toBe("release")
+    expect(released?.rekeyed?.folderIds).toContain(binnedChild)
+
+    await ok(full, "delete_permanently", { ...world.args, confirm: true, confirmationToken: str(preview.data.confirmationToken) })
+    const { repos } = useCaseContext
+    expect(await repos.folders.byId(binnedChild)).toBeNull()
+    const releasedId = (await repos.folders.byIdIncludingDeleted(binnedChild))!.parentId
+    expect(releasedId).not.toBe(world.areaFolder)
+    expect(await repos.folders.byId(releasedId)).toMatchObject({ parentId: world.intoFolder, ownerKey: null })
+  })
+
   const changes: [string, (full: Client, world: AreaWorld) => Promise<unknown>, { destinationFolder?: boolean }?][] = [
     ["rename the area folder", (full, world) =>
       ok(full, "manage_folder", { action: "rename", folder: world.areaFolder, name: `${world.tag} renamed` })],
@@ -2098,7 +2212,7 @@ describe("permanently deleting an area", () => {
     const mop = str(at(await ok(full, "save_activity", { title: "Mop", area: "Work", type: "Chore" }), "activity", "id"))
 
     const field = await call(full, "delete_permanently", { kind: "activity_field", ref: "Effort" })
-    expect(field.data.impact).toEqual({ valueCount: 1, types: 1 })
+    expect(field.data.impact).toEqual({ valueCount: 1, binnedValues: 0, types: 1 })
     await ok(full, "save_activity", { id: sweep, fields: { Effort: null } })
     await ok(full, "save_activity", { id: mop, fields: { Effort: 3 } })
     const staleField = await call(full, "delete_permanently", {
@@ -2140,6 +2254,33 @@ describe("permanently deleting an area", () => {
     expect(stale.data.error).toBe("CONFIRMATION_REQUIRED")
     expect(stale.data.impact).toEqual(preview.data.impact)
     expect((await useCaseContext.repos.activityFields.list()).map((row) => row.name)).toContain("Grit")
+  })
+
+  it("voids a field token when the field is renamed after the preview", async () => {
+    const full = await connect()
+    await ok(full, "save_activity_type", { name: "Hike" })
+    const field = str(at(await ok(full, "save_activity_field", { name: "Pace", kind: "number", linkTypes: ["Hike"] }), "field", "id"))
+    const args = { kind: "activity_field", ref: field }
+    const preview = await call(full, "delete_permanently", args)
+    await ok(full, "save_activity_field", { field, name: "Speed" })
+
+    const stale = await confirmWith(full, args, str(preview.data.confirmationToken))
+    expect(stale.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(stale.data.impact).toEqual(preview.data.impact)
+    expect((await useCaseContext.repos.activityFields.byId(field))?.name).toBe("Speed")
+  })
+
+  it("says how many values on binned activities a field delete removes", async () => {
+    const full = await connect()
+    await ok(full, "save_activity_type", { name: "Climb" })
+    await ok(full, "save_activity_field", { name: "Grade", kind: "number", linkTypes: ["Climb"] })
+    await ok(full, "save_activity", { title: "Crag", area: "Work", type: "Climb", fields: { Grade: 6 } })
+    const binned = str(at(await ok(full, "save_activity", { title: "Boulder", area: "Work", type: "Climb", fields: { Grade: 4 } }), "activity", "id"))
+    await ok(full, "trash_item", { kind: "activity", ref: binned, action: "delete" })
+
+    const preview = await call(full, "delete_permanently", { kind: "activity_field", ref: "Grade" })
+    expect(preview.data.impact).toEqual({ valueCount: 1, binnedValues: 1, types: 1 })
+    expect(preview.data.nextStep).toContain("1 stored Grade values will be lost, plus 1 value on binned activities.")
   })
 
   it("refuses to confirm without a signing secret, and a token signed with another secret", async () => {

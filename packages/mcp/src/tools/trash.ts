@@ -237,6 +237,7 @@ type ConfirmationClaims = {
   workspaceId: string
   kind: PermanentKind
   targetId: string
+  target: Record<string, unknown>
   intoAreaId: string | null
   impact: Record<string, unknown>
   plan: Plan
@@ -274,6 +275,7 @@ type PendingDeletion = {
   what: string
   consequence: string
   targetId: string
+  target: Record<string, unknown>
   intoAreaId: string | null
   impact: Record<string, unknown>
   plan: Plan
@@ -331,6 +333,7 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
         what: area.name,
         consequence: `${consequences.join("; ")}.`,
         targetId: area.id,
+        target: { name: area.name },
         intoAreaId: into.id,
         impact: {
           activities,
@@ -360,6 +363,7 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
         what: `the ${type.name} type`,
         consequence: `${activityCount} ${activityCount === 1 ? "activity uses" : "activities use"} ${type.name} and will become untyped.`,
         targetId: type.id,
+        target: { name: type.name },
         intoAreaId: null,
         impact: { activityCount, subtypes: plan.subtypeIds.length },
         plan,
@@ -375,12 +379,15 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
       const plan = await planActivityFieldDeletion(uc, { fieldId: field.id })
       if (!plan) throw gone("ACTIVITY_FIELD_NOT_FOUND", `The ${field.name} field`)
       const valueCount = plan.values.filter((row) => row.live).length
+      const binnedValues = plan.values.length - valueCount
+      const binnedClause = binnedValues > 0 ? `, plus ${count(binnedValues, "value", "values")} on binned activities` : ""
       return {
         what: `the ${field.name} field`,
-        consequence: `${valueCount} stored ${field.name} values will be lost.`,
+        consequence: `${valueCount} stored ${field.name} values will be lost${binnedClause}.`,
         targetId: field.id,
+        target: { name: field.name, kind: field.kind, options: field.options },
         intoAreaId: null,
-        impact: { valueCount, types: plan.unlinkedTypes.filter((row) => row.live).length },
+        impact: { valueCount, binnedValues, types: plan.unlinkedTypes.filter((row) => row.live).length },
         plan,
         run: async () => {
           await deleteActivityField(uc, { fieldId: field.id, expectedPlan: plan })
@@ -401,6 +408,7 @@ const deletePermanently = (ctx: McpServerContext, input: DeleteInput) =>
       workspaceId: tctx.workspace.id,
       kind: input.kind,
       targetId: plan.targetId,
+      target: plan.target,
       intoAreaId: plan.intoAreaId,
       impact: plan.impact,
       plan: plan.plan,

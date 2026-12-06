@@ -35,12 +35,14 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx --env-file-if-exists=../../.env src/db/migrate-cli.ts",
     "db:studio": "drizzle-kit studio --port 5556",
+    "mint-mcp-key": "tsx --env-file-if-exists=../../.env src/scripts/mint-mcp-key.ts",
     "make-admin": "tsx --env-file-if-exists=../../.env src/scripts/make-admin.ts",
     "lint": "eslint . --quiet",
     "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@better-auth/api-key": "catalog:",
     "@knight-os/core": "workspace:*",
     "@tursodatabase/serverless": "catalog:",
     "better-auth": "catalog:",

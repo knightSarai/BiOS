@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -16,7 +16,7 @@ import {
   organizations,
   users,
 } from "@knight-os/auth/db"
-import { migrateAuthClient, migrateAuthDb } from "@knight-os/auth/db/migrate"
+import { authMigrationsFolder, migrateAuthClient, migrateAuthDb } from "@knight-os/auth/db/migrate"
 import { createWorkspaceForOwner } from "@knight-os/auth/services"
 import {
   createBetterSqliteLibsqlClient,
@@ -63,10 +63,17 @@ const tableNames = async (db: AppDB) =>
 const appliedCount = async (db: AppDB, table: string) =>
   (await db.all<{ n: number }>(sql`select count(*) as n from ${sql.identifier(table)}`))[0]?.n
 
+const AUTH_MIGRATION_COUNT = (
+  JSON.parse(readFileSync(join(authMigrationsFolder, "meta", "_journal.json"), "utf8")) as {
+    entries: unknown[]
+  }
+).entries.length
+
 const CONTROL_PLANE_TABLES = [
   APP_MIGRATIONS_TABLE,
   AUTH_MIGRATIONS_TABLE,
   "accounts",
+  "apikeys",
   "invitations",
   "members",
   "organizations",
@@ -110,7 +117,7 @@ describe("single local control-plane database", () => {
     await second.get()
 
     expect(await tableNames(db)).toEqual(CONTROL_PLANE_TABLES)
-    expect(await appliedCount(db, AUTH_MIGRATIONS_TABLE)).toBe(1)
+    expect(await appliedCount(db, AUTH_MIGRATIONS_TABLE)).toBe(AUTH_MIGRATION_COUNT)
     expect(await appliedCount(db, APP_MIGRATIONS_TABLE)).toBe(1)
   })
 
@@ -183,9 +190,12 @@ describe("concurrent migrations", () => {
       await Promise.all([migrateAuthClient(left), migrateAuthClient(right)])
       await Promise.all([migrateLocalAppClient(left), migrateLocalAppClient(right)])
 
-      for (const table of [AUTH_MIGRATIONS_TABLE, APP_MIGRATIONS_TABLE]) {
+      for (const [table, count] of [
+        [AUTH_MIGRATIONS_TABLE, AUTH_MIGRATION_COUNT],
+        [APP_MIGRATIONS_TABLE, 1],
+      ] as const) {
         const { rows } = await left.execute(`select count(*) as n from ${table}`)
-        expect(rows[0]?.n).toBe(1)
+        expect(rows[0]?.n).toBe(count)
       }
     } finally {
       left.close()

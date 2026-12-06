@@ -17,7 +17,7 @@ import {
 import { getAppRouter } from "@/lib/app-router"
 import { isNetworkError, OFFLINE_ACTION_MESSAGE } from "@/data/connection"
 import { TRPCProvider } from "./react"
-import { forwardRequestHeaders, getBaseUrl } from "./transport"
+import { forwardRequestHeaders, getBaseUrl, requestOriginFetch } from "./transport"
 
 const OFFLINE_TOAST_ID = "offline-write"
 
@@ -79,6 +79,7 @@ export const trpcClient = createTRPCClient<AppRouter>({
       transformer: superjson,
       url: `${getBaseUrl()}/api/trpc`,
       headers: forwardRequestHeaders,
+      fetch: typeof window === "undefined" ? requestOriginFetch : undefined,
     }),
   ],
 })

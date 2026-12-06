@@ -1,3 +1,4 @@
+import { apiKey } from "@better-auth/api-key"
 import { betterAuth, type BetterAuthOptions } from "better-auth"
 import { drizzleAdapter } from "better-auth/adapters/drizzle"
 import { APIError } from "better-auth/api"
@@ -35,6 +36,11 @@ export const buildAuthOptions = (database: DB) =>
     },
     plugins: [
       admin(),
+      apiKey({
+        defaultPrefix: "bios_",
+        enableMetadata: true,
+        rateLimit: { enabled: false },
+      }),
       organization({
         ac,
         roles,

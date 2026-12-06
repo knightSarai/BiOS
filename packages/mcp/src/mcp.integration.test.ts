@@ -1,0 +1,1201 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
+import { utcPlusSeconds } from "@knight-os/core/datetime"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
+import type { NormalizedMcpKeyScope } from "@knight-os/auth/services"
+import * as Y from "yjs"
+import {
+  base64ToBytes,
+  createActivities,
+  createActivityType,
+  createArea,
+  createUseCaseContext,
+  hydrateActivities,
+  loadContent,
+  type UseCaseContext,
+} from "@knight-os/data"
+import { openDataCaller } from "@knight-os/data/testing"
+import { drawingOf, readShapes, shapeSchema } from "@knight-os/drawing"
+import { DOCUMENT_FRAGMENT } from "@knight-os/editor-core"
+import { createBiosMcpServer, handleMcpHttpRequest, type McpServerContext, type McpTelemetryEvent } from "./index"
+
+const WORKSPACE_ID = "ws-mcp"
+
+const fullScope: NormalizedMcpKeyScope = {
+  workspaceId: WORKSPACE_ID,
+  permission: "write",
+  areaIds: "all",
+  includeGoals: true,
+  includeDailyNotes: true,
+  includeNotebook: true,
+  manageSchema: true,
+}
+
+type Json = Record<string, any>
+
+type ToolCall = { ok: boolean; data: Json; text: string }
+
+let close: () => void
+let useCaseContext: UseCaseContext
+let fitnessId: string
+let workId: string
+const telemetry: McpTelemetryEvent[] = []
+const clients: Client[] = []
+
+const contextFor = (
+  scope: NormalizedMcpKeyScope,
+  overrides: Partial<McpServerContext> = {}
+): McpServerContext => ({
+  user: { id: "user-1", name: "Knight", email: null },
+  workspace: { id: WORKSPACE_ID, name: "Knight", slug: "knight" },
+  role: "owner",
+  scope,
+  useCaseContext,
+  appBaseUrl: "https://bios.test",
+  getDailyNoteFormat: async () => ({ dateOrder: "YMD", dateSeparator: "-" }),
+  keyId: "key-1",
+  onTelemetry: (event) => {
+    telemetry.push(event)
+  },
+  ...overrides,
+})
+
+const connect = async (
+  scope: NormalizedMcpKeyScope = fullScope,
+  overrides: Partial<McpServerContext> = {}
+) => {
+  const server = createBiosMcpServer(contextFor(scope, overrides))
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverTransport)
+  const client = new Client({ name: "mcp-test", version: "1.0.0" })
+  await client.connect(clientTransport)
+  clients.push(client)
+  return client
+}
+
+const textOf = (result: Awaited<ReturnType<Client["callTool"]>>) => {
+  const content = (result as { content?: { type: string; text?: string }[] }).content ?? []
+  return content.map((item) => item.text ?? "").join("")
+}
+
+const call = async (client: Client, name: string, args: Json = {}): Promise<ToolCall> => {
+  const result = await client.callTool({ name, arguments: args })
+  const text = textOf(result)
+  let data: Json
+  try {
+    data = JSON.parse(text) as Json
+  } catch {
+    data = { message: text }
+  }
+  return { ok: result.isError !== true, data, text }
+}
+
+const ok = async (client: Client, name: string, args: Json = {}) => {
+  const result = await call(client, name, args)
+  if (!result.ok) throw new Error(`${name} failed: ${result.text}`)
+  return result.data
+}
+
+const byteLength = (text: string) => new TextEncoder().encode(text).length
+
+// Liang-Barsky clip of the segment against the box.
+const segmentHitsBox = (start: number[], end: number[], box: Json) => {
+  const [x1 = 0, y1 = 0] = start
+  const [x2 = 0, y2 = 0] = end
+  const dx = x2 - x1
+  const dy = y2 - y1
+  let low = 0
+  let high = 1
+  const edges: [number, number][] = [
+    [-dx, x1 - box.x],
+    [dx, box.x + box.w - x1],
+    [-dy, y1 - box.y],
+    [dy, box.y + box.h - y1],
+  ]
+  for (const [p, q] of edges) {
+    if (p === 0) {
+      if (q < 0) return false
+      continue
+    }
+    const t = q / p
+    if (p < 0) low = Math.max(low, t)
+    else high = Math.min(high, t)
+    if (low > high) return false
+  }
+  return true
+}
+
+const activitiesNamed = async (title: string) =>
+  hydrateActivities(
+    useCaseContext.repos,
+    (await useCaseContext.repos.activities.list()).filter((row) => row.title === title)
+  )
+
+beforeAll(async () => {
+  const { handle } = await openDataCaller()
+  close = handle.close
+  useCaseContext = createUseCaseContext({
+    workspaceId: WORKSPACE_ID,
+    db: handle.db,
+    withTransaction: handle.withTransaction,
+  })
+  fitnessId = (await createArea(useCaseContext, { name: "Fitness", key: "FIT", color: "chart-1" })).id
+  workId = (await createArea(useCaseContext, { name: "Work", key: "WORK", color: "chart-2" })).id
+  await createActivityType(useCaseContext, { name: "Workout", color: "chart-3" })
+  await createActivityType(useCaseContext, { name: "Task", color: "chart-4" })
+  await createActivities(useCaseContext, {
+    activities: [{ areaId: workId, title: "Quarterly board report", status: "todo" }],
+  })
+})
+
+afterAll(async () => {
+  for (const client of clients) await client.close()
+  close()
+})
+
+describe("bios MCP server", () => {
+  let full: Client
+  let workoutKey: string
+  let copyKey: string
+
+  beforeAll(async () => {
+    full = await connect()
+  })
+
+  it("orients the agent with the workspace overview", async () => {
+    const overview = await ok(full, "get_workspace_overview")
+    expect(overview.user).toEqual({ id: "user-1", name: "Knight" })
+    expect(overview.workspace).toEqual({
+      id: WORKSPACE_ID,
+      name: "Knight",
+      slug: "knight",
+      timezone: "UTC",
+      today: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+    })
+    expect(overview.scope).toMatchObject({ permission: "write", areas: "all", manageSchema: true })
+    expect(overview.areas.map((area: Json) => area.key).sort()).toEqual(["FIT", "WORK"])
+    expect(overview.activityTypes.map((type: Json) => type.name).sort()).toEqual(["Task", "Workout"])
+    expect(overview.activeTimer).toEqual({ active: false })
+  })
+
+  it("asks instead of inventing a type when 'Book' doesn't exist", async () => {
+    const before = (await useCaseContext.repos.activityTypes.list()).length
+    const result = await call(full, "save_activity", {
+      title: "Read Atomic Habits",
+      area: "Fitness",
+      type: "Book",
+    })
+    expect(result.ok).toBe(false)
+    expect(result.data.error).toBe("ACTIVITY_TYPE_NOT_FOUND")
+    expect(result.data.requested).toBe("Book")
+    expect(result.data.availableTypes.map((type: Json) => type.name).sort()).toEqual(["Task", "Workout"])
+    expect(result.data.nextStep).toContain("Ask the user")
+    expect((await useCaseContext.repos.activityTypes.list()).length).toBe(before)
+    expect(await activitiesNamed("Read Atomic Habits")).toHaveLength(0)
+  })
+
+  it("creates custom fields and a 3-exercise push workout with rest gaps in one call", async () => {
+    await ok(full, "save_activity_field", { name: "RPE", kind: "rating", linkTypes: ["Workout"] })
+    await ok(full, "save_activity_field", { name: "Weight", kind: "number", linkTypes: ["Workout"] })
+    await ok(full, "save_activity_field", {
+      name: "Split",
+      kind: "choice",
+      options: { set: ["Push", "Pull", "Legs"] },
+      linkTypes: ["workout"],
+    })
+    const types = await ok(full, "get_activity_schema")
+    expect(types.fields.map((field: Json) => field.name).sort()).toEqual(["RPE", "Split", "Weight"])
+    expect(types.fields.find((field: Json) => field.name === "Split")).toMatchObject({
+      kind: "choice",
+      options: ["Push", "Pull", "Legs"],
+      types: ["Workout"],
+    })
+    const workout = types.types.find((type: Json) => type.name === "Workout")
+    expect(workout.fields.map((field: Json) => field.name)).toEqual(["RPE", "Weight", "Split"])
+
+    const exercise = (title: string, weight: number) => ({
+      title,
+      type: "Workout",
+      fields: { Weight: weight, RPE: 4 },
+      series: { repeat: 3, gap: { title: "Rest", durationSeconds: 60 } },
+    })
+    const saved = await ok(full, "save_activity", {
+      title: "Push Day",
+      area: "fit",
+      type: "Workout",
+      fields: { Split: "push" },
+      children: [exercise("Bench Press", 60), exercise("Overhead Press", 40), exercise("Dips", 0)],
+      content: "Warm up with **band pull-aparts**.",
+    })
+    workoutKey = saved.activity.key
+    expect(workoutKey).toBe("FIT-1")
+    expect(saved.activity.fields).toEqual({ Split: "Push" })
+    expect(saved.created).toHaveLength(3 + 3 * 5)
+    expect(saved.created[0].title).toBe("Bench Press")
+    const numbers = saved.created.map((each: Json) => Number(each.key.split("-")[1]))
+    expect(numbers).toEqual(numbers.toSorted((a: number, b: number) => a - b))
+
+    const rest = await activitiesNamed("Rest")
+    expect(rest).toHaveLength(6)
+    expect(rest.every((row) => row.timer?.mode === "down" && row.timer.seconds === 60)).toBe(true)
+    const [benchHolder] = await activitiesNamed("Bench Press")
+    expect(benchHolder?.series).toBe(true)
+    const benchSets = await activitiesNamed("Bench Press 2")
+    const weight = (await useCaseContext.repos.activityFields.list()).find((field) => field.name === "Weight")!
+    expect(benchSets[0]?.fields[weight.id]).toBe(60)
+
+    const detail = await ok(full, "get_activity", { activity: "fit-1" })
+    expect(detail.content).toContain("**band pull-aparts**")
+    expect(detail.contentHead).toBeTruthy()
+    expect(detail.subActivities.map((child: Json) => child.title)).toEqual([
+      "Bench Press",
+      "Overhead Press",
+      "Dips",
+    ])
+  })
+
+  it("copies the workout to today and bumps the bench press weight in one call", async () => {
+    const copy = await ok(full, "duplicate_activity", {
+      activity: workoutKey,
+      dueDate: "today",
+      childOverrides: [{ matchTitle: "bench press", fields: { Weight: 65 } }],
+    })
+    copyKey = copy.activity.key
+    expect(copyKey).not.toBe(workoutKey)
+    expect(copy.activity.dueDate).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    expect(copy.activity.fields).toEqual({ Split: "Push" })
+
+    const weight = (await useCaseContext.repos.activityFields.list()).find((field) => field.name === "Weight")!
+    const sets = await activitiesNamed("Bench Press 1")
+    const weights = sets.map((row) => row.fields[weight.id]).sort()
+    expect(weights).toEqual([60, 65])
+    const overhead = await activitiesNamed("Overhead Press 1")
+    expect(overhead.map((row) => row.fields[weight.id])).toEqual([40, 40])
+
+    const missing = await call(full, "duplicate_activity", {
+      activity: workoutKey,
+      childOverrides: [{ matchTitle: "Squat", fields: { Weight: 100 } }],
+    })
+    expect(missing.data.error).toBe("CHILD_NOT_FOUND")
+    expect(await activitiesNamed("Push Day")).toHaveLength(2)
+  })
+
+  it("runs the timer, completes with recorded time, logs manual time and summarizes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    try {
+      const started = await ok(full, "control_timer", { activity: copyKey, action: "play" })
+      expect(started.phase).toBe("running")
+      expect(started.current.title).toBe("Bench Press 1")
+      expect(started.upcoming[0].title).toBe("Rest")
+
+      const active = await ok(full, "get_routine_state")
+      expect(active.active).toBe(true)
+      expect(active.root).toMatchObject({ title: "Push Day", key: copyKey })
+      expect(active.current.key).toMatch(/^FIT-\d+$/)
+      expect(active.upcoming.every((step: Json) => /^FIT-\d+$/.test(step.key))).toBe(true)
+      const tree = await ok(full, "get_routine_state", { activity: copyKey })
+      expect(tree.tree.key).toBe(copyKey)
+      expect(tree.tree.children.every((child: Json) => /^FIT-\d+$/.test(child.key))).toBe(true)
+
+      vi.setSystemTime(utcPlusSeconds(120))
+      const next = await ok(full, "control_timer", { activity: copyKey, action: "next" })
+      expect(next.current.title).toBe("Rest")
+      expect(next.current.timer).toBe("countdown 60s")
+
+      const paused = await ok(full, "control_timer", { activity: copyKey, action: "pause" })
+      expect(paused.phase).toBe("paused")
+
+      const done = await ok(full, "complete_activity", { activity: copyKey, recordTime: true })
+      expect(done.activity.status).toBe("done")
+      expect(done.recordedMinutes).toBeGreaterThanOrEqual(2)
+      expect(done.recordedMinutes).toBeLessThan(2.5)
+    } finally {
+      vi.useRealTimers()
+    }
+
+    const logged = await ok(full, "log_time", {
+      sessions: [{ activity: workoutKey, durationMinutes: 45, endedAt: "-PT1H" }],
+    })
+    expect(logged.logged[0].minutes).toBe(45)
+
+    const summary = await ok(full, "summarize_time", { from: "-P7D", groupBy: "area" })
+    const fitness = summary.groups.find((group: Json) => group.label === "Fitness")
+    expect(fitness.minutes).toBeGreaterThanOrEqual(45)
+    expect(summary.totalMinutes).toBeGreaterThanOrEqual(45)
+  })
+
+  it("captures daily notes and edits bodies safely around drawings", async () => {
+    const note = await ok(full, "get_or_create_daily_note", { date: "today", append: "- Felt strong on bench" })
+    expect(note.content).toContain("Felt strong on bench")
+    expect(note.document.path).toMatch(/^Journal \/ Daily \/ \d{4} \/ \w{3}$/)
+    const again = await ok(full, "get_or_create_daily_note", { date: "today" })
+    expect(again.document.id).toBe(note.document.id)
+
+    const created = await ok(full, "save_document", {
+      title: "Training plan",
+      content: 'Intro line\n\n<bios-drawing id="d1" />\n\nOutro line',
+    })
+    const id = created.document.id
+    const read = await ok(full, "get_document", { document: "Training plan" })
+    expect(read.content).toContain('<bios-drawing id="d1" />')
+
+    const edited = await ok(full, "save_document", {
+      document: id,
+      patch: [{ op: "replace", oldText: "Intro line", newText: "Intro edited" }],
+      expectedHead: read.contentHead,
+    })
+    const afterEdit = await ok(full, "get_document", { document: id })
+    expect(afterEdit.content).toContain("Intro edited")
+    expect(afterEdit.content).toContain('<bios-drawing id="d1" />')
+    expect(afterEdit.contentHead).toBe(edited.contentHead)
+
+    const stale = await call(full, "save_document", {
+      document: id,
+      patch: [{ op: "append", text: "Late line" }],
+      expectedHead: read.contentHead,
+    })
+    expect(stale.data.error).toBe("CONTENT_CONFLICT")
+    expect(stale.data.contentHead).toBe(edited.contentHead)
+    expect(stale.data.snippet).toContain("Intro edited")
+
+    const blocked = await call(full, "save_document", {
+      document: id,
+      patch: [{ op: "replace", oldText: '<bios-drawing id="d1" />', newText: "" }],
+    })
+    expect(blocked.data.error).toBe("RICH_CONTENT_DELETION_BLOCKED")
+    expect((await ok(full, "get_document", { document: id })).content).toContain("bios-drawing")
+
+    await ok(full, "save_document", {
+      document: id,
+      patch: [{ op: "replace", oldText: '<bios-drawing id="d1" />', newText: "" }],
+      allowDeletingRichBlocks: true,
+    })
+    expect((await ok(full, "get_document", { document: id })).content).not.toContain("bios-drawing")
+  })
+
+  it("refuses permanent deletes until confirmed", async () => {
+    await ok(full, "save_activity_type", { name: "Temp" })
+    await ok(full, "save_activity", { title: "Temp thing", area: "Work", type: "Temp" })
+
+    const refused = await call(full, "delete_permanently", { kind: "activity_type", ref: "Temp" })
+    expect(refused.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(refused.data.impact.activityCount).toBe(1)
+    expect(refused.data.nextStep).toContain("1 activity uses Temp")
+    expect(refused.data.nextStep).toContain("confirm: true")
+    expect((await useCaseContext.repos.activityTypes.list()).some((type) => type.name === "Temp")).toBe(true)
+
+    await ok(full, "delete_permanently", { kind: "activity_type", ref: "Temp", confirm: true })
+    expect((await useCaseContext.repos.activityTypes.list()).some((type) => type.name === "Temp")).toBe(false)
+    const [thing] = await activitiesNamed("Temp thing")
+    expect(thing?.typeId).toBeNull()
+
+    const noInto = await call(full, "delete_permanently", { kind: "area", ref: "Work" })
+    expect(noInto.data.error).toBe("INVALID_ARGUMENTS")
+    const areaImpact = await call(full, "delete_permanently", { kind: "area", ref: "Work", intoArea: "Fitness" })
+    expect(areaImpact.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(areaImpact.data.impact.into).toBe("Fitness")
+    expect((await useCaseContext.repos.areas.list()).map((area) => area.key).sort()).toEqual(["FIT", "WORK"])
+
+    await ok(full, "save_activity_field", { name: "Scratch", kind: "text" })
+    expect((await call(full, "delete_permanently", { kind: "activity_field", ref: "Scratch" })).data.error).toBe(
+      "CONFIRMATION_REQUIRED"
+    )
+    await ok(full, "delete_permanently", { kind: "activity_field", ref: "Scratch", confirm: true })
+    expect((await useCaseContext.repos.activityFields.list()).some((field) => field.name === "Scratch")).toBe(false)
+  })
+
+  it("adds series, moves, deletes and restores activities", async () => {
+    const leg = await ok(full, "save_activity", { title: "Leg Day", area: "Fitness", type: "Workout" })
+    await ok(full, "save_activity", { parent: leg.activity.key, title: "Warm-up" })
+    const withSeries = await ok(full, "add_activity_series", {
+      parent: leg.activity.key,
+      title: "Squat",
+      repeat: 2,
+      gap: { durationSeconds: 90 },
+      fields: { Weight: 100 },
+    })
+    const squat = withSeries.subActivities.find((child: Json) => child.title === "Squat")
+    expect(squat.children.map((child: Json) => child.title)).toEqual(["Squat 1", "1:30", "Squat 2"])
+
+    const moved = await ok(full, "move_activity", { activity: leg.activity.key, area: "Work" })
+    expect(moved.activity.key).toMatch(/^WORK-/)
+    expect((await activitiesNamed("Squat 2"))[0]?.areaId).toBe(workId)
+    await ok(full, "move_activity", { activity: moved.activity.key, area: "Fitness" })
+
+    const trashed = await ok(full, "trash_item", { kind: "activity", ref: leg.activity.key, action: "delete" })
+    expect(trashed).toMatchObject({ deleted: leg.activity.id, kind: "activity" })
+    expect((await call(full, "get_activity", { activity: leg.activity.id })).data.error).toBe(
+      "ACTIVITY_NOT_FOUND"
+    )
+    const restored = await ok(full, "trash_item", { kind: "activity", ref: leg.activity.id, action: "restore" })
+    expect(restored.activity.title).toBe("Leg Day")
+  })
+
+  it("trashes and restores goals, documents and folders, and moves documents with save_document", async () => {
+    const goal = await ok(full, "save_goal", { title: "Run a marathon" })
+    await ok(full, "trash_item", { kind: "goal", ref: "Run a marathon", action: "delete" })
+    expect((await call(full, "get_goal", { goal: goal.goal.id })).data.error).toBe("GOAL_NOT_FOUND")
+    expect((await ok(full, "trash_item", { kind: "goal", ref: goal.goal.id, action: "restore" })).goal.title).toBe(
+      "Run a marathon"
+    )
+
+    const folder = await ok(full, "manage_folder", { action: "create", name: "Archive" })
+    const doc = await ok(full, "save_document", { title: "Old plan" })
+    const moved = await ok(full, "save_document", { document: doc.document.id, folder: "Archive" })
+    expect(moved.document.path).toBe("Archive")
+    expect(moved.movedTo).toBeTruthy()
+
+    await ok(full, "trash_item", { kind: "document", ref: doc.document.id, action: "delete" })
+    expect((await call(full, "get_document", { document: doc.document.id })).data.error).toBe("DOCUMENT_NOT_FOUND")
+    await ok(full, "trash_item", { kind: "document", ref: doc.document.id, action: "restore" })
+    expect((await ok(full, "get_document", { document: doc.document.id })).document.title).toBe("Old plan")
+
+    await ok(full, "trash_item", { kind: "folder", ref: "Archive", action: "delete" })
+    expect((await call(full, "list_documents", { folder: "Archive" })).data.error).toBe("FOLDER_NOT_FOUND")
+    const back = await ok(full, "trash_item", { kind: "folder", ref: folder.folder.id, action: "restore" })
+    expect(back.folder.name).toBe("Archive")
+
+    const missing = await call(full, "trash_item", { kind: "goal", ref: "no-such-id", action: "restore" })
+    expect(missing.data.error).toBe("GOAL_NOT_FOUND")
+  })
+
+  it("rejects unknown argument names instead of dropping them", async () => {
+    const before = (await useCaseContext.repos.activityFields.list()).length
+    const result = await call(full, "save_activity_field", { name: "Tempo", kind: "text", types: ["Workout"] })
+    expect(result.ok).toBe(false)
+    expect(result.data.error).toBe("INVALID_ARGUMENTS")
+    expect(result.data.message).toContain("types")
+    expect(result.data.nextStep).toContain("Unknown keys")
+    expect(result.data.allowedKeys).toEqual(["field", "name", "kind", "options", "linkTypes", "unlinkTypes"])
+    expect(result.data.nextStep).toContain("Allowed arguments: field, name, kind, options, linkTypes, unlinkTypes.")
+
+    const badKind = await call(full, "delete_permanently", { kind: "activityType", ref: "Workout" })
+    expect(badKind.data.error).toBe("INVALID_ARGUMENTS")
+    expect(badKind.data.allowedValues).toEqual({ kind: ["area", "activity_type", "activity_field"] })
+    expect(badKind.data.nextStep).toContain("Allowed values for kind: area, activity_type, activity_field.")
+    expect(badKind.data).not.toHaveProperty("allowedKeys")
+    expect((await useCaseContext.repos.activityFields.list()).length).toBe(before)
+
+    const nested = await call(full, "save_activity", {
+      title: "Nested typo",
+      area: "Fitness",
+      children: [{ title: "Step", fieldz: { Weight: 1 } }],
+    })
+    expect(nested.data.error).toBe("INVALID_ARGUMENTS")
+    expect(await activitiesNamed("Nested typo")).toHaveLength(0)
+
+    const event = telemetry.find((each) => each.tool === "save_activity_field" && each.args.types !== undefined)
+    expect(event).toMatchObject({ ok: false, errorCode: "INVALID_ARGUMENTS", args: { name: "Tempo" } })
+    expect(event!.responseBytes).toBeGreaterThan(0)
+  })
+
+  it("tells the model which field a patch op is missing", async () => {
+    const doc = await ok(full, "save_document", { title: "Patch target", content: "Alpha" })
+    const missing = await call(full, "save_document", {
+      document: doc.document.id,
+      patch: [{ op: "replace", oldText: "Alpha" }],
+    })
+    expect(missing.data.error).toBe("CONTENT_PATCH_FAILED")
+    expect(missing.data.message).toContain("needs newText")
+    expect(missing.data.nextStep).toContain("oldText, newText")
+    const stray = await call(full, "save_document", {
+      document: doc.document.id,
+      patch: [{ op: "append", text: "Beta", anchor: "Alpha" }],
+    })
+    expect(stray.data.error).toBe("CONTENT_PATCH_FAILED")
+    expect(stray.data.message).toContain("doesn't take anchor")
+    await ok(full, "save_document", { document: doc.document.id, patch: [{ op: "append", text: "Beta" }] })
+    expect((await ok(full, "get_document", { document: doc.document.id })).content).toBe("Alpha\n\nBeta")
+  })
+
+  it("logs time given RFC 3339 offsets and workspace-local times", async () => {
+    const offset = await ok(full, "log_time", {
+      sessions: [{ activity: workoutKey, startedAt: "2026-12-05T09:30:00+10:00", durationMinutes: 30 }],
+    })
+    expect(offset.logged[0]).toMatchObject({ startedAt: "2026-12-04T23:30:00.000Z", endedAt: "2026-12-05T00:00:00.000Z" })
+
+    const sydney = await connect(fullScope, { timezone: "Australia/Sydney" })
+    expect((await ok(sydney, "get_workspace_overview")).workspace.timezone).toBe("Australia/Sydney")
+    const local = await ok(sydney, "log_time", {
+      sessions: [{ activity: workoutKey, startedAt: "2026-12-05T09:30", endedAt: "2026-12-05T10:15:30" }],
+    })
+    expect(local.logged[0]).toMatchObject({ startedAt: "2026-12-04T22:30:00.000Z", endedAt: "2026-12-04T23:15:30.000Z" })
+
+    const bad = await call(full, "log_time", {
+      sessions: [{ activity: workoutKey, startedAt: "2026-12-05T09:30:00+25:00", durationMinutes: 5 }],
+    })
+    expect(bad.data.error).toBe("INVALID_TIME")
+    expect(bad.data.nextStep).toContain("+10:00")
+  })
+
+  it("returns lean list rows by default, tables on request, and the rest through fields", async () => {
+    const lean = await ok(full, "list_activities", { includeDone: true, limit: 5 })
+    expect(lean.items.length).toBeGreaterThan(1)
+    for (const item of lean.items) {
+      for (const omitted of ["url", "areaId", "typeId", "goalId", "updatedAt"]) expect(item).not.toHaveProperty(omitted)
+      expect(item).toMatchObject({ id: expect.any(String), key: expect.any(String), title: expect.any(String), area: expect.any(String) })
+    }
+    const wide = await ok(full, "list_activities", { includeDone: true, limit: 5, fields: ["url", "areaId"] })
+    expect(wide.items[0].url).toBe(`https://bios.test/knight/activities/${wide.items[0].id}`)
+    expect(Object.keys(wide.items[0]).sort()).toEqual(["areaId", "id", "key", "url"])
+    const detail = await ok(full, "get_activity", { activity: lean.items[0].key, includeContent: false })
+    expect(detail.activity).toMatchObject({ url: expect.any(String), areaId: expect.any(String), updatedAt: expect.any(String) })
+
+    const table = await ok(full, "list_activities", { includeDone: true, limit: 5, compact: true })
+    expect(table).not.toHaveProperty("items")
+    expect(table.columns.slice(0, 3)).toEqual(["key", "title", "status"])
+    expect(table.columns).not.toContain("id")
+    expect(table.columns).not.toContain("url")
+    expect(table.rows).toHaveLength(lean.items.length)
+    expect(table.total).toBe(lean.total)
+    expect(table.nextCursor).toBe(lean.nextCursor)
+    expect(table.rows.map((row: unknown[]) => row[table.columns.indexOf("key")])).toEqual(
+      lean.items.map((item: Json) => item.key)
+    )
+    expect(byteLength(JSON.stringify(table))).toBeLessThan(byteLength(JSON.stringify(lean)))
+
+    const entries = await ok(full, "list_time_entries", { from: "-P30D" })
+    expect(entries.entries.length).toBeGreaterThan(0)
+    expect(entries.entries[0]).not.toHaveProperty("activityId")
+    expect(entries.entries[0]).toMatchObject({ id: expect.any(String), activity: expect.any(String), minutes: expect.any(Number) })
+    const entryTable = await ok(full, "list_time_entries", { from: "-P30D", compact: true })
+    expect(entryTable).not.toHaveProperty("entries")
+    expect(entryTable.columns).toEqual(expect.arrayContaining(["id", "activity", "startedAt", "minutes"]))
+    expect(entryTable.rows).toHaveLength(entries.entries.length)
+    expect(entryTable.total).toBe(entries.total)
+
+    const goals = await ok(full, "list_goals")
+    expect(goals.items.length).toBeGreaterThan(0)
+    expect(goals.items[0]).not.toHaveProperty("url")
+    expect((await ok(full, "list_goals", { fields: ["url"] })).items[0].url).toContain("/goals/")
+    const documents = await ok(full, "list_documents")
+    expect(documents.items[0]).not.toHaveProperty("url")
+    expect((await ok(full, "list_documents", { fields: ["url"] })).items[0].url).toContain("/documents/")
+  })
+
+  it("leaves write tools out for read-only keys", async () => {
+    const reader = await connect({ ...fullScope, permission: "read" })
+    const names = (await reader.listTools()).tools.map((tool) => tool.name)
+    expect(names).toContain("list_activities")
+    expect(names).toContain("get_document")
+    expect(names).not.toContain("save_activity")
+    expect(names).not.toContain("control_timer")
+    expect(names).not.toContain("delete_permanently")
+    const attempt = await call(reader, "save_activity", { title: "Nope", area: "Fitness" })
+    expect(attempt.ok).toBe(false)
+    expect(attempt.data.error).toBe("TOOL_NOT_AVAILABLE")
+    expect(attempt.data.message).toContain("read-only")
+    const logged = telemetry.filter((event) => event.tool === "save_activity" && event.args.title === "Nope")
+    expect(logged).toHaveLength(1)
+    expect(logged[0]).toMatchObject({ ok: false, errorCode: "TOOL_NOT_AVAILABLE", args: { area: "Fitness" } })
+    expect(logged[0]!.responseBytes).toBeGreaterThan(0)
+
+    const unknown = await call(reader, "make_coffee", {})
+    expect(unknown.data.error).toBe("TOOL_NOT_AVAILABLE")
+    expect(unknown.data.nextStep).toContain("tools/list")
+  })
+
+  it("annotates tools for client approval policies", async () => {
+    const tools = (await full.listTools()).tools
+    const byName = new Map(tools.map((tool) => [tool.name, tool]))
+    expect(tools.length).toBe(32)
+    expect(byName.get("list_activities")?.annotations).toMatchObject({ readOnlyHint: true })
+    expect(byName.get("save_activity")?.inputSchema.additionalProperties).toBe(false)
+    expect(byName.get("save_drawing")?.annotations).toEqual({ destructiveHint: false })
+    expect(byName.get("complete_activity")?.annotations).toEqual({ destructiveHint: false, idempotentHint: true })
+    expect(byName.get("delete_permanently")?.annotations).toEqual({ destructiveHint: true })
+  })
+
+  it("keeps tools/list and instructions small enough to load cheaply", async () => {
+    const tools = (await full.listTools()).tools
+    expect(byteLength(JSON.stringify(tools))).toBeLessThan(25_000)
+    expect(byteLength(full.getInstructions() ?? "")).toBeLessThan(1_900)
+    const saveDrawing = tools.find((tool) => tool.name === "save_drawing")
+    expect(JSON.stringify(saveDrawing).match(/"dashed"/g)).toHaveLength(1)
+    expect(saveDrawing?.inputSchema.definitions).toHaveProperty("shape")
+    const saveActivity = tools.find((tool) => tool.name === "save_activity")
+    expect(Object.keys(saveActivity?.inputSchema.definitions ?? {}).sort()).toEqual(["child", "series", "timer"])
+    for (const removed of ["move_document", "delete_activity", "restore_goal", "delete_document", "whoami", "list_areas"]) {
+      expect(tools.map((tool) => tool.name)).not.toContain(removed)
+    }
+  })
+
+  let diagramId: string
+  let diagramDocId: string
+
+  it("draws a laid-out, bound, rough diagram on a document and reads it back", async () => {
+    const doc = await ok(full, "save_document", { title: "Architecture", content: "Overview" })
+    diagramDocId = doc.document.id
+    const saved = await ok(full, "save_drawing", {
+      owner: { kind: "document", ref: "Architecture" },
+      layout: "row",
+      shapes: [
+        { kind: "text", id: "title", text: "Request flow", x: 0, y: 0, size: "l" },
+        { kind: "rect", id: "web", label: "Web app", fill: "chart-1", rough: true },
+        { kind: "diamond", id: "auth", label: "Signed in?", stroke: "chart-2", rough: true },
+        { kind: "ellipse", id: "db", label: "Turso\nper workspace", fill: "chart-3", rough: true },
+        { kind: "arrow", from: "web", to: "auth", label: "request", rough: true },
+        { kind: "arrow", from: "auth", to: "db", rough: true },
+      ],
+    })
+    diagramId = saved.drawingId
+    expect(saved.created).toBe(true)
+    expect(saved.shapeCount).toBe(6)
+    const byId = new Map(saved.shapes.map((shape: Json) => [shape.id, shape]))
+    const [web, auth, db] = ["web", "auth", "db"].map((id) => byId.get(id) as Json)
+    expect(web).toMatchObject({ kind: "rect", label: "Web app", fill: "chart-1", rough: true, w: 140, h: 64 })
+    expect(auth.h).toBeGreaterThan(web.h)
+    expect(auth.x).toBeGreaterThanOrEqual(web.x + web.w + 80)
+    expect(db.x).toBeGreaterThanOrEqual(auth.x + auth.w + 80)
+    expect(web.y).toBeGreaterThan(0)
+    const arrows = saved.shapes.filter((shape: Json) => shape.kind === "arrow")
+    expect(arrows.map((arrow: Json) => [arrow.id, arrow.from, arrow.to])).toEqual([
+      ["arrow-1", "web", "auth"],
+      ["arrow-2", "auth", "db"],
+    ])
+    expect(arrows[0].start[0]).toBeGreaterThanOrEqual(web.x + web.w)
+    expect(arrows[0].end[0]).toBeLessThanOrEqual(auth.x)
+
+    const body = await ok(full, "get_document", { document: diagramDocId })
+    expect(body.content).toBe(`Overview\n\n<bios-drawing id="${diagramId}" />`)
+    expect(body.contentHead).toBe(saved.contentHead)
+
+    const listed = await ok(full, "get_drawing", { owner: { kind: "document", ref: diagramDocId } })
+    expect(listed.drawings).toEqual([
+      expect.objectContaining({ drawingId: diagramId, shapeCount: 6, bounds: saved.bounds }),
+    ])
+    const read = await ok(full, "get_drawing", { owner: { kind: "document", ref: diagramDocId }, drawingId: diagramId })
+    expect(read.shapes).toEqual(saved.shapes)
+
+    const loaded = await loadContent(useCaseContext, { owner: { kind: "document", id: diagramDocId } })
+    const ydoc = new Y.Doc()
+    if (!loaded.unchanged) Y.applyUpdateV2(ydoc, base64ToBytes(loaded.update))
+    const stored = drawingOf(ydoc, diagramId)
+    expect(stored?.size).toBe(6)
+    const shapes = readShapes(stored)
+    expect(shapes).toHaveLength(6)
+    for (const map of stored!.values()) expect(shapeSchema.safeParse(map.toJSON()).success).toBe(true)
+    expect(shapes.find((shape) => shape.id === "arrow-1")).toMatchObject({
+      start: { shapeId: "web" },
+      end: { shapeId: "auth" },
+      rough: true,
+    })
+    const block = ydoc
+      .getXmlFragment(DOCUMENT_FRAGMENT)
+      .toArray()
+      .find((node) => node instanceof Y.XmlElement && node.nodeName === "drawing") as Y.XmlElement
+    expect(JSON.parse(block.getAttribute("snapshot") as string)).toHaveLength(6)
+    ydoc.destroy()
+  })
+
+  it("branches a flow layout along arrows so no arrow crosses a box", async () => {
+    const doc = await ok(full, "save_document", { title: "Branching" })
+    expect(doc.contentHead).toEqual(expect.any(String))
+    const saved = await ok(full, "save_drawing", {
+      owner: { kind: "document", ref: doc.document.id },
+      expectedHead: doc.contentHead,
+      shapes: [
+        { kind: "rect", id: "browser", label: "Browser" },
+        { kind: "rect", id: "web", label: "Web app" },
+        { kind: "diamond", id: "auth", label: "Signed in?" },
+        { kind: "ellipse", id: "db", label: "Workspace DB" },
+        { kind: "rect", id: "signin", label: "Sign-in page" },
+        { kind: "arrow", from: "browser", to: "web" },
+        { kind: "arrow", from: "web", to: "auth" },
+        { kind: "arrow", from: "auth", to: "db", label: "yes" },
+        { kind: "arrow", from: "auth", to: "signin", label: "no" },
+      ],
+    })
+    const byId = new Map(saved.shapes.map((shape: Json) => [shape.id, shape]))
+    const [browser, web, auth, db, signin] = ["browser", "web", "auth", "db", "signin"].map((id) => byId.get(id) as Json)
+    const centerX = (box: Json) => box.x + box.w / 2
+    expect(web.x).toBeGreaterThanOrEqual(browser.x + browser.w + 80)
+    expect(auth.x).toBeGreaterThanOrEqual(web.x + web.w + 80)
+    expect(centerX(db)).toBe(centerX(signin))
+    expect(Math.min(db.x, signin.x)).toBeGreaterThanOrEqual(auth.x + auth.w + 80)
+    expect(signin.y).toBeGreaterThanOrEqual(db.y + db.h + 80)
+    const toSignin = saved.shapes.find((shape: Json) => shape.kind === "arrow" && shape.to === "signin")
+    expect(segmentHitsBox(toSignin.start, toSignin.end, db)).toBe(false)
+    const toDb = saved.shapes.find((shape: Json) => shape.kind === "arrow" && shape.to === "db")
+    expect(segmentHitsBox(toDb.start, toDb.end, signin)).toBe(false)
+
+    const looped = await ok(full, "save_drawing", {
+      owner: { kind: "document", ref: doc.document.id },
+      layout: "flow",
+      shapes: [
+        { kind: "rect", id: "a", label: "A" },
+        { kind: "rect", id: "b", label: "B" },
+        { kind: "rect", id: "c", label: "C" },
+        { kind: "arrow", from: "a", to: "b" },
+        { kind: "arrow", from: "b", to: "c" },
+        { kind: "arrow", from: "c", to: "a" },
+      ],
+    })
+    const xs = ["a", "b", "c"].map((id) => looped.shapes.find((shape: Json) => shape.id === id).x)
+    expect(xs).toEqual(xs.toSorted((a: number, b: number) => a - b))
+    expect(new Set(xs).size).toBe(3)
+  })
+
+  it("adds, updates and removes shapes without touching the rest", async () => {
+    const owner = { kind: "document", ref: diagramDocId }
+    const before = await ok(full, "get_drawing", { owner, drawingId: diagramId })
+    const authBefore = before.shapes.find((shape: Json) => shape.id === "auth")
+    const edited = await ok(full, "save_drawing", {
+      owner,
+      drawingId: diagramId,
+      expectedHead: before.contentHead,
+      add: [
+        { kind: "rect", id: "cache", label: "Edge cache", fill: "chart-4" },
+        { kind: "arrow", from: "web", to: "cache", dashed: true },
+      ],
+      update: [{ id: "db", fill: "chart-5", label: "Turso database\nper workspace" }],
+      remove: ["arrow-2"],
+    })
+    expect(edited.created).toBeUndefined()
+    const byId = new Map(edited.shapes.map((shape: Json) => [shape.id, shape]))
+    expect([...byId.keys()].sort()).toEqual(["arrow-1", "arrow-3", "auth", "cache", "db", "title", "web"])
+    expect(byId.get("auth")).toEqual(authBefore)
+    expect(byId.get("db")).toMatchObject({ fill: "chart-5", label: "Turso database\nper workspace" })
+    expect(byId.get("arrow-3")).toMatchObject({ from: "web", to: "cache", dashed: true })
+    const [web, cache] = [byId.get("web") as Json, byId.get("cache") as Json]
+    expect(cache.x + cache.w / 2).toBe(web.x + web.w / 2)
+    expect(cache.y).toBeGreaterThanOrEqual(web.y + web.h + 80)
+
+    const body = await ok(full, "get_document", { document: diagramDocId })
+    expect(body.content.match(/bios-drawing/g)).toHaveLength(1)
+
+    const stale = await call(full, "save_drawing", {
+      owner,
+      drawingId: diagramId,
+      expectedHead: before.contentHead,
+      remove: ["cache"],
+    })
+    expect(stale.data.error).toBe("CONTENT_CONFLICT")
+  })
+
+  it("places a new box joined to an existing one next to it, clear of every box", async () => {
+    const doc = await ok(full, "save_document", { title: "Edge placement" })
+    const owner = { kind: "document", ref: doc.document.id }
+    const saved = await ok(full, "save_drawing", {
+      owner,
+      shapes: [
+        { kind: "rect", id: "browser", label: "Browser" },
+        { kind: "rect", id: "webapp", label: "Web app" },
+        { kind: "ellipse", id: "db", label: "Workspace DB" },
+        { kind: "arrow", from: "browser", to: "webapp" },
+        { kind: "arrow", from: "webapp", to: "db" },
+      ],
+    })
+    const edited = await ok(full, "save_drawing", {
+      owner,
+      drawingId: saved.drawingId,
+      add: [
+        { kind: "rect", id: "edge", label: "Edge cache" },
+        { kind: "arrow", from: "webapp", to: "edge" },
+        { kind: "rect", id: "cdn", label: "CDN" },
+        { kind: "arrow", from: "webapp", to: "cdn" },
+        { kind: "rect", id: "notes", label: "Loose note" },
+      ],
+    })
+    const byId = new Map(edited.shapes.map((shape: Json) => [shape.id, shape]))
+    const [browser, webapp, edge, cdn, notes] = ["browser", "webapp", "edge", "cdn", "notes"].map(
+      (id) => byId.get(id) as Json
+    )
+    expect(edge.x + edge.w / 2).toBe(webapp.x + webapp.w / 2)
+    expect(edge.y).toBe(webapp.y + webapp.h + 80)
+    expect(edge.x).toBeGreaterThan(browser.x + browser.w)
+    expect(cdn.x + cdn.w / 2).toBe(webapp.x + webapp.w / 2)
+    expect(cdn.y).toBeGreaterThanOrEqual(edge.y + edge.h + 80)
+    expect(notes.x).toBe(browser.x)
+    const boxes = edited.shapes.filter((shape: Json) => shape.h !== undefined)
+    for (const a of boxes) {
+      for (const b of boxes) {
+        if (a.id === b.id) continue
+        const apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
+        expect(apart, `${a.id} overlaps ${b.id}`).toBe(true)
+      }
+    }
+    const toEdge = edited.shapes.find((shape: Json) => shape.kind === "arrow" && shape.to === "edge")
+    expect(toEdge.start[1]).toBeGreaterThanOrEqual(webapp.y + webapp.h)
+  })
+
+  it("refuses arrows bound to shapes that don't exist", async () => {
+    const result = await call(full, "save_drawing", {
+      owner: { kind: "document", ref: diagramDocId },
+      drawingId: diagramId,
+      add: [{ kind: "arrow", from: "web", to: "nope" }],
+    })
+    expect(result.data.error).toBe("SHAPE_NOT_FOUND")
+    expect(result.data.availableShapeIds).toEqual(expect.arrayContaining(["web", "auth", "db", "cache"]))
+    expect(result.data.nextStep).toContain("[x, y]")
+
+    const stray = await call(full, "save_drawing", {
+      owner: { kind: "document", ref: diagramDocId },
+      drawingId: diagramId,
+      add: [{ kind: "text", text: "Hi", x: 1, y: 1, fill: "chart-1" }],
+    })
+    expect(stray.data.error).toBe("INVALID_SHAPE")
+    expect(stray.data.message).toContain("fill")
+    const both = await call(full, "save_drawing", {
+      owner: { kind: "document", ref: diagramDocId },
+      shapes: [],
+      remove: ["web"],
+    })
+    expect(both.data.error).toBe("INVALID_ARGUMENTS")
+  })
+
+  it("places a new drawing where position says", async () => {
+    const owner = { kind: "document", ref: diagramDocId }
+    const placed = await ok(full, "save_drawing", {
+      owner,
+      position: { afterAnchor: "Overview" },
+      shapes: [{ kind: "ellipse", label: "Start" }],
+    })
+    const body = await ok(full, "get_document", { document: diagramDocId })
+    expect(body.content.indexOf(placed.drawingId)).toBeLessThan(body.content.indexOf(diagramId))
+    const listed = await ok(full, "get_drawing", { owner })
+    expect(listed.drawings.map((drawing: Json) => drawing.drawingId)).toEqual([placed.drawingId, diagramId])
+    const ambiguous = await call(full, "save_drawing", {
+      owner,
+      position: { afterAnchor: "Overview", afterBlockId: "x" },
+      shapes: [],
+    })
+    expect(ambiguous.data.error).toBe("INVALID_ARGUMENTS")
+  })
+
+  it("guards drawings in the daily note with allowDeletingRichBlocks", async () => {
+    const note = await ok(full, "get_or_create_daily_note", { date: "yesterday", append: "Sketch below" })
+    const drawn = await ok(full, "save_drawing", {
+      owner: { kind: "document", ref: note.document.id },
+      shapes: [{ kind: "rect", label: "Idea" }],
+    })
+    const tag = `<bios-drawing id="${drawn.drawingId}" />`
+    expect((await ok(full, "get_or_create_daily_note", { date: "yesterday" })).content).toContain(tag)
+
+    const blocked = await call(full, "get_or_create_daily_note", {
+      date: "yesterday",
+      patch: [{ op: "replace", oldText: tag, newText: "" }],
+    })
+    expect(blocked.data.error).toBe("RICH_CONTENT_DELETION_BLOCKED")
+    const removed = await ok(full, "get_or_create_daily_note", {
+      date: "yesterday",
+      patch: [{ op: "replace", oldText: tag, newText: "" }],
+      allowDeletingRichBlocks: true,
+    })
+    expect(removed.content).not.toContain("bios-drawing")
+  })
+
+  it("keeps a Fitness-only key inside Fitness", async () => {
+    const fitness = await connect({
+      ...fullScope,
+      areaIds: [fitnessId],
+      includeGoals: false,
+      includeDailyNotes: false,
+      includeNotebook: false,
+      manageSchema: false,
+    })
+    const names = (await fitness.listTools()).tools.map((tool) => tool.name)
+    for (const hidden of ["save_activity_type", "save_activity_field", "list_goals", "get_or_create_daily_note", "save_area", "delete_permanently"]) {
+      expect(names).not.toContain(hidden)
+    }
+    expect((await call(fitness, "save_activity_type", { name: "Sneaky" })).ok).toBe(false)
+
+    const areas = await ok(fitness, "get_workspace_overview")
+    expect(areas.areas.map((area: Json) => area.key)).toEqual(["FIT"])
+    const listed = await ok(fitness, "list_activities", { includeDone: true })
+    expect(listed.items.length).toBeGreaterThan(0)
+    expect(listed.items.every((item: Json) => item.area === "Fitness")).toBe(true)
+
+    const [report] = await activitiesNamed("Quarterly board report")
+    for (const ref of ["WORK-1", report!.id]) {
+      const read = await call(fitness, "get_activity", { activity: ref })
+      expect(read.data.error).toBe("ACTIVITY_NOT_FOUND")
+      expect(read.text).not.toContain("Quarterly")
+      const update = await call(fitness, "save_activity", { id: ref, title: "Hijacked" })
+      expect(update.data.error).toBe("ACTIVITY_NOT_FOUND")
+      const move = await call(fitness, "move_activity", { activity: ref, area: "Fitness" })
+      expect(move.data.error).toBe("ACTIVITY_NOT_FOUND")
+    }
+    const intoWork = await call(fitness, "save_activity", { title: "Sneak in", area: "Work" })
+    expect(intoWork.data.error).toBe("AREA_NOT_FOUND")
+    expect(intoWork.data.availableAreas).toEqual([{ id: fitnessId, key: "FIT", name: "Fitness" }])
+
+    const auto = await ok(fitness, "save_activity", { title: "Morning stretch" })
+    expect(auto.activity.areaId).toBe(fitnessId)
+
+    await ok(full, "control_timer", { activity: "WORK-1", action: "play" })
+    const conflict = await call(fitness, "control_timer", { activity: workoutKey, action: "play" })
+    expect(conflict.data.error).toBe("TIMER_RUNNING_IN_OTHER_AREA")
+    expect(conflict.text).not.toContain("Quarterly")
+    expect(conflict.text).not.toContain("WORK")
+    expect((await ok(full, "get_routine_state")).root.title).toBe("Quarterly board report")
+    expect(await ok(fitness, "get_routine_state")).toEqual({ active: false, runningInOtherArea: true })
+
+    const summary = await ok(fitness, "summarize_time", { groupBy: "area" })
+    expect(summary.groups.map((group: Json) => group.label)).toEqual(["Fitness"])
+
+    const workDoc = await ok(full, "save_document", {
+      title: "Board deck notes",
+      owner: { kind: "area", ref: "Work" },
+    })
+    const fitDoc = await ok(full, "save_document", {
+      title: "Mobility notes",
+      owner: { kind: "area", ref: "Fitness" },
+    })
+    const docs = await ok(fitness, "list_documents")
+    const titles = docs.items.map((item: Json) => item.title)
+    expect(titles).toContain("Mobility notes")
+    expect(titles).not.toContain("Board deck notes")
+    expect(titles).not.toContain("Training plan")
+    expect((await call(fitness, "get_document", { document: workDoc.document.id })).data.error).toBe(
+      "DOCUMENT_NOT_FOUND"
+    )
+    expect((await ok(fitness, "get_document", { document: fitDoc.document.id })).document.title).toBe(
+      "Mobility notes"
+    )
+    const loose = await call(fitness, "save_document", { title: "Loose page" })
+    expect(loose.data.error).toBe("SCOPE_FORBIDDEN")
+
+    const workDrawing = await call(fitness, "save_drawing", {
+      owner: { kind: "activity", ref: "WORK-1" },
+      shapes: [{ kind: "rect", label: "Sneaky" }],
+    })
+    expect(workDrawing.data.error).toBe("ACTIVITY_NOT_FOUND")
+    expect((await call(fitness, "get_drawing", { owner: { kind: "document", ref: diagramDocId } })).data.error).toBe(
+      "DOCUMENT_NOT_FOUND"
+    )
+    expect((await call(fitness, "get_drawing", { owner: { kind: "document", ref: workDoc.document.id } })).data.error).toBe(
+      "DOCUMENT_NOT_FOUND"
+    )
+    const fitDrawing = await ok(fitness, "save_drawing", {
+      owner: { kind: "activity", ref: workoutKey },
+      layout: "column",
+      shapes: [
+        { kind: "rect", id: "warm", label: "Warm up" },
+        { kind: "rect", id: "lift", label: "Lift" },
+        { kind: "arrow", from: "warm", to: "lift" },
+      ],
+    })
+    const [warm, lift] = fitDrawing.shapes
+    expect(lift.y).toBeGreaterThanOrEqual(warm.y + warm.h + 80)
+    const onActivity = await ok(fitness, "get_drawing", { owner: { kind: "activity", ref: workoutKey } })
+    expect(onActivity.drawings[0].drawingId).toBe(fitDrawing.drawingId)
+    expect((await ok(fitness, "get_activity", { activity: workoutKey })).content).toContain(fitDrawing.drawingId)
+
+    await ok(full, "save_activity", { id: "WORK-1", type: "Task" })
+    await ok(full, "save_activity", { title: "Office gym", area: "Work", type: "Workout", fields: { Weight: 100 } })
+    const fullSchema = await ok(full, "get_activity_schema")
+    const fitSchema = await ok(fitness, "get_activity_schema")
+    const countOf = (schema: Json, name: string) =>
+      schema.types.find((type: Json) => type.name === name).activityCount
+    const valuesOf = (schema: Json, name: string) =>
+      schema.fields.find((field: Json) => field.name === name).valueCount
+    expect(countOf(fullSchema, "Task")).toBe(1)
+    expect(countOf(fitSchema, "Task")).toBe(0)
+    expect(countOf(fitSchema, "Workout")).toBe(countOf(fullSchema, "Workout") - 1)
+    const weight = (await useCaseContext.repos.activityFields.list()).find((field) => field.name === "Weight")!
+    const fitnessRows = await hydrateActivities(
+      useCaseContext.repos,
+      await useCaseContext.repos.activities.list({ areaId: fitnessId })
+    )
+    const fitnessWeights = fitnessRows.filter((row) => weight.id in row.fields).length
+    expect(fitnessWeights).toBeGreaterThan(0)
+    expect(valuesOf(fitSchema, "Weight")).toBe(fitnessWeights)
+    expect(valuesOf(fullSchema, "Weight")).toBe(fitnessWeights + 1)
+    expect(JSON.stringify(fitSchema)).not.toContain("Quarterly")
+  })
+
+  it("reports every call to the telemetry hook", () => {
+    expect(telemetry.length).toBeGreaterThan(20)
+    for (const event of telemetry) {
+      expect(event.workspaceId).toBe(WORKSPACE_ID)
+      expect(event.userId).toBe("user-1")
+      expect(event.keyId).toBe("key-1")
+      expect(event.mode).toBe("full")
+      expect(event.responseBytes).toBeGreaterThan(0)
+      expect(event.durationMs).toBeGreaterThanOrEqual(0)
+    }
+    const failed = telemetry.find((event) => event.tool === "save_activity" && event.errorCode === "ACTIVITY_TYPE_NOT_FOUND")
+    expect(failed).toMatchObject({ ok: false, args: { type: "Book" } })
+    expect(telemetry.find((event) => event.tool === "get_workspace_overview")).toMatchObject({ ok: true })
+  })
+})
+
+describe("compact mode", () => {
+  const CORE = [
+    "get_workspace_overview",
+    "list_activities",
+    "save_activity",
+    "control_timer",
+    "get_or_create_daily_note",
+    "get_document",
+  ]
+  const fitnessScope: NormalizedMcpKeyScope = {
+    ...fullScope,
+    areaIds: [],
+    includeGoals: false,
+    includeDailyNotes: false,
+    includeNotebook: false,
+    manageSchema: false,
+  }
+
+  it("lists only the core tools and the meta-tools, with short instructions", async () => {
+    const compact = await connect(fullScope, { mode: "compact" })
+    const tools = (await compact.listTools()).tools
+    expect(tools.map((tool) => tool.name)).toEqual([...CORE, "bios_describe", "bios_read", "bios_write"])
+    expect(byteLength(JSON.stringify(tools))).toBeLessThan(9_500)
+    const instructions = compact.getInstructions() ?? ""
+    expect(byteLength(instructions)).toBeLessThan(1_900)
+    expect(instructions).toContain("bios_describe")
+    const byName = new Map(tools.map((tool) => [tool.name, tool]))
+    expect(byName.get("bios_describe")?.annotations).toEqual({ readOnlyHint: true })
+    expect(byName.get("bios_read")?.annotations).toEqual({ readOnlyHint: true })
+    expect(byName.get("bios_write")?.annotations).toEqual({ destructiveHint: true })
+  })
+
+  it("describes, writes and reads a drawing through the meta-tools, logged once as the tool that ran", async () => {
+    const compact = await connect(fullScope, { mode: "compact" })
+    const index = await ok(compact, "bios_describe")
+    expect(index.listedDirectly).toEqual(CORE)
+    expect(index.domains.drawings.map((tool: Json) => tool.name)).toEqual(["get_drawing", "save_drawing"])
+    expect(index.domains.drawings[1]).toMatchObject({ access: "write", summary: expect.stringContaining("Draw diagrams") })
+    expect(Object.values(index.domains).flat().map((tool: any) => tool.name)).not.toContain("save_activity")
+
+    const drawings = await ok(compact, "bios_describe", { domain: "drawings" })
+    const saveDrawing = drawings.tools.find((tool: Json) => tool.name === "save_drawing")
+    expect(saveDrawing.description).toContain("layout")
+    expect(saveDrawing.inputSchema.definitions).toHaveProperty("shape")
+    const single = await ok(compact, "bios_describe", { tool: "get_drawing" })
+    expect(single).toMatchObject({ name: "get_drawing", access: "read" })
+    const pair = await ok(compact, "bios_describe", { tool: ["save_document", "save_drawing"] })
+    expect(pair.tools.map((tool: Json) => tool.name)).toEqual(["save_document", "save_drawing"])
+    const domains = await ok(compact, "bios_describe", { domain: ["drawings", "trash"] })
+    expect(domains.domains.map((each: Json) => each.domain)).toEqual(["drawings", "trash"])
+
+    await ok(compact, "bios_write", { tool: "save_document", args: { title: "Compact sketch" } })
+    const before = telemetry.length
+    const owner = { kind: "document", ref: "Compact sketch" }
+    const saved = await ok(compact, "bios_write", {
+      tool: "save_drawing",
+      args: {
+        owner,
+        shapes: [
+          { kind: "rect", id: "a", label: "A" },
+          { kind: "rect", id: "b", label: "B" },
+          { kind: "arrow", from: "a", to: "b" },
+        ],
+      },
+    })
+    const read = await ok(compact, "bios_read", { tool: "get_drawing", args: { owner, drawingId: saved.drawingId } })
+    expect(read.shapes).toHaveLength(3)
+    const events = telemetry.slice(before)
+    expect(events.map((event) => [event.tool, event.mode, event.ok])).toEqual([
+      ["save_drawing", "compact", true],
+      ["get_drawing", "compact", true],
+    ])
+    expect(events[0]!.args).toMatchObject({ owner })
+
+    const direct = await call(compact, "get_activity_schema")
+    expect(direct.ok).toBe(true)
+    expect(telemetry.at(-1)).toMatchObject({ tool: "get_activity_schema", mode: "compact", ok: true })
+  })
+
+  it("keeps reads and writes apart and validates the meta-tools' own arguments", async () => {
+    const compact = await connect(fullScope, { mode: "compact" })
+    const wrongRead = await call(compact, "bios_read", { tool: "save_drawing", args: {} })
+    expect(wrongRead.data.error).toBe("WRONG_DISPATCH_TOOL")
+    expect(wrongRead.data.nextStep).toContain("bios_write")
+    expect(telemetry.at(-1)).toMatchObject({ tool: "save_drawing", mode: "compact", errorCode: "WRONG_DISPATCH_TOOL" })
+    const wrongWrite = await call(compact, "bios_write", { tool: "get_drawing", args: {} })
+    expect(wrongWrite.data.error).toBe("WRONG_DISPATCH_TOOL")
+    expect(wrongWrite.data.nextStep).toContain("bios_read")
+
+    const badMeta = await call(compact, "bios_read", { name: "get_drawing" })
+    expect(badMeta.data.error).toBe("INVALID_ARGUMENTS")
+    expect(telemetry.at(-1)).toMatchObject({ tool: "bios_read", errorCode: "INVALID_ARGUMENTS" })
+    const badArgs = await call(compact, "bios_read", { tool: "list_goals", args: { sortBy: "title" } })
+    expect(badArgs.data.error).toBe("INVALID_ARGUMENTS")
+    expect(telemetry.at(-1)).toMatchObject({ tool: "list_goals", errorCode: "INVALID_ARGUMENTS" })
+    const unknown = await call(compact, "bios_read", { tool: "make_coffee" })
+    expect(unknown.data.error).toBe("TOOL_NOT_AVAILABLE")
+    expect(unknown.data.nextStep).toContain("bios_describe")
+    const both = await call(compact, "bios_describe", { domain: "goals", tool: "list_goals" })
+    expect(both.data.error).toBe("INVALID_ARGUMENTS")
+  })
+
+  it("never shows a read-only key a write tool", async () => {
+    const reader = await connect({ ...fullScope, permission: "read" }, { mode: "compact" })
+    const names = (await reader.listTools()).tools.map((tool) => tool.name)
+    expect(names).toEqual(["get_workspace_overview", "list_activities", "get_document", "bios_describe", "bios_read"])
+    const index = await call(reader, "bios_describe")
+    for (const tool of Object.values(index.data.domains).flat() as Json[]) expect(tool.access).toBe("read")
+    for (const write of ["save_", "delete_permanently", "trash_item", "log_time", "manage_folder"]) {
+      expect(index.text).not.toContain(write)
+    }
+    expect((await call(reader, "bios_describe", { tool: "save_drawing" })).data.error).toBe("TOOL_NOT_AVAILABLE")
+    const attempt = await call(reader, "bios_read", { tool: "save_drawing", args: { owner: { kind: "document", ref: "x" } } })
+    expect(attempt.data.error).toBe("TOOL_NOT_AVAILABLE")
+    expect(attempt.data.message).toContain("read-only")
+    const write = await call(reader, "bios_write", { tool: "save_drawing" })
+    expect(write.data.error).toBe("TOOL_NOT_AVAILABLE")
+    expect(write.data.message).toBe("bios_write isn't available here. This token is read-only.")
+  })
+
+  it("never shows a Fitness-only key goals, schema or area admin", async () => {
+    const fitness = await connect({ ...fitnessScope, areaIds: [fitnessId] }, { mode: "compact" })
+    const index = await call(fitness, "bios_describe")
+    expect(index.data.domains).not.toHaveProperty("goals")
+    expect(index.data.domains).not.toHaveProperty("areas")
+    for (const hidden of ["list_goals", "save_goal", "save_activity_type", "save_activity_field", "save_area", "delete_permanently", "get_or_create_daily_note"]) {
+      expect(index.text).not.toContain(hidden)
+    }
+    expect((await call(fitness, "bios_describe", { domain: "goals" })).data.error).toBe("TOOL_NOT_AVAILABLE")
+    const sneaky = await call(fitness, "bios_write", { tool: "save_activity_type", args: { name: "Sneaky" } })
+    expect(sneaky.data.error).toBe("TOOL_NOT_AVAILABLE")
+    expect(telemetry.at(-1)).toMatchObject({
+      tool: "save_activity_type",
+      mode: "compact",
+      ok: false,
+      errorCode: "TOOL_NOT_AVAILABLE",
+      args: { name: "Sneaky" },
+    })
+  })
+})
+
+describe("Streamable HTTP", () => {
+  it("serves a full client round trip statelessly", async () => {
+    const ctx = contextFor(fullScope)
+    const transport = new StreamableHTTPClientTransport(new URL("https://bios.test/api/mcp"), {
+      fetch: (url, init) => handleMcpHttpRequest(new Request(url, init), ctx),
+    })
+    const client = new Client({ name: "http-test", version: "1.0.0" })
+    await client.connect(transport)
+    clients.push(client)
+    expect(client.getInstructions()).toContain("get_workspace_overview")
+    const result = await call(client, "get_workspace_overview")
+    expect(result.ok).toBe(true)
+    expect(result.data.areas.map((area: Json) => area.key).sort()).toEqual(["FIT", "WORK"])
+
+    const marker = "http-typo-marker"
+    const invalid = await call(client, "list_activities", { query: marker, sortBy: "title" })
+    expect(invalid.data.error).toBe("INVALID_ARGUMENTS")
+    const events = telemetry.filter((event) => event.args.query === marker)
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ tool: "list_activities", ok: false, errorCode: "INVALID_ARGUMENTS" })
+  })
+
+  it("reports calls a read-only key can't make over HTTP", async () => {
+    const ctx = contextFor({ ...fullScope, permission: "read" })
+    const transport = new StreamableHTTPClientTransport(new URL("https://bios.test/api/mcp"), {
+      fetch: (url, init) => handleMcpHttpRequest(new Request(url, init), ctx),
+    })
+    const client = new Client({ name: "http-reader", version: "1.0.0" })
+    await client.connect(transport)
+    clients.push(client)
+    const result = await call(client, "save_activity", { title: "HTTP nope" })
+    expect(result.data.error).toBe("TOOL_NOT_AVAILABLE")
+    const events = telemetry.filter((event) => event.args.title === "HTTP nope")
+    expect(events).toEqual([expect.objectContaining({ tool: "save_activity", ok: false, errorCode: "TOOL_NOT_AVAILABLE" })])
+  })
+})

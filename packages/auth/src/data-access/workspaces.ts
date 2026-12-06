@@ -66,6 +66,27 @@ export const getWorkspaceMembership = async (
   return row ?? null
 }
 
+export const getWorkspaceMembershipById = async (
+  userId: string,
+  workspaceId: string,
+  database: DB = db
+) => {
+  const [row] = await database
+    .select({ workspace: organizations, role: members.role })
+    .from(organizations)
+    .innerJoin(
+      members,
+      and(
+        eq(members.organizationId, organizations.id),
+        eq(members.userId, userId)
+      )
+    )
+    .where(eq(organizations.id, workspaceId))
+    .limit(1)
+
+  return row ?? null
+}
+
 export const listWorkspacesWithOwners = async () => {
   const workspaces = await db
     .select({

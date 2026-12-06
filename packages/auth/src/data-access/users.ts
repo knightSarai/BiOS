@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm"
-import { db } from "#db"
+import { db, type DB } from "#db"
 import { users } from "#db/schema"
 
 export const findUserByEmail = async (email: string) => {
@@ -12,8 +12,12 @@ export const findUserByEmail = async (email: string) => {
   return user ?? null
 }
 
-export const findUserById = async (id: string) => {
-  const [user] = await db.select().from(users).where(eq(users.id, id)).limit(1)
+export const findUserById = async (id: string, database: DB = db) => {
+  const [user] = await database
+    .select()
+    .from(users)
+    .where(eq(users.id, id))
+    .limit(1)
 
   return user ?? null
 }

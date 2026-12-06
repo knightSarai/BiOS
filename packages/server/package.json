@@ -17,10 +17,12 @@
   "exports": {
     "./data-access": "./src/data-access/index.ts",
     "./db": "./src/db/index.ts",
+    "./db/migrate": "./src/db/migrate.ts",
     "./db/schema": "./src/db/schema.ts",
     "./db/workspace-registry": "./src/db/workspace-registry.ts",
     "./files-server": "./src/services/files-server.ts",
     "./files/mime-and-dimensions": "./src/services/files/mime-and-dimensions.ts",
+    "./mcp": "./src/mcp/index.ts",
     "./services": "./src/services/index.ts",
     "./trpc": "./src/trpc/index.ts",
     "./use-cases": "./src/use-cases/index.ts"
@@ -34,6 +36,7 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "catalog:",
     "@tursodatabase/sync": "catalog:",
     "@types/better-sqlite3": "catalog:",
     "@types/node": "catalog:",
@@ -52,6 +55,7 @@
     "@knight-os/auth": "workspace:*",
     "@knight-os/core": "workspace:*",
     "@knight-os/data": "workspace:*",
+    "@knight-os/mcp": "catalog:",
     "@trpc/server": "catalog:",
     "@tursodatabase/database": "catalog:",
     "@tursodatabase/serverless": "catalog:",

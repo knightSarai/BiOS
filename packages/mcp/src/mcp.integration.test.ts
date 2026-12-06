@@ -14,6 +14,8 @@ import {
   hydrateActivities,
   loadContent,
   moveActivityToArea,
+  moveFolder,
+  ownerKeyOf,
   type UseCaseContext,
 } from "@knight-os/data"
 import { openDataCaller } from "@knight-os/data/testing"
@@ -1669,6 +1671,34 @@ describe("folders an area, activity or goal owns", () => {
     expect(at(renamed, "folder", "name")).toBe("Training")
     await ok(full, "manage_folder", { action: "rename", folder: "Areas/Training", name: "Fitness" })
   })
+
+  it("can't be carried off by moving or trashing a plain folder that holds one", async () => {
+    const full = await connect()
+    const [report] = await activitiesNamed("Quarterly board report")
+    await ok(full, "save_document", { title: "Board deck outline", owner: { kind: "activity", ref: report!.id } })
+    const owned = await useCaseContext.repos.folders.byOwner(ownerKeyOf({ kind: "activity", id: report!.id }))
+    const projects = str(at(await ok(full, "manage_folder", { action: "create", name: "Projects" }), "folder", "id"))
+    const nested = str(
+      at(await ok(full, "manage_folder", { action: "create", name: "Board", parent: projects }), "folder", "id")
+    )
+    await moveFolder(useCaseContext, { folderId: owned!.id, parentId: nested })
+    const shelf = str(at(await ok(full, "manage_folder", { action: "create", name: "Shelf" }), "folder", "id"))
+
+    const refused: [string, Json][] = [
+      ["manage_folder", { action: "move", folder: projects, parent: shelf }],
+      ["trash_item", { kind: "folder", ref: projects, action: "delete" }],
+      ["trash_item", { kind: "folder", ref: nested, action: "delete" }],
+    ]
+    for (const [tool, args] of refused) {
+      const result = await call(full, tool, args)
+      expect(result.data.error, `${tool} ${JSON.stringify(args)}`).toBe("SCOPE_FORBIDDEN")
+      expect(result.data.message).toContain("holds a folder an area, activity or goal owns")
+    }
+    expect((await useCaseContext.repos.folders.byId(projects))?.parentId).toBe("root")
+    expect((await useCaseContext.repos.folders.byId(owned!.id))?.parentId).toBe(nested)
+    const renamed = await ok(full, "manage_folder", { action: "rename", folder: projects, name: "Work projects" })
+    expect(at(renamed, "folder", "name")).toBe("Work projects")
+  })
 })
 
 describe("permanently deleting an area", () => {
@@ -1680,7 +1710,15 @@ describe("permanently deleting an area", () => {
     await ok(full, "link_document", { action: "attach", document: first, owner: { kind: "area", ref: "Scratch" } })
     const preview = await call(full, "delete_permanently", { kind: "area", ref: "Scratch", intoArea: "Fitness" })
     expect(preview.data.error).toBe("CONFIRMATION_REQUIRED")
-    expect(preview.data.impact).toEqual({ activities: 0, folders: 0, documents: 0, attachedDocuments: 1, into: "Fitness" })
+    expect(preview.data.impact).toEqual({
+      activities: 0,
+      folders: 0,
+      areaFolder: "none",
+      documents: 0,
+      documentsStaying: 0,
+      attachedDocuments: 1,
+      into: "Fitness",
+    })
     expect(preview.data.nextStep).toContain("1 attached note will lose the link to Scratch")
 
     await ok(full, "link_document", { action: "detach", document: first, owner: { kind: "area", ref: "Scratch" } })
@@ -1705,6 +1743,45 @@ describe("permanently deleting an area", () => {
     })
     expect(deleted).toMatchObject({ name: "Scratch", into: "Fitness" })
     expect((await useCaseContext.repos.areas.list()).map((area) => area.key)).not.toContain("SCR")
+  })
+
+  it("says a renamed area folder keeps its notes in place, and voids a token issued before the rename", async () => {
+    const full = await connect()
+    await createArea(useCaseContext, { name: "Orchard", key: "ORC", color: "chart-5" })
+    const seeds = str(
+      at(await ok(full, "save_document", { title: "Seed list", owner: { kind: "area", ref: "Orchard" } }), "document", "id")
+    )
+    await ok(full, "save_document", { title: "Bed layout", owner: { kind: "area", ref: "Orchard" } })
+    await ok(full, "link_document", { action: "attach", document: seeds, owner: { kind: "area", ref: "Orchard" } })
+    const prune = obj((await ok(full, "save_activity", { title: "Prune trees", area: "Orchard" })).activity)
+    const plan = str(
+      at(await ok(full, "save_document", { title: "Pruning plan", owner: { kind: "activity", ref: str(prune.id) } }), "document", "id")
+    )
+    const args = { kind: "area", ref: "Orchard", intoArea: "Fitness" }
+
+    const following = await call(full, "delete_permanently", args)
+    expect(following.data.impact).toMatchObject({ areaFolder: "follows", documents: 3, documentsStaying: 0, attachedDocuments: 0 })
+    expect(following.data.nextStep).toContain("1 activity and 3 documents will move to Fitness")
+    expect(following.data.nextStep).toContain("0 attached notes will lose the link")
+
+    await ok(full, "manage_folder", { action: "rename", folder: "Areas/Orchard", name: "Orchard notes" })
+    const stale = await call(full, "delete_permanently", {
+      ...args,
+      confirm: true,
+      confirmationToken: str(following.data.confirmationToken),
+    })
+    expect(stale.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(stale.data.impact).toMatchObject({ areaFolder: "stays", documents: 3, documentsStaying: 2 })
+    expect(stale.data.nextStep).toContain("1 activity and 1 document will move to Fitness")
+    expect(stale.data.nextStep).toContain("Orchard's folder was renamed or moved, so 2 documents in it stay where they are")
+    expect((await useCaseContext.repos.areas.list()).map((area) => area.key)).toContain("ORC")
+
+    await ok(full, "delete_permanently", { ...args, confirm: true, confirmationToken: str(stale.data.confirmationToken) })
+    const kept = await ok(full, "get_document", { document: seeds })
+    expect(at(kept, "document", "path")).toBe("Areas / Orchard notes")
+    expect(str(at(await ok(full, "get_document", { document: plan }), "document", "path"))).toMatch(
+      /^Areas \/ Fitness \/ Activities \/ /
+    )
   })
 
   it("refuses to confirm without a signing secret, and a token signed with another secret", async () => {

@@ -30,6 +30,7 @@ import {
   coreNodes,
   coreNodeSpecs,
   coreSchema,
+  imageWidthOf,
   SCHEMA_VERSION,
 } from "./schema"
 import {
@@ -137,6 +138,13 @@ describe("core schema", () => {
 
     const back = roundTrip(doc)
     expect(back.toJSON()).toEqual(doc.toJSON())
+  })
+
+  it("accepts only whole image widths from 1 to 4096", () => {
+    expect(["1", "640", "4096"].map(imageWidthOf)).toEqual([1, 640, 4096])
+    expect(["0", "4097", "12345", "-5", "1.5", "1e3", " 640", "640px", "", null, undefined].map(imageWidthOf)).toEqual(
+      Array(11).fill(null)
+    )
   })
 })
 

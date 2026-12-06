@@ -11,6 +11,7 @@ import {
   duplicateDocument,
   ensureDailyNote,
   getDocumentDetails,
+  keptFolderInside,
   keyBetween,
   moveDocument,
   moveFolder,
@@ -98,7 +99,7 @@ type FolderChange = "rename" | "move" | "reorder" | "delete"
 
 // Renaming, moving or deleting a folder reaches everything under it. A folder an area,
 // activity or goal owns may be renamed here, as in the app, but it moves and goes with its
-// owner, so that stays in the app.
+// owner, so moving or deleting it, or a folder holding it, stays in the app.
 export const assertFolderChangeable = (notebook: NotebookScope, folderId: string, change: FolderChange) => {
   const folder = notebook.byId.get(folderId)
   if ((folder?.role ?? "plain") !== "plain") {
@@ -107,9 +108,17 @@ export const assertFolderChangeable = (notebook: NotebookScope, folderId: string
       "Tell the user to change it in the app."
     )
   }
-  if (folder?.ownerKey && (change === "move" || change === "delete")) {
+  const carriesFolders = change === "move" || change === "delete"
+  const verb = change === "move" ? "moved" : "deleted"
+  if (carriesFolders && folder?.ownerKey) {
     throw scopeForbidden(
-      `That folder belongs to an area, activity or goal, so it can't be ${change === "move" ? "moved" : "deleted"} from here.`,
+      `That folder belongs to an area, activity or goal, so it can't be ${verb} from here.`,
+      "Tell the user to do it in the app."
+    )
+  }
+  if (carriesFolders && keptFolderInside(folderId, notebook.folders)) {
+    throw scopeForbidden(
+      `That folder holds a folder an area, activity or goal owns, or one the app keeps, so it can't be ${verb} from here.`,
       "Tell the user to do it in the app."
     )
   }

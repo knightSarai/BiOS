@@ -16,17 +16,32 @@ export const mcpRequestDeadline = (request: Request, timeoutMs = MCP_REQUEST_TIM
 const isTimeout = (signal: AbortSignal) =>
   signal.reason instanceof DOMException && signal.reason.name === "TimeoutError"
 
-// A tool still running when the clock ran out is waited for, so its write may well have landed.
-const stoppedResponse = (signal: AbortSignal, toolWasRunning: boolean) => {
-  if (!isTimeout(signal)) return jsonRpcError(400, -32001, "The client closed the request.")
-  return jsonRpcError(
-    504,
-    -32001,
-    toolWasRunning
-      ? "The request took too long, but the tool call kept running and may have completed. Re-read what it changes before retrying."
-      : "The request took too long."
-  )
+type ToolOutcome = "none" | "completed" | "failed" | "unknown"
+
+const isErrorResult = (value: unknown) =>
+  typeof value === "object" && value !== null && "isError" in value && value.isError === true
+
+// Tools still running when the clock ran out are waited for, so their outcome is known by the
+// time the client hears back; only a call that threw outside its own error handling is unknown.
+const outcomeOf = (settled: readonly PromiseSettledResult<unknown>[]): ToolOutcome => {
+  if (settled.length === 0) return "none"
+  if (settled.some((each) => each.status === "rejected")) return "unknown"
+  return settled.some((each) => each.status === "fulfilled" && isErrorResult(each.value)) ? "failed" : "completed"
 }
+
+const TIMEOUT_MESSAGES: Record<ToolOutcome, string> = {
+  none: "The request took too long.",
+  completed:
+    "The request took too long to answer, but the tool call completed and anything it changed was saved. Don't repeat it; read back what it changed if you need the result.",
+  failed: "The request took too long, and the tool call failed. Call it again to see the error.",
+  unknown:
+    "The request took too long, but the tool call kept running and may have completed. Re-read what it changes before retrying.",
+}
+
+const stoppedResponse = (signal: AbortSignal, outcome: ToolOutcome) =>
+  isTimeout(signal)
+    ? jsonRpcError(504, -32001, TIMEOUT_MESSAGES[outcome])
+    : jsonRpcError(400, -32001, "The client closed the request.")
 
 export type McpRequestBody = { ok: true; body: unknown } | { ok: false; response: Response }
 
@@ -51,7 +66,7 @@ const readCapped = async (request: Request, maxBytes: number, signal: AbortSigna
       if (chunk.done) return { kind: "text", text: text + decoder.decode() }
       received += chunk.value.byteLength
       if (received > maxBytes) {
-        await reader.cancel()
+        void reader.cancel().catch(() => undefined)
         return { kind: "too-large" }
       }
       text += decoder.decode(chunk.value, { stream: true })
@@ -79,7 +94,7 @@ export const readMcpRequestBody = async (
   if (Number(request.headers.get("content-length")) > maxBytes) return { ok: false, response: tooLarge() }
   const read = await readCapped(request, maxBytes, signal)
   if (read.kind === "too-large") return { ok: false, response: tooLarge() }
-  if (read.kind === "stopped") return { ok: false, response: stoppedResponse(signal, false) }
+  if (read.kind === "stopped") return { ok: false, response: stoppedResponse(signal, "none") }
   let body: unknown
   try {
     body = JSON.parse(read.text)
@@ -105,7 +120,8 @@ export type McpHttpOptions = {
 // Stateless Streamable HTTP: a fresh server and transport per request, answered as plain
 // JSON, so nothing outlives the request's workspace lease. When the client goes away or the
 // deadline passes, the transport closes at once, but this only returns once every tool call
-// already running has settled, so the caller can release the lease straight after.
+// it started has settled, so the caller can release the lease straight after, and a timeout
+// can say how the call ended. Past the deadline nothing new is dispatched.
 export const handleMcpHttpRequest = async (
   request: Request,
   ctx: McpServerContext,
@@ -118,13 +134,8 @@ export const handleMcpHttpRequest = async (
     if (!read.ok) return read.response
     parsedBody = read.body
   }
-  const inFlight = new Set<Promise<unknown>>()
-  const server = createBiosMcpServer(ctx, {
-    track: (work) => {
-      inFlight.add(work)
-      void work.finally(() => inFlight.delete(work)).catch(() => undefined)
-    },
-  })
+  const started: Promise<unknown>[] = []
+  const server = createBiosMcpServer(ctx, { track: (work) => started.push(work) })
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
@@ -135,14 +146,18 @@ export const handleMcpHttpRequest = async (
     if (signal.aborted) onAbort()
     else signal.addEventListener("abort", onAbort, { once: true })
   })
+  let first: Response | "stopped"
+  let settled: PromiseSettledResult<unknown>[]
   try {
     await server.connect(transport)
-    const first = await Promise.race([transport.handleRequest(request, { parsedBody }), stopped])
-    return first === "stopped" ? stoppedResponse(signal, inFlight.size > 0) : first
+    first = signal.aborted
+      ? "stopped"
+      : await Promise.race([transport.handleRequest(request, { parsedBody }), stopped])
   } finally {
     if (onAbort) signal.removeEventListener("abort", onAbort)
     await transport.close()
     await server.close()
-    await Promise.allSettled([...inFlight])
+    settled = await Promise.allSettled(started)
   }
+  return first === "stopped" ? stoppedResponse(signal, outcomeOf(settled)) : first
 }

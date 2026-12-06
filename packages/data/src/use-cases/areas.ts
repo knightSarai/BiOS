@@ -11,6 +11,7 @@ import { ownerKeyOf } from "../domain/owners"
 import { keyBetween } from "../domain/sort-keys"
 import { subtreeFolderIds } from "../domain/tree"
 import type { AreaChanges, Repos } from "../repositories"
+import type { FolderRow } from "../schema/notebook"
 import { deletionKey, uuidV7 } from "../schema/helpers"
 import { moveAllToAreaInTx } from "./activities"
 import type { UseCaseContext } from "./context"
@@ -115,23 +116,49 @@ const isEmptyFolder = async (repos: Repos, folderId: string) => {
   return children.length === 0 && documents.length === 0
 }
 
+export type AreaFolderDisposition = "none" | "follows" | "stays"
+
+// The area's folder goes into the other area's folder only while it still follows the area;
+// once the user renamed or moved it, it stays where they put it.
+export const areaFolderDisposition = (
+  areaFolder: Pick<FolderRow, "followsOwner"> | null
+): AreaFolderDisposition => {
+  if (!areaFolder) return "none"
+  return areaFolder.followsOwner ? "follows" : "stays"
+}
+
 // Everything deleting the area reaches, by id, so a confirmation can be bound to exactly this set.
 export const areaDeletionImpact = async (ctx: UseCaseContext, input: { id: string }) => {
   const { repos } = ctx
   const ownerKey = ownerKeyOf({ kind: "area", id: input.id })
-  const [activities, areaFolder, attachments] = await Promise.all([
+  const [activities, areaFolder, attachments, folders] = await Promise.all([
     repos.activities.list({ areaId: input.id }),
     repos.folders.byOwner(ownerKey),
     repos.attachments.forOwner(ownerKey),
+    repos.folders.list(),
   ])
-  const folderIds = areaFolder ? subtreeFolderIds(areaFolder.id, await repos.folders.list()) : []
+  const folderIds = areaFolder ? subtreeFolderIds(areaFolder.id, folders) : []
   const documents = folderIds.length > 0 ? await repos.documents.inFolders(folderIds) : []
+  const activityOwners = new Set(activities.map((row) => ownerKeyOf({ kind: "activity", id: row.id })))
+  const followingActivityFolders = folders.filter(
+    (folder) => folder.followsOwner && folder.ownerKey !== null && activityOwners.has(folder.ownerKey)
+  )
+  const withActivities = new Set(
+    followingActivityFolders.flatMap((folder) => subtreeFolderIds(folder.id, folders))
+  )
+  const ownIds = new Set(documents.map((row) => row.id))
   const sorted = (ids: readonly string[]) => [...new Set(ids)].sort()
   return {
+    folderDisposition: areaFolderDisposition(areaFolder),
     activityIds: sorted(activities.map((row) => row.id)),
     folderIds: sorted(folderIds),
     documentIds: sorted(documents.map((row) => row.id)),
-    attachedDocumentIds: sorted(attachments.map((row) => row.documentId)),
+    documentsWithActivityIds: sorted(
+      documents.filter((row) => withActivities.has(row.folderId)).map((row) => row.id)
+    ),
+    attachedDocumentIds: sorted(
+      attachments.map((row) => row.documentId).filter((id) => !ownIds.has(id))
+    ),
   }
 }
 
@@ -179,7 +206,7 @@ export const deleteArea = (ctx: UseCaseContext, input: { id: string; intoAreaId:
         await repos.deletions.mark(deletionKey("folder", areaFolder.id), timestamp)
       } else {
         const releasedId = await repos.folders.release(areaFolder.id, timestamp)
-        if (releasedId !== null && areaFolder.followsOwner) {
+        if (releasedId !== null && areaFolderDisposition(areaFolder) === "follows") {
           await repos.folders.update(releasedId, {
             parentId: intoFolder.id,
             sortKey: keyBetween(await repos.folders.lastSortKey(intoFolder.id), null),

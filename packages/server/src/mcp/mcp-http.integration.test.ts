@@ -56,6 +56,11 @@ const at = (value: unknown, ...path: string[]): unknown => {
   return current
 }
 
+const str = (value: unknown) => {
+  if (typeof value !== "string") throw new Error(`Expected a string, got ${JSON.stringify(value)}`)
+  return value
+}
+
 const bodyOf = async (response: Response) => parseJson(await response.text())
 
 const telemetryLines = () =>
@@ -571,7 +576,7 @@ describe("/api/mcp deadlines and leases", () => {
     expect(activeLeases).toBe(0)
   })
 
-  it("waits for a tool past the deadline, then releases the lease once and says it may have landed", async () => {
+  it("waits for a tool past the deadline, then releases the lease once and says it completed", async () => {
     const { events, trackingRegistry, slowTelemetry } = tracked()
     const response = await post({ Authorization: `Bearer ${fullKey}` }, ENDPOINT, TOOL_CALL, {
       registry: trackingRegistry,
@@ -579,10 +584,34 @@ describe("/api/mcp deadlines and leases", () => {
       timeoutMs: 50,
     })
     expect(response.status).toBe(504)
-    const error = at(await bodyOf(response), "error", "message")
-    expect(error).toContain("may have completed")
-    expect(error).toContain("Re-read")
+    const error = str(at(await bodyOf(response), "error", "message"))
+    expect(error).toContain("the tool call completed")
+    expect(error).not.toContain("may have")
+    expect(error).not.toContain("Re-read")
     expect(events).toEqual(["acquire", "tool settled", "release"])
+    expect(activeLeases).toBe(0)
+  })
+
+  it("never dispatches a tool once the deadline passed while the lease was being taken", async () => {
+    const { events, trackingRegistry } = tracked()
+    const slowRegistry = {
+      acquire: async (id: string) => {
+        await settle(150)
+        return trackingRegistry.acquire(id)
+      },
+    }
+    const ran: string[] = []
+    const response = await post({ Authorization: `Bearer ${fullKey}` }, ENDPOINT, TOOL_CALL, {
+      registry: slowRegistry,
+      onTelemetry: (record) => {
+        ran.push(record.tool)
+      },
+      timeoutMs: 50,
+    })
+    expect(response.status).toBe(504)
+    expect(at(await bodyOf(response), "error", "message")).toBe("The request took too long.")
+    expect(ran).toEqual([])
+    expect(events).toEqual(["acquire", "release"])
     expect(activeLeases).toBe(0)
   })
 

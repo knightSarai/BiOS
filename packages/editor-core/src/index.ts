@@ -46,6 +46,7 @@ export {
   coreNodes,
   coreNodeSpecs,
   coreSchema,
+  imageWidthOf,
   SCHEMA_VERSION,
   type CoreMarkName,
   type CoreNodeName,

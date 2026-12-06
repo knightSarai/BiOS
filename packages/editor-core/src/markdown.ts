@@ -3,7 +3,7 @@ import { yXmlFragmentToProseMirrorRootNode } from "y-prosemirror"
 import type * as Y from "yjs"
 import { DOCUMENT_FRAGMENT } from "./document-content"
 import { isSafeHref } from "./links"
-import { coreMarks, coreNodes, coreSchema, SCHEMA_VERSION } from "./schema"
+import { coreMarks, coreNodes, coreSchema, imageWidthOf, SCHEMA_VERSION } from "./schema"
 import { isNewerSchemaVersion } from "./version-gate"
 
 type MentionTargetKind = "document" | "activity"
@@ -1314,14 +1314,6 @@ const asParagraphs = (blocks: readonly Node[]): Node[] =>
     block.forEach((child) => children.push(child))
     return asParagraphs(children)
   })
-
-const MAX_IMAGE_WIDTH = 4096
-
-const imageWidthOf = (value: string | undefined) => {
-  if (value === undefined || !/^\d{1,4}$/.test(value)) return null
-  const width = Number(value)
-  return width > 0 && width <= MAX_IMAGE_WIDTH ? width : null
-}
 
 // A quote holds only paragraphs. Blocks that are a thing of their own (images, files,
 // drawings, rules) can't be flattened into text, so they split the quote and sit between

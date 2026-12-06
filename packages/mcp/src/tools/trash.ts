@@ -313,16 +313,29 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
       const reach = await areaDeletionImpact(uc, { id: area.id })
       const activities = reach.activityIds.length
       const documents = reach.documentIds.length
+      const staying =
+        reach.folderDisposition === "stays" ? documents - reach.documentsWithActivityIds.length : 0
       const detached = reach.attachedDocumentIds.length
+      const consequences = [
+        `${count(activities, "activity", "activities")} and ${count(documents - staying, "document", "documents")} will move to ${into.name}`,
+        ...(staying > 0
+          ? [
+              `${area.name}'s folder was renamed or moved, so ${count(staying, "document", "documents")} in it ${staying === 1 ? "stays where it is" : "stay where they are"}`,
+            ]
+          : []),
+        `${count(detached, "attached note", "attached notes")} will lose the link to ${area.name}`,
+      ]
       return {
         what: area.name,
-        consequence: `${count(activities, "activity", "activities")} and ${count(documents, "document", "documents")} will move to ${into.name}; ${count(detached, "attached note", "attached notes")} will lose the link to ${area.name}.`,
+        consequence: `${consequences.join("; ")}.`,
         targetId: area.id,
         intoAreaId: into.id,
         impact: {
           activities,
           folders: reach.folderIds.length,
+          areaFolder: reach.folderDisposition,
           documents,
+          documentsStaying: staying,
           attachedDocuments: detached,
           into: into.name,
         },

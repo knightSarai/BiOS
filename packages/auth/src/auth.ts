@@ -18,9 +18,20 @@ const assertValidWorkspaceSlug = (slug: string | undefined) => {
   }
 }
 
+// MCP keys are minted and revoked server-side only; a session must not mint a bearer key that
+// outlives it.
+const apiKeyHttpPaths = [
+  "/api-key/create",
+  "/api-key/update",
+  "/api-key/list",
+  "/api-key/get",
+  "/api-key/delete",
+]
+
 export const buildAuthOptions = (database: DB) =>
   ({
     baseURL: getAppBaseUrl(),
+    disabledPaths: apiKeyHttpPaths,
     database: drizzleAdapter(database, {
       provider: "sqlite",
       usePlural: true,

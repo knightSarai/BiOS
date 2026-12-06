@@ -287,3 +287,61 @@ describe("listMcpApiKeys + revokeMcpApiKey", () => {
     expect(await verifyMcpApiKey(created.key, deps)).toBeNull()
   })
 })
+
+describe("API-key HTTP endpoints", () => {
+  const origin = "http://localhost:3000"
+
+  const signedIn = async () => {
+    const context = await setup()
+    const response = await context.deps.authInstance.handler(
+      new Request(`${origin}/api/auth/sign-in/email`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin },
+        body: JSON.stringify({ email: "knight@example.test", password: "correct-horse-battery" }),
+      })
+    )
+    expect(response.status).toBe(200)
+    const cookie = response.headers
+      .getSetCookie()
+      .map((each) => each.split(";")[0])
+      .join("; ")
+    const send = (method: "GET" | "POST", path: string, body?: unknown) =>
+      context.deps.authInstance.handler(
+        new Request(`${origin}${path}`, {
+          method,
+          headers: { "content-type": "application/json", origin, cookie },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        })
+      )
+    return { ...context, send }
+  }
+
+  it("refuses every api-key endpoint to a signed-in session, however the path is spelled", async () => {
+    const { deps, send, user, workspace } = await signedIn()
+    expect((await send("GET", "/api/auth/get-session")).status).toBe(200)
+    const scope = { workspaceId: workspace.id, permission: "write", areaIds: "all" } as const
+    const existing = await createMcpApiKey({ userId: user.id, name: "Existing", scope }, deps)
+
+    const calls: ["GET" | "POST", string, unknown?][] = [
+      ["POST", "/api/auth/api-key/create", { name: "Self-minted", metadata: scope }],
+      ["POST", "/api/auth/api-key/update", { keyId: existing.id, metadata: { ...scope, permission: "read" } }],
+      ["GET", "/api/auth/api-key/list"],
+      ["GET", `/api/auth/api-key/get?id=${existing.id}`],
+      ["POST", "/api/auth/api-key/delete", { keyId: existing.id }],
+      ["POST", "/api/auth/api-key/create/", { name: "Trailing slash", metadata: scope }],
+      ["POST", "/api/auth/API-KEY/CREATE", { name: "Upper case", metadata: scope }],
+      ["POST", "/api/auth/api-key/creat%65", { name: "Encoded", metadata: scope }],
+      ["POST", "/api/auth//api-key/create", { name: "Double slash", metadata: scope }],
+    ]
+    for (const [method, path, body] of calls) {
+      const response = await send(method, path, body)
+      expect(response.status, `${method} ${path}`).toBe(404)
+    }
+
+    expect(await listMcpApiKeys({ userId: user.id, workspaceId: workspace.id }, deps)).toEqual([
+      expect.objectContaining({ id: existing.id, name: "Existing", scope: expect.objectContaining({ permission: "write" }) }),
+    ])
+    expect(await verifyMcpApiKey(existing.key, deps)).not.toBeNull()
+    expect(await revokeMcpApiKey({ userId: user.id, workspaceId: workspace.id, keyId: existing.id }, deps)).toBe(true)
+  })
+})

@@ -1,5 +1,13 @@
 import { addSeconds, isCivilDate, now, parseUtc } from "@knight-os/core/datetime"
 import { BadRequestError, NotFoundError } from "@knight-os/core/errors"
+import { replaceTitleInDoc, stampSchemaVersion } from "@knight-os/editor-core"
+import * as Y from "yjs"
+import {
+  base64ToBytes,
+  decodeValidUpdateV2,
+  deriveContentFromUpdates,
+  rejectUnsafeLinks,
+} from "../content"
 import { activityKey } from "../domain/areas"
 import { byFieldName, parseFieldValues } from "../domain/fields"
 import { isOpenStatus, type ActivityStatus } from "../domain/status"
@@ -13,7 +21,7 @@ import type {
 import type { ActivityFieldRow } from "../schema/activity-types"
 import type { ContentOwner } from "../schema/content-updates"
 import { uuidV7 } from "../schema/helpers"
-import { contentHeadOf, seedOwnerContent } from "./content"
+import { appendOwnerContent, contentHeadOf, seedOwnerContent } from "./content"
 import { IdTakenError } from "./errors"
 import { resolveFieldsOfType } from "./type-field-support"
 
@@ -29,6 +37,8 @@ export type NewActivity = {
   dueDate?: string | null
   title: string
   notes?: string
+  // A whole body written before the activity existed, as a base64 Yjs V2 update.
+  content?: string
   status: ActivityStatus
   origin?: ActivityOrigin | null
   timer?: TimerConfig | null
@@ -97,8 +107,44 @@ export const descendantsOf = async (repos: Repos, id: string) => {
   return [...found.values()]
 }
 
+// One drafted body can seed several activities (a series' steps), so each copy carries its
+// own activity's title rather than whatever the draft's title paragraph held.
+const draftedContentUpdate = (content: string, title: string) => {
+  const bytes = base64ToBytes(content)
+  rejectUnsafeLinks(decodeValidUpdateV2(bytes))
+  const ydoc = new Y.Doc()
+  try {
+    Y.applyUpdateV2(ydoc, bytes)
+    replaceTitleInDoc(ydoc, title)
+    stampSchemaVersion(ydoc)
+    return Y.encodeStateAsUpdateV2(ydoc)
+  } finally {
+    ydoc.destroy()
+  }
+}
+
+const seedDraftedContent = async (
+  repos: Repos,
+  owner: ContentOwner,
+  content: string,
+  title: string
+) => {
+  const update = draftedContentUpdate(content, title)
+  await appendOwnerContent(repos, owner, update)
+  const { derived } = deriveContentFromUpdates([update])
+  if (derived === null) return
+  const sourceKey = `activity:${owner.id}` as const
+  await repos.mentions.replaceForSource(sourceKey, derived.mentions)
+  await repos.fileRefs.replaceForSource(sourceKey, derived.fileRefs)
+  if (derived.fileRefs.length > 0) {
+    await repos.files.clearOrphanedAt(derived.fileRefs.map((ref) => ref.fileId))
+  }
+}
+
 export const seedContent: WriteContent = (repos, owner, activity) =>
-  seedOwnerContent(repos, owner, activity.title, activity.notes)
+  activity.content === undefined
+    ? seedOwnerContent(repos, owner, activity.title, activity.notes)
+    : seedDraftedContent(repos, owner, activity.content, activity.title)
 
 export const insertActivities = async (
   repos: Repos,

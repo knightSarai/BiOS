@@ -15,8 +15,15 @@ import { turnInto } from "../commands"
 import { blockIcons } from "./block-icons"
 import { shortcutKeys } from "./shortcut-keys"
 
+const insertOnlyKinds = new Set<BlockKind>([
+  "horizontal_rule",
+  "drawing",
+  "image",
+  "file",
+])
+
 const convertibleBlocks = blockCatalog.filter(
-  (item) => item.kind !== "horizontal_rule" && item.kind !== "drawing"
+  (item) => !insertOnlyKinds.has(item.kind)
 )
 
 type TurnIntoItemsProps = {

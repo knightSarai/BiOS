@@ -46,6 +46,7 @@ const holderShape = {
   dueDate: z.string().nullable().optional(),
   title: z.string(),
   notes: z.string().optional(),
+  content: z.string().optional(),
   status: activityStatusSchema,
   origin: activityOriginSchema.nullable().optional(),
   timer: timerConfigSchema.nullable().optional(),

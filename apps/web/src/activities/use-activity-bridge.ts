@@ -2,7 +2,10 @@ import { useMemo } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import { useRouter } from "@tanstack/react-router"
 import { dataClient } from "@/trpc/data-client"
-import { createActivityBridge } from "./create-activity-bridge"
+import {
+  createActivityBridge,
+  createDraftActivityBridge,
+} from "./create-activity-bridge"
 
 type BridgeWorkspace = {
   name: string
@@ -60,4 +63,26 @@ const useActivityBridge = (
   )
 }
 
-export { useActivityBridge }
+const useDraftActivityBridge = (workspace: { slug: string }) => {
+  const queryClient = useQueryClient()
+  const router = useRouter()
+  const { slug } = workspace
+
+  // The editor mounts once per bridge, so a new bridge each render would remount it.
+  return useMemo(
+    () =>
+      createDraftActivityBridge({
+        queryClient,
+        workspace: slug,
+        open: (activityId) => {
+          void router.navigate({
+            to: "/$workspace/activities/$activityId",
+            params: { workspace: slug, activityId },
+          })
+        },
+      }),
+    [queryClient, router, slug]
+  )
+}
+
+export { useActivityBridge, useDraftActivityBridge }

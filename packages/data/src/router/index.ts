@@ -6,6 +6,7 @@ import { activityTypesRouter } from "./activity-types"
 import { areasRouter } from "./areas"
 import { contentRouter } from "./content"
 import { documentsRouter } from "./documents"
+import { filesRouter } from "./files"
 import { foldersRouter } from "./folders"
 import { goalsRouter } from "./goals"
 import { createCallerFactory, createDataRouter } from "./init"
@@ -21,6 +22,7 @@ export const dataRouter = createDataRouter({
   areas: areasRouter,
   content: contentRouter,
   documents: documentsRouter,
+  files: filesRouter,
   folders: foldersRouter,
   goals: goalsRouter,
   notebook: notebookRouter,

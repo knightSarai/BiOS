@@ -1,0 +1,107 @@
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { parseUtc } from "@knight-os/core/datetime"
+import {
+  canAccessFile,
+  FilesSigningSecretMissingError,
+  resolveFilesSigningSecret,
+  signMediaToken,
+  verifyMediaToken,
+} from "./media-token"
+
+const SECRET = "media-token-test-secret"
+const START = parseUtc("2026-12-06T10:00:00.000Z")
+
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+const freezeAt = (instant: string) => {
+  vi.useFakeTimers({ toFake: ["Date"] })
+  vi.setSystemTime(instant)
+}
+
+describe("media tokens", () => {
+  it("round-trips a workspace token with a 30-minute default lifetime", () => {
+    freezeAt(START)
+    const { token, expiresAt } = signMediaToken({ sub: "user-1", ws: ["ws-a", "ws-b"] }, SECRET)
+
+    expect(token).toMatch(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/)
+    expect(expiresAt).toBe("2026-12-06T10:30:00.000Z")
+    expect(verifyMediaToken(token, SECRET)).toEqual({
+      sub: "user-1",
+      ws: ["ws-a", "ws-b"],
+      iat: 1796551200,
+      exp: 1796553000,
+    })
+  })
+
+  it("rejects an expired token", () => {
+    freezeAt(START)
+    const { token } = signMediaToken({ sub: "user-1", ws: ["ws-a"], ttlSeconds: 60 }, SECRET)
+
+    vi.setSystemTime("2026-12-06T10:00:59.000Z")
+    expect(verifyMediaToken(token, SECRET)).not.toBeNull()
+    vi.setSystemTime("2026-12-06T10:01:00.000Z")
+    expect(verifyMediaToken(token, SECRET)).toBeNull()
+  })
+
+  it("rejects a tampered payload or signature", () => {
+    const { token } = signMediaToken({ sub: "user-1", ws: ["ws-a"] }, SECRET)
+    const [payload, signature] = token.split(".") as [string, string]
+    const widened = Buffer.from(
+      JSON.stringify({ ...JSON.parse(Buffer.from(payload, "base64url").toString()), ws: ["ws-a", "ws-z"] })
+    ).toString("base64url")
+
+    expect(verifyMediaToken(`${widened}.${signature}`, SECRET)).toBeNull()
+    const flipped = `${signature[0] === "A" ? "B" : "A"}${signature.slice(1)}`
+    expect(verifyMediaToken(`${payload}.${flipped}`, SECRET)).toBeNull()
+    expect(verifyMediaToken(`${payload}`, SECRET)).toBeNull()
+    expect(verifyMediaToken("", SECRET)).toBeNull()
+  })
+
+  it("rejects a token signed with another secret", () => {
+    const { token } = signMediaToken({ sub: "user-1", ws: ["ws-a"] }, SECRET)
+    expect(verifyMediaToken(token, "another-secret")).toBeNull()
+  })
+
+  it("scopes a workspace token to its workspaces", () => {
+    const { token } = signMediaToken({ sub: "user-1", ws: ["ws-a"] }, SECRET)
+    const payload = verifyMediaToken(token, SECRET)!
+
+    expect(canAccessFile(payload, "ws-a", "file-1")).toBe(true)
+    expect(canAccessFile(payload, "ws-a", "file-2")).toBe(true)
+    expect(canAccessFile(payload, "ws-b", "file-1")).toBe(false)
+  })
+
+  it("scopes a single-file token to one file", () => {
+    const { token } = signMediaToken({ sub: "user-1", ws: ["ws-a"], fileId: "file-1" }, SECRET)
+    const payload = verifyMediaToken(token, SECRET)!
+
+    expect(payload.fileId).toBe("file-1")
+    expect(canAccessFile(payload, "ws-a", "file-1")).toBe(true)
+    expect(canAccessFile(payload, "ws-a", "file-2")).toBe(false)
+    expect(canAccessFile(payload, "ws-b", "file-1")).toBe(false)
+  })
+})
+
+describe("resolveFilesSigningSecret", () => {
+  it("prefers FILES_SIGNING_SECRET", () => {
+    expect(
+      resolveFilesSigningSecret({ FILES_SIGNING_SECRET: "explicit", BETTER_AUTH_SECRET: "auth" })
+    ).toBe("explicit")
+  })
+
+  it("derives a distinct key from BETTER_AUTH_SECRET", () => {
+    const derived = resolveFilesSigningSecret({ BETTER_AUTH_SECRET: "auth" })
+    expect(derived).toMatch(/^[0-9a-f]{64}$/)
+    expect(derived).not.toBe("auth")
+    expect(resolveFilesSigningSecret({ BETTER_AUTH_SECRET: "auth" })).toBe(derived)
+  })
+
+  it("throws in production without any secret and falls back in development", () => {
+    expect(() => resolveFilesSigningSecret({ NODE_ENV: "production" })).toThrow(
+      FilesSigningSecretMissingError
+    )
+    expect(resolveFilesSigningSecret({ NODE_ENV: "development" })).toEqual(expect.any(String))
+  })
+})

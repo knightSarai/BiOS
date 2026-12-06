@@ -14,6 +14,7 @@ import {
   mergeUpdatesV2,
   rejectUnsafeLinks,
 } from "../content"
+import { fileRefId, type FileRefSourceKey } from "../domain/files"
 import type { Repos } from "../repositories"
 import type { ContentOwner } from "../schema/content-updates"
 import { uuidV7 } from "../schema/helpers"
@@ -33,6 +34,15 @@ const headOf = contentHeadOf
 const titleChange = (stored: string, derived: EditorContent) =>
   derived.title !== "" && derived.title !== stored ? { title: derived.title } : {}
 
+// A file block that comes back (typing it again, Undo) makes its file live again before GC purges it.
+const replaceFileRefs = async (repos: Repos, sourceKey: FileRefSourceKey, derived: EditorContent) => {
+  const changed = await repos.fileRefs.replaceForSource(sourceKey, derived.fileRefs)
+  if (derived.fileRefs.length > 0) {
+    await repos.files.clearOrphanedAt(derived.fileRefs.map((ref) => ref.fileId))
+  }
+  return changed
+}
+
 const writeBackActivity = async (
   repos: Repos,
   id: string,
@@ -44,11 +54,12 @@ const writeBackActivity = async (
   if (!activity) return false
   const change = titleChange(activity.title, derived)
   const mentionsChanged = await repos.mentions.replaceForSource(`activity:${id}`, derived.mentions)
+  const fileRefsChanged = await replaceFileRefs(repos, `activity:${id}`, derived)
   if (change.title !== undefined || activity.derivedFrom !== head || updatedAt !== undefined) {
     await repos.activities.updateDerived(id, { ...change, derivedFrom: head, updatedAt })
   }
   if (change.title !== undefined) await syncEntityFolderInTx(repos, { kind: "activity", id })
-  return change.title !== undefined || mentionsChanged
+  return change.title !== undefined || mentionsChanged || fileRefsChanged
 }
 
 // A document may be untitled, so an empty title in the body is stored as it is.
@@ -64,6 +75,7 @@ const writeBackDocument = async (
   const titleChanged = derived.title !== document.title
   const excerptChanged = derived.excerpt !== document.excerpt
   const mentionsChanged = await repos.mentions.replaceForSource(`document:${id}`, derived.mentions)
+  const fileRefsChanged = await replaceFileRefs(repos, `document:${id}`, derived)
   if (titleChanged || excerptChanged || document.derivedFrom !== head || updatedAt !== undefined) {
     await repos.documents.updateDerived(id, {
       title: derived.title,
@@ -72,7 +84,7 @@ const writeBackDocument = async (
       updatedAt,
     })
   }
-  return titleChanged || excerptChanged || mentionsChanged
+  return titleChanged || excerptChanged || mentionsChanged || fileRefsChanged
 }
 
 const writeBackDerived = (
@@ -231,5 +243,17 @@ export const copyMentions = async (
         ? []
         : [{ id: mentionId(to, targetKey), sourceKey: to, targetKey, blockId: row.blockId }]
     })
+  )
+}
+
+export const copyFileRefs = async (repos: Repos, from: FileRefSourceKey, to: FileRefSourceKey) => {
+  const rows = await repos.fileRefs.listForSource(from)
+  return repos.fileRefs.insertMany(
+    rows.map((row) => ({
+      id: fileRefId(to, row.fileId),
+      sourceKey: to,
+      fileId: row.fileId,
+      blockId: row.blockId,
+    }))
   )
 }

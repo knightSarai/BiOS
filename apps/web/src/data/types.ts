@@ -24,6 +24,9 @@ type DocumentSummary = EntityDocuments["inFolder"][number]
 type DocumentDetails = DataOutputs["notebook"]["documentDetails"]
 type OwnerSummary = DataOutputs["notebook"]["owners"][number]
 
+type FileDetail = NonNullable<DataOutputs["files"]["get"]>
+type OwnerFiles = DataOutputs["files"]["forOwner"]
+
 export type {
   ActivitySummary,
   CreatedActivity,
@@ -33,11 +36,13 @@ export type {
   DocumentMove,
   DocumentSummary,
   EntityDocuments,
+  FileDetail,
   FolderMove,
   LoggedSession,
   LoggedSpan,
   NewActivity,
   NotebookTree,
+  OwnerFiles,
   OwnerSummary,
   RoutineSession,
   RoutineState,

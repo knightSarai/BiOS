@@ -1,3 +1,4 @@
+import { fileOwnerKeyOf } from "@knight-os/data/domain"
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { createFileRoute, notFound } from "@tanstack/react-router"
 import { useSetAtom } from "jotai"
@@ -10,7 +11,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { goalProgress } from "@/goals/progress"
 import { activityListQuery, areasQuery } from "@/data/activity-queries"
 import { goalQuery } from "@/data/goal-queries"
+import { ownerFilesQuery } from "@/data/file-queries"
 import { entityDocumentsQuery } from "@/data/notebook-queries"
+import { EntityFilesPanel } from "@/files/components/EntityFilesPanel"
 import { OwnerDocuments } from "@/notebook/components/OwnerDocuments"
 import type { Owner } from "@/notebook/owners"
 import { Page } from "@layout/content/Page"
@@ -23,7 +26,14 @@ import { GoalCrumb } from "./-components/GoalCrumb"
 import { GoalHeading } from "./-components/GoalHeading"
 import { GoalProperties } from "./-components/GoalProperties"
 
-type GoalSearch = { tab?: "documents" }
+type GoalSearch = { tab?: "documents" | "files" }
+
+const searchForTab = (tab: unknown): GoalSearch =>
+  tab === "documents"
+    ? { tab: "documents" }
+    : tab === "files"
+      ? { tab: "files" }
+      : {}
 
 export const Route = createFileRoute(
   "/_authenticated/$workspace/_app/goals/$goalId"
@@ -31,7 +41,7 @@ export const Route = createFileRoute(
   ssr: false,
   staticData: { crumb: { label: "Goal", Title: GoalCrumb } },
   validateSearch: (search: Record<string, unknown>): GoalSearch =>
-    search.tab === "documents" ? { tab: "documents" } : {},
+    searchForTab(search.tab),
   loader: async ({ context, params }) => {
     const query = goalQuery(context.workspace.slug, params.goalId)
     const [goal] = await Promise.all([
@@ -68,6 +78,12 @@ function GoalPage() {
   const { data: documents } = useQuery(
     entityDocumentsQuery(workspace.slug, owner)
   )
+  const { data: files } = useQuery(
+    ownerFilesQuery(
+      workspace.slug,
+      fileOwnerKeyOf({ kind: "goal", id: goalId })
+    )
+  )
   const openNewActivity = useSetAtom(openNewActivityAtom)
   if (!goal) return <GoalNotFound />
   const timezone = workspace.settings.timezone
@@ -103,7 +119,7 @@ function GoalPage() {
               value={tab}
               onValueChange={(next) =>
                 void navigate({
-                  search: next === "documents" ? { tab: "documents" } : {},
+                  search: searchForTab(next),
                   replace: true,
                 })
               }
@@ -124,6 +140,9 @@ function GoalPage() {
                     className={tabTriggerClassName}
                   >
                     Documents <span>{documents ? documentCount : ""}</span>
+                  </TabsTrigger>
+                  <TabsTrigger value="files" className={tabTriggerClassName}>
+                    Files <span>{files ? files.length : ""}</span>
                   </TabsTrigger>
                 </TabsList>
                 <Button onClick={newActivity} className="mb-1.5 max-md:hidden">
@@ -161,6 +180,13 @@ function GoalPage() {
                     slug: workspace.slug,
                     timezone,
                   }}
+                />
+              </TabsContent>
+              <TabsContent value="files" className="pt-3 text-sm">
+                <EntityFilesPanel
+                  variant="full"
+                  owner={{ kind: "goal", id: goalId }}
+                  workspace={{ id: workspace.id, slug: workspace.slug }}
                 />
               </TabsContent>
             </Tabs>

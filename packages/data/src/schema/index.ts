@@ -40,6 +40,17 @@ export {
   type NewContentUpdateRow,
 } from "./content-updates"
 export { deletions } from "./deletions"
+export {
+  fileLinks,
+  fileRefs,
+  files,
+  type FileLinkRow,
+  type FileRefRow,
+  type FileRow,
+  type NewFileLinkRow,
+  type NewFileRefRow,
+  type NewFileRow,
+} from "./files"
 export { goals, type GoalRow, type NewGoalRow } from "./goals"
 export {
   AREAS_FOLDER_ID,

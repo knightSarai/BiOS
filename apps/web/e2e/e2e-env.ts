@@ -21,6 +21,10 @@ const serverEnv = {
   AUTH_DATABASE_PATH: join(dataDir, "auth.db"),
   APP_DATABASE_PATH: join(dataDir, "app.db"),
   WORKSPACE_DATABASES_DIR: join(dataDir, "workspaces"),
+  // Uploads land in the run's temp folder and use the local store, never a real bucket or CDN host.
+  BLOBS_DIR: join(dataDir, "blobs"),
+  S3_BUCKET: "",
+  FILES_BASE_URL: "",
   BETTER_AUTH_URL: baseURL,
   BETTER_AUTH_SECRET: "e2e-only-secret-at-least-32-characters",
   LOG_LEVEL: "warn",

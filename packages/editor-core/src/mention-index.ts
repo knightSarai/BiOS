@@ -12,11 +12,19 @@ type ContentMention = {
   blockId: string | null
 }
 
+type ContentFileRef = {
+  fileId: string
+  blockId: string | null
+}
+
 type EditorContent = {
   title: string
   excerpt: string
   mentions: ContentMention[]
+  fileRefs: ContentFileRef[]
 }
+
+const FILE_NODE_NAMES = new Set(["image", "file"])
 
 const EXCERPT_LENGTH = 160
 
@@ -54,10 +62,27 @@ const mentionsOf = (doc: Node) => {
   return mentions
 }
 
+const fileRefsOf = (doc: Node) => {
+  const fileRefs: ContentFileRef[] = []
+  doc.descendants((node) => {
+    if (!FILE_NODE_NAMES.has(node.type.name)) return true
+    const fileId = node.attrs.fileId as string | null | undefined
+    if (fileId) {
+      fileRefs.push({
+        fileId,
+        blockId: (node.attrs.id as string | null | undefined) ?? null,
+      })
+    }
+    return false
+  })
+  return fileRefs
+}
+
 const contentOf = (doc: Node): EditorContent => ({
   title: titleOf(doc),
   excerpt: excerptOf(doc),
   mentions: mentionsOf(doc),
+  fileRefs: fileRefsOf(doc),
 })
 
 // A host behind the document's schema would drop the nodes it cannot read.
@@ -67,9 +92,9 @@ const deriveContentFromYDoc = (
 ): EditorContent | null => {
   if (isNewerSchemaVersion(ydoc, supportedVersion)) return null
   const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
-  if (fragment.length === 0) return { title: "", excerpt: "", mentions: [] }
+  if (fragment.length === 0) return { title: "", excerpt: "", mentions: [], fileRefs: [] }
   return contentOf(yXmlFragmentToProseMirrorRootNode(fragment, coreSchema))
 }
 
-export { contentOf, deriveContentFromYDoc, excerptOf, mentionsOf }
-export type { ContentMention, EditorContent, MentionKey }
+export { contentOf, deriveContentFromYDoc, excerptOf, fileRefsOf, mentionsOf }
+export type { ContentFileRef, ContentMention, EditorContent, MentionKey }

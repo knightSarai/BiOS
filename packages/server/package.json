@@ -18,6 +18,7 @@
     "./data-access": "./src/data-access/index.ts",
     "./db": "./src/db/index.ts",
     "./db/schema": "./src/db/schema.ts",
+    "./db/workspace-registry": "./src/db/workspace-registry.ts",
     "./services": "./src/services/index.ts",
     "./trpc": "./src/trpc/index.ts",
     "./use-cases": "./src/use-cases/index.ts"
@@ -42,6 +43,8 @@
     "vitest": "catalog:"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "catalog:",
+    "@aws-sdk/s3-request-presigner": "catalog:",
     "@knight-os/auth": "workspace:*",
     "@knight-os/core": "workspace:*",
     "@knight-os/data": "workspace:*",

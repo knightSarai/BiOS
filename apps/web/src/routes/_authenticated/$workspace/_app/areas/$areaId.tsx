@@ -1,3 +1,4 @@
+import { fileOwnerKeyOf } from "@knight-os/data/domain"
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { createFileRoute, notFound } from "@tanstack/react-router"
 import { useSetAtom } from "jotai"
@@ -8,7 +9,9 @@ import { NotFound } from "@/components/common/NotFound"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { activityListQuery, areasQuery } from "@/data/activity-queries"
+import { ownerFilesQuery } from "@/data/file-queries"
 import { entityDocumentsQuery } from "@/data/notebook-queries"
+import { EntityFilesPanel } from "@/files/components/EntityFilesPanel"
 import { OwnerDocuments } from "@/notebook/components/OwnerDocuments"
 import { Page } from "@layout/content/Page"
 import {
@@ -17,7 +20,14 @@ import {
 } from "../activities/-components/ActivityList"
 import { AreaCrumb } from "./-components/AreaCrumb"
 
-type AreaSearch = { tab?: "documents" }
+type AreaSearch = { tab?: "documents" | "files" }
+
+const searchForTab = (tab: unknown): AreaSearch =>
+  tab === "documents"
+    ? { tab: "documents" }
+    : tab === "files"
+      ? { tab: "files" }
+      : {}
 
 export const Route = createFileRoute(
   "/_authenticated/$workspace/_app/areas/$areaId"
@@ -25,7 +35,7 @@ export const Route = createFileRoute(
   ssr: false,
   staticData: { crumb: { label: "Area", Title: AreaCrumb } },
   validateSearch: (search: Record<string, unknown>): AreaSearch =>
-    search.tab === "documents" ? { tab: "documents" } : {},
+    searchForTab(search.tab),
   loader: async ({ context, params }) => {
     const [areas] = await Promise.all([
       context.queryClient.ensureQueryData(areasQuery(context.workspace)),
@@ -55,6 +65,12 @@ function AreaPage() {
   const { data: documents } = useQuery(
     entityDocumentsQuery(workspace.slug, { kind: "area", id: areaId })
   )
+  const { data: files } = useQuery(
+    ownerFilesQuery(
+      workspace.slug,
+      fileOwnerKeyOf({ kind: "area", id: areaId })
+    )
+  )
   const openNewActivity = useSetAtom(openNewActivityAtom)
   const area = areas.find((candidate) => candidate.id === areaId)
   if (!area) return <AreaNotFound />
@@ -70,7 +86,7 @@ function AreaPage() {
         value={tab}
         onValueChange={(next) =>
           void navigate({
-            search: next === "documents" ? { tab: "documents" } : {},
+            search: searchForTab(next),
             replace: true,
           })
         }
@@ -83,6 +99,9 @@ function AreaPage() {
             </TabsTrigger>
             <TabsTrigger value="documents" className={tabTriggerClassName}>
               Documents <span>{documents ? documentCount : ""}</span>
+            </TabsTrigger>
+            <TabsTrigger value="files" className={tabTriggerClassName}>
+              Files <span>{files ? files.length : ""}</span>
             </TabsTrigger>
           </TabsList>
           <Button onClick={newActivity} className="mb-1.5 max-md:hidden">
@@ -123,6 +142,13 @@ function AreaPage() {
                     slug: workspace.slug,
                     timezone,
                   }}
+                />
+              </TabsContent>
+              <TabsContent value="files" className="pt-3 text-sm">
+                <EntityFilesPanel
+                  variant="full"
+                  owner={{ kind: "area", id: areaId }}
+                  workspace={{ id: workspace.id, slug: workspace.slug }}
                 />
               </TabsContent>
             </Page.Content>

@@ -60,6 +60,27 @@ const coreNodeSpecs = {
       snapshot: { default: null as string | null },
     },
   },
+  image: {
+    group: "block",
+    atom: true,
+    selectable: true,
+    attrs: {
+      ...blockId,
+      fileId: { default: null as string | null },
+      caption: { default: "" },
+      displayWidth: { default: null as number | null },
+    },
+  },
+  file: {
+    group: "block",
+    atom: true,
+    selectable: true,
+    attrs: {
+      ...blockId,
+      fileId: { default: null as string | null },
+      caption: { default: "" },
+    },
+  },
   bullet_list: {
     group: "block",
     content: "list_item+",

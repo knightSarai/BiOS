@@ -6,22 +6,21 @@ import { useStore } from "jotai"
 import { toast } from "sonner"
 import type { ContentOwner } from "@knight-os/data/schema"
 import { invalidateDerived } from "@/data/content"
-import { DrawingEditorDialog } from "@/drawing/components/DrawingEditorDialog"
-import { createDrawingEditor } from "@/drawing/drawing-editor"
+import { useFileBridge } from "@/files/use-file-bridge"
 import type { ActivityBridge } from "../activity-bridge"
 import type { MentionBridge } from "../mention-bridge"
-import { activeLinkHref, isInTitle } from "../commands"
 import { mountEditor, type EditorHeight } from "../mount-editor"
 import { DocumentOutline } from "./DocumentOutline"
 import { createEditorAtoms } from "./editor-atoms"
-import { MentionMenu } from "./MentionMenu"
-import { createMentionHoverAtom, MentionPreview } from "./MentionPreview"
+import { editorCallbacks } from "./editor-callbacks"
+import { EditorSurface } from "./EditorSurface"
+import { createMentionHoverAtom } from "./MentionPreview"
 import { MobileEditorBar } from "./MobileEditorBar"
 import { SelectionToolbar } from "./SelectionToolbar"
-import { SlashMenu } from "./SlashMenu"
 
 type DocumentEditorProps = {
   workspace: string
+  workspaceId: string
   owner: ContentOwner
   focusBlockId?: string
   blockLink: (blockId: string) => string
@@ -36,6 +35,7 @@ const NEWER_VERSION_MESSAGE =
 
 function DocumentEditor({
   workspace,
+  workspaceId,
   owner,
   focusBlockId,
   blockLink,
@@ -46,12 +46,14 @@ function DocumentEditor({
 }: DocumentEditorProps) {
   const store = useStore()
   const queryClient = useQueryClient()
+  const files = useFileBridge({ slug: workspace, id: workspaceId })
   const slashMenuId = useId()
   const coarsePointer = useMediaQuery("(pointer: coarse)", { noSsr: true })
   // The atoms hold this editor's UI state, so each instance needs its own set.
   const atoms = useMemo(() => createEditorAtoms(), [])
   const mentionHoverAtom = useMemo(() => createMentionHoverAtom(), [])
   const mentionMenuId = useId()
+  const callbacks = editorCallbacks(store, atoms)
   const hasTitleAccessory = titleAccessory !== undefined
   // ProseMirror keeps the widget only while it is handed the same DOM node.
   const titleAccessoryElement = useMemo(
@@ -65,6 +67,8 @@ function DocumentEditor({
   const mountRef = useCallback(
     (element: HTMLDivElement | null) => {
       if (!element) return
+      const { closeDrawing, onOpenDrawing, onRequestLink, onState } =
+        editorCallbacks(store, atoms)
       const unmount = mountEditor({
         element,
         workspace,
@@ -79,36 +83,20 @@ function DocumentEditor({
           }),
         // An open drawing is bound to the live doc, which the preview no longer edits.
         onNewerVersion: () => {
-          store.get(atoms.drawingEditor)?.destroy()
-          store.set(atoms.drawingEditor, null)
-          store.set(atoms.drawingOpen, false)
+          closeDrawing()
           toast.warning(NEWER_VERSION_MESSAGE, { id: NEWER_VERSION_MESSAGE })
         },
         activities,
         mentions,
+        files,
         height,
         onError: (message) => toast.error(message),
-        onOpenDrawing: (drawingId, ydoc) => {
-          store.get(atoms.drawingEditor)?.destroy()
-          store.set(
-            atoms.drawingEditor,
-            createDrawingEditor(ydoc, drawingId, store, atoms.drawingStyle)
-          )
-          store.set(atoms.drawingOpen, true)
-        },
-        onState: (snapshot) => store.set(atoms.snapshot, snapshot),
-        onRequestLink: () => {
-          const snapshot = store.get(atoms.snapshot)
-          if (!snapshot || isInTitle(snapshot.state)) return
-          const href = activeLinkHref(snapshot.state)
-          if (snapshot.state.selection.empty && href === null) return
-          store.set(atoms.linkDraft, href ?? "")
-        },
+        onOpenDrawing,
+        onState,
+        onRequestLink,
       })
       return () => {
-        store.get(atoms.drawingEditor)?.destroy()
-        store.set(atoms.drawingEditor, null)
-        store.set(atoms.drawingOpen, false)
+        closeDrawing()
         unmount()
       }
     },
@@ -122,74 +110,41 @@ function DocumentEditor({
       queryClient,
       activities,
       mentions,
+      files,
       height,
       store,
       atoms,
     ]
   )
 
-  // The editor stays mounted until the dialog's exit animation finishes.
-  const releaseDrawing = () => {
-    store.get(atoms.drawingEditor)?.destroy()
-    store.set(atoms.drawingEditor, null)
-    store.get(atoms.snapshot)?.view.focus()
-  }
-
   return (
     <>
       {/* Outside the relative wrapper so it positions against Page.Layout and sits at the pane's left edge. */}
       <DocumentOutline atoms={atoms} />
-      <div
-        className="relative"
-        onMouseLeave={() => store.set(mentionHoverAtom, null)}
-        onMouseOver={(event) => {
-          const chip =
-            event.target instanceof Element
-              ? event.target.closest("[data-mention-id]")
-              : null
-          const current = store.get(mentionHoverAtom)
-          if (chip instanceof HTMLElement && chip.dataset.mentionId) {
-            if (current?.anchor !== chip) {
-              store.set(mentionHoverAtom, {
-                documentId: chip.dataset.mentionId,
-                anchor: chip,
-              })
-            }
-          } else if (current) {
-            store.set(mentionHoverAtom, null)
-          }
-        }}
+      <EditorSurface
+        atoms={atoms}
+        mentionHoverAtom={mentionHoverAtom}
+        slashMenuId={slashMenuId}
+        mentionMenuId={mentionMenuId}
+        mentions={mentions}
+        onDrawingClosed={callbacks.releaseDrawing}
+        toolbar={
+          coarsePointer ? (
+            <MobileEditorBar
+              atoms={atoms}
+              blockLink={blockLink}
+              activities={activities}
+            />
+          ) : (
+            <SelectionToolbar atoms={atoms} activities={activities} />
+          )
+        }
       >
         <div ref={mountRef} />
         {titleAccessoryElement
           ? createPortal(titleAccessory, titleAccessoryElement)
           : null}
-        <SlashMenu atoms={atoms} menuId={slashMenuId} />
-        {mentions ? (
-          <>
-            <MentionMenu
-              atoms={atoms}
-              bridge={mentions}
-              menuId={mentionMenuId}
-            />
-            <MentionPreview hoverAtom={mentionHoverAtom} bridge={mentions} />
-          </>
-        ) : null}
-        <DrawingEditorDialog
-          editorAtom={atoms.drawingEditor}
-          openAtom={atoms.drawingOpen}
-          onClosed={releaseDrawing}
-        />
-        {coarsePointer ? (
-          <MobileEditorBar
-            atoms={atoms}
-            blockLink={blockLink}
-            activities={activities}
-          />
-        ) : (
-          <SelectionToolbar atoms={atoms} activities={activities} />
-        )}
-      </div>
+      </EditorSurface>
     </>
   )
 }

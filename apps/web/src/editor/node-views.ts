@@ -14,6 +14,8 @@ import type { MentionBridge, MentionSummary } from "./mention-bridge"
 import { toggleCollapsibleAt, toggleTaskAt } from "./commands"
 import type { DiagramPreviews } from "./diagram-previews"
 import { DrawingView, type DrawingPreviews } from "./drawing-view"
+import type { FileBridge } from "./file-bridge"
+import { FileBlockView, ImageBlockView } from "./file-views"
 import { MermaidView } from "./mermaid-view"
 
 const svgNamespace = "http://www.w3.org/2000/svg"
@@ -380,7 +382,8 @@ const createNodeViews = (
     diagramPreviews: DiagramPreviews
     drawingPreviews: DrawingPreviews
   },
-  mentions: MentionBridge | undefined
+  mentions: MentionBridge | undefined,
+  files: FileBridge | undefined
 ) => ({
   task_item: (node: Node, view: EditorView, getPos: GetPos) =>
     new TaskItemView(node, view, getPos),
@@ -397,6 +400,14 @@ const createNodeViews = (
   drawing: (node: Node) => new DrawingView(node, previews.drawingPreviews),
   ...(mentions
     ? { mention: (node: Node) => new MentionChipView(node, mentions) }
+    : {}),
+  ...(files
+    ? {
+        image: (node: Node, view: EditorView, getPos: GetPos) =>
+          new ImageBlockView(node, view, getPos, files),
+        file: (node: Node, view: EditorView, getPos: GetPos) =>
+          new FileBlockView(node, view, getPos, files),
+      }
     : {}),
 })
 

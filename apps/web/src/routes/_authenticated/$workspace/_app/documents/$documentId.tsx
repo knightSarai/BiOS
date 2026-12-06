@@ -32,6 +32,7 @@ function DocumentPage() {
   return (
     <DocumentView
       workspace={{
+        id: workspace.id,
         name: workspace.name,
         slug: workspace.slug,
         timezone: workspace.settings.timezone,

@@ -148,17 +148,20 @@ export const areaDeletionImpact = async (ctx: UseCaseContext, input: { id: strin
   )
   const ownIds = new Set(documents.map((row) => row.id))
   const sorted = (ids: readonly string[]) => [...new Set(ids)].sort()
+  const attachedIds = attachments.map((row) => row.documentId)
   return {
     folderDisposition: areaFolderDisposition(areaFolder),
+    areaFolder: areaFolder
+      ? { id: areaFolder.id, name: areaFolder.name, parentId: areaFolder.parentId }
+      : null,
     activityIds: sorted(activities.map((row) => row.id)),
     folderIds: sorted(folderIds),
     documentIds: sorted(documents.map((row) => row.id)),
     documentsWithActivityIds: sorted(
       documents.filter((row) => withActivities.has(row.folderId)).map((row) => row.id)
     ),
-    attachedDocumentIds: sorted(
-      attachments.map((row) => row.documentId).filter((id) => !ownIds.has(id))
-    ),
+    attachedDocumentIds: sorted(attachedIds),
+    attachedOnlyDocumentIds: sorted(attachedIds.filter((id) => !ownIds.has(id))),
   }
 }
 

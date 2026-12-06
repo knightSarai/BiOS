@@ -1773,7 +1773,7 @@ describe("permanently deleting an area", () => {
     expect(stale.data.error).toBe("CONFIRMATION_REQUIRED")
     expect(stale.data.impact).toMatchObject({ areaFolder: "stays", documents: 3, documentsStaying: 2 })
     expect(stale.data.nextStep).toContain("1 activity and 1 document will move to Fitness")
-    expect(stale.data.nextStep).toContain("Orchard's folder was renamed or moved, so 2 documents in it stay where they are")
+    expect(stale.data.nextStep).toContain("Orchard's folder was renamed or moved, so 2 documents in it stay where they are and no longer belong to Orchard")
     expect((await useCaseContext.repos.areas.list()).map((area) => area.key)).toContain("ORC")
 
     await ok(full, "delete_permanently", { ...args, confirm: true, confirmationToken: str(stale.data.confirmationToken) })
@@ -1782,6 +1782,59 @@ describe("permanently deleting an area", () => {
     expect(str(at(await ok(full, "get_document", { document: plan }), "document", "path"))).toMatch(
       /^Areas \/ Fitness \/ Activities \/ /
     )
+  })
+
+  it("voids a token when one of the area's own notes is attached to it after the preview", async () => {
+    const full = await connect()
+    await createArea(useCaseContext, { name: "Grove", key: "GRV", color: "chart-2" })
+    const own = str(
+      at(await ok(full, "save_document", { title: "Grove map", owner: { kind: "area", ref: "Grove" } }), "document", "id")
+    )
+    await ok(full, "link_document", { action: "detach", document: own, owner: { kind: "area", ref: "Grove" } })
+    const args = { kind: "area", ref: "Grove", intoArea: "Fitness" }
+    const preview = await call(full, "delete_permanently", args)
+    expect(preview.data.impact).toMatchObject({ documents: 1, attachedDocuments: 0 })
+
+    await ok(full, "link_document", { action: "attach", document: own, owner: { kind: "area", ref: "Grove" } })
+    const stale = await call(full, "delete_permanently", {
+      ...args,
+      confirm: true,
+      confirmationToken: str(preview.data.confirmationToken),
+    })
+    expect(stale.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(stale.data.impact).toMatchObject({ documents: 1, attachedDocuments: 0 })
+    expect((await useCaseContext.repos.areas.list()).map((area) => area.key)).toContain("GRV")
+  })
+
+  it("voids a token when an already renamed area folder is renamed or moved again", async () => {
+    const full = await connect()
+    const meadow = await createArea(useCaseContext, { name: "Meadow", key: "MDW", color: "chart-4" })
+    await ok(full, "save_document", { title: "Wildflowers", owner: { kind: "area", ref: "Meadow" } })
+    await ok(full, "manage_folder", { action: "rename", folder: "Areas/Meadow", name: "Meadow notes" })
+    const args = { kind: "area", ref: "Meadow", intoArea: "Fitness" }
+    const preview = await call(full, "delete_permanently", args)
+    expect(preview.data.impact).toMatchObject({ areaFolder: "stays", documentsStaying: 1 })
+    expect(preview.data.nextStep).toContain("1 document in it stays where it is and no longer belongs to Meadow")
+
+    await ok(full, "manage_folder", { action: "rename", folder: "Areas/Meadow notes", name: "Meadow archive" })
+    const renamed = await call(full, "delete_permanently", {
+      ...args,
+      confirm: true,
+      confirmationToken: str(preview.data.confirmationToken),
+    })
+    expect(renamed.data.error).toBe("CONFIRMATION_REQUIRED")
+
+    const shelf = str(at(await ok(full, "manage_folder", { action: "create", name: "Shelf" }), "folder", "id"))
+    const areaFolder = await useCaseContext.repos.folders.byOwner(ownerKeyOf({ kind: "area", id: meadow.id }))
+    if (!areaFolder) throw new Error("Expected Meadow's folder")
+    await moveFolder(useCaseContext, { folderId: areaFolder.id, parentId: shelf })
+    const moved = await call(full, "delete_permanently", {
+      ...args,
+      confirm: true,
+      confirmationToken: str(renamed.data.confirmationToken),
+    })
+    expect(moved.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect((await useCaseContext.repos.areas.list()).map((area) => area.key)).toContain("MDW")
   })
 
   it("refuses to confirm without a signing secret, and a token signed with another secret", async () => {

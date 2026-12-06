@@ -223,6 +223,18 @@ describe("entity folders", () => {
     expect((await caller.folders.byId({ ...mine, id: folderId }))?.folder.name).toBe("Body")
   })
 
+  it("keeps following the area when the folder is renamed to the name it already has", async () => {
+    const { caller, health, documentFolder, createDocumentFor } = await setup()
+    const folderId = (await documentFolder(await createDocumentFor({ kind: "area", id: health.id })))!
+    const current = (await caller.folders.byId({ ...mine, id: folderId }))!.folder.name
+
+    await caller.folders.rename({ ...mine, id: folderId, name: ` ${current} ` })
+    await caller.areas.update({ ...mine, id: health.id, name: "Body" })
+
+    const folder = (await caller.folders.byId({ ...mine, id: folderId }))?.folder
+    expect(folder).toMatchObject({ name: "Body", followsOwner: true })
+  })
+
   it("files a goal's folder under Goals and follows its title", async () => {
     const { caller, folderPath, documentFolder, createDocumentFor } = await setup()
     const goal = await caller.goals.create({ ...mine, title: "Run a marathon" })

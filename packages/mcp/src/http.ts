@@ -23,7 +23,7 @@ const isErrorResult = (value: unknown) =>
 
 // Tools still running when the clock ran out are waited for, so their outcome is known by the
 // time the client hears back; only a call that threw outside its own error handling is unknown.
-const outcomeOf = (settled: readonly PromiseSettledResult<unknown>[]): ToolOutcome => {
+export const outcomeOf = (settled: readonly PromiseSettledResult<unknown>[]): ToolOutcome => {
   if (settled.length === 0) return "none"
   if (settled.some((each) => each.status === "rejected")) return "unknown"
   return settled.some((each) => each.status === "fulfilled" && isErrorResult(each.value)) ? "failed" : "completed"
@@ -32,7 +32,7 @@ const outcomeOf = (settled: readonly PromiseSettledResult<unknown>[]): ToolOutco
 const TIMEOUT_MESSAGES: Record<ToolOutcome, string> = {
   none: "The request took too long.",
   completed:
-    "The request took too long to answer, but the tool call completed and anything it changed was saved. Don't repeat it; read back what it changed if you need the result.",
+    "The request took too long to answer, but the tool call completed; anything it changed was saved. Don't repeat a write; call a read again to get its result.",
   failed: "The request took too long, and the tool call failed. Call it again to see the error.",
   unknown:
     "The request took too long, but the tool call kept running and may have completed. Re-read what it changes before retrying.",

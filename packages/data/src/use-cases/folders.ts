@@ -81,7 +81,7 @@ export const renameFolder = (ctx: UseCaseContext, input: { id: string; name: str
     if (!folder) return null
     if (!isMovableFolder(folder)) throw new SystemFolderChangeError("renamed")
     const name = input.name.trim()
-    if (name === "") return folder
+    if (name === "" || name === folder.name) return folder
     return repos.folders.update(input.id, {
       name,
       followsOwner: false,

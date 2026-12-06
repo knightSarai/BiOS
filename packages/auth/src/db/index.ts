@@ -7,6 +7,7 @@ import {
 import type { UtcDatetime } from "@knight-os/core/datetime"
 import {
   acquireLocalLibsqlClient,
+  assertNotInLocalTransaction,
   resolveAppDatabasePath,
   type LibsqlClient,
 } from "../sqlite"
@@ -33,6 +34,7 @@ export type AuthDbOptions = {
   turso?: TursoAppDbCoordinator
   createCloudClient?: CloudClientFactory
   refreshBackoffSeconds?: number
+  onRefreshError?: (error: unknown) => void
 }
 
 type OpenedClient = { client: LibsqlClient; expiresAt: UtcDatetime | null }
@@ -52,7 +54,9 @@ const resolveSource = (options: AuthDbOptions): Source => {
     : { mode: "local", path: resolveAppDatabasePath() }
 }
 
-const createLazyAuthClient = (options: AuthDbOptions): LibsqlClient => {
+const createLazyAuthClient = (
+  options: AuthDbOptions
+): LibsqlClient & { closeAndWait: () => Promise<void> } => {
   const createCloudClient = options.createCloudClient ?? createClient
 
   const openClient = async (from: Source): Promise<OpenedClient> => {
@@ -71,6 +75,10 @@ const createLazyAuthClient = (options: AuthDbOptions): LibsqlClient => {
 
   const handle = createManagedHandle<Source, OpenedClient>({
     resolveSource: () => resolveSource(options),
+    beforeGet: (source) => {
+      const resolved = source ?? resolveSource(options)
+      if (resolved.mode === "local") assertNotInLocalTransaction(resolved.path)
+    },
     open: async (from, { runMigrations }) => {
       const opened = await openClient(from)
       if (!runMigrations) return opened
@@ -86,6 +94,7 @@ const createLazyAuthClient = (options: AuthDbOptions): LibsqlClient => {
       opened.client.close()
     },
     refreshBackoffSeconds: options.refreshBackoffSeconds,
+    onRefreshError: options.onRefreshError,
   })
 
   const ensure = async () => (await handle.get()).client
@@ -103,19 +112,27 @@ const createLazyAuthClient = (options: AuthDbOptions): LibsqlClient => {
     close: () => {
       void handle.close()
     },
+    closeAndWait: handle.close,
   }
 }
 
 export const createAuthDb = (options: AuthDbOptions = {}) =>
   constructAuthDb(createLazyAuthClient(options))
 
-export const db = createAuthDb()
+const defaultAuthClient = createLazyAuthClient({})
+
+export const db = constructAuthDb(defaultAuthClient)
 
 export type DB = typeof db
 
 // The next query reopens the database, reading APP_DATABASE_PATH and TURSO_* again.
 export const resetAuthDb = () => {
   db.$client.close()
+  resetDefaultTursoAppDb()
+}
+
+export const closeAuthDb = async () => {
+  await defaultAuthClient.closeAndWait()
   resetDefaultTursoAppDb()
 }
 

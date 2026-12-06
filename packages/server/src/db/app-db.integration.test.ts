@@ -431,6 +431,20 @@ describe("Turso Cloud control-plane database", () => {
     expect(appConnects).toHaveLength(1)
   })
 
+  it("replays the refresh failure during backoff once the token has expired", async () => {
+    const { control, appDb } = setup(0)
+    await appDb.get()
+    expect(control.groupTokenAttempts).toBe(1)
+    control.failGroupTokens = true
+
+    await expect(appDb.get()).rejects.toThrow("Turso Platform API is unavailable")
+    for (let query = 0; query < 5; query += 1) {
+      await expect(appDb.get()).rejects.toThrow("Turso Platform API is unavailable")
+    }
+
+    expect(control.groupTokenAttempts).toBe(2)
+  })
+
   it("opens afresh after close() mid-open and closes the superseded connection", async () => {
     const { control, authDb, appDb, appConnects, appCloses, authClients, authCloses } = setup()
     const hold = deferred()
@@ -455,5 +469,38 @@ describe("Turso Cloud control-plane database", () => {
     })
     expect(appConnects).toHaveLength(2)
     expect(authClients).toHaveLength(2)
+  })
+})
+
+describe("transactions across handles on one local file", () => {
+  it("refuses a cold handle inside a transaction instead of joining its blocked open", async () => {
+    const path = join(scratchDir(), "app.db")
+    const authDb = createAuthDb({ localPath: path })
+    const appHandle = createAppDbHandle({ localPath: path })
+    handles.push(appHandle)
+    await authDb.select().from(users)
+    const entered = deferred()
+    const proceed = deferred()
+
+    const transaction = authDb.transaction(async () => {
+      entered.resolve()
+      await proceed.promise
+      return appHandle.get().then(
+        () => null,
+        (error: unknown) => error
+      )
+    })
+    await entered.promise
+    const independent = appHandle.get()
+    expect(await notWithin(50, independent)).toBe("blocked")
+    proceed.resolve()
+
+    const inner = await notWithin(2000, transaction)
+    expect(inner).toBeInstanceOf(Error)
+    expect((inner as Error).message).toBe(
+      "Cannot use the outer database client inside an active transaction; use the transaction handle instead"
+    )
+    expect(await tableNames(await independent)).toEqual(CONTROL_PLANE_TABLES)
+    authDb.$client.close()
   })
 })

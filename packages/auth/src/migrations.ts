@@ -13,10 +13,16 @@ export type MigrationsFolderOptions = {
 
 const MAX_PARENT_LEVELS = 5
 
+// `.output/server/migrations` itself is non-empty, so a folder only counts when it holds
+// `<migration>/migration.sql` entries.
 const hasMigrations = (folder: string, layout: MigrationsLayout) =>
   layout === "journal"
     ? existsSync(join(folder, "meta", "_journal.json"))
-    : existsSync(folder) && readdirSync(folder).length > 0
+    : existsSync(folder) &&
+      readdirSync(folder, { withFileTypes: true }).some(
+        (entry) =>
+          entry.isDirectory() && existsSync(join(folder, entry.name, "migration.sql"))
+      )
 
 // Source runs (dev, vitest, drizzle-kit) keep migrations next to the module. The production
 // server bundle has no such folder, so the build copies each package's migrations to
@@ -59,48 +65,6 @@ const assertTableName = (name: string) => {
   return name
 }
 
-const tableExists = async (query: MigrationQuery, name: string) =>
-  (
-    await query(
-      `select 1 as found from sqlite_master where type = 'table' and name = '${assertTableName(name)}'`
-    )
-  ).length > 0
-
-export const appliedMigrationCount = async (
-  query: MigrationQuery,
-  migrationsTable: string
-) => {
-  if (!(await tableExists(query, migrationsTable))) return 0
-  const [row] = await query(
-    `select count(*) as n from "${assertTableName(migrationsTable)}"`
-  )
-  return Number(row?.n ?? 0)
-}
-
-// A database migrated before auth and settings shared one file has the package's tables but
-// tracks them in `__drizzle_migrations`, so the new table would re-run CREATE TABLE.
-export const assertNotLegacyControlPlane = async ({
-  query,
-  migrationsTable,
-  packageTable,
-}: {
-  query: MigrationQuery
-  migrationsTable: string
-  packageTable: string
-}) => {
-  const legacy =
-    (await tableExists(query, LEGACY_MIGRATIONS_TABLE)) &&
-    !(await tableExists(query, migrationsTable)) &&
-    (await tableExists(query, packageTable))
-  if (!legacy) return
-  throw new Error(
-    `This control-plane database predates consolidation: auth and settings now share one database ` +
-      `tracked by separate migration tables (__drizzle_migrations_auth / __drizzle_migrations_app), ` +
-      `but it has "${packageTable}" tracked in ${LEGACY_MIGRATIONS_TABLE}. ` +
-      `Delete the legacy data/auth.db and data/app.db files, then restart.`
-  )
-}
-
 const RETRY_DELAYS_MS = [50, 150, 300] as const
 const BUSY_PATTERN = /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i
 const DUPLICATE_DDL_PATTERN = /already exists|duplicate column/i
@@ -125,6 +89,66 @@ const errorText = (error: unknown): string => {
 
 const jittered = (delayMs: number) => delayMs + Math.floor(Math.random() * delayMs)
 
+const isBusy = (error: unknown) => BUSY_PATTERN.test(errorText(error))
+
+const withBusyRetry = async <T>(read: () => Promise<T>): Promise<T> => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await read()
+    } catch (error) {
+      const delayMs = RETRY_DELAYS_MS[attempt]
+      if (delayMs === undefined || !isBusy(error)) throw error
+      await sleep(jittered(delayMs))
+    }
+  }
+}
+
+const tableExists = (query: MigrationQuery, name: string) =>
+  withBusyRetry(
+    async () =>
+      (
+        await query(
+          `select 1 as found from sqlite_master where type = 'table' and name = '${assertTableName(name)}'`
+        )
+      ).length > 0
+  )
+
+export const appliedMigrationCount = async (
+  query: MigrationQuery,
+  migrationsTable: string
+) => {
+  if (!(await tableExists(query, migrationsTable))) return 0
+  const [row] = await withBusyRetry(() =>
+    query(`select count(*) as n from "${assertTableName(migrationsTable)}"`)
+  )
+  return Number(row?.n ?? 0)
+}
+
+// A database migrated before auth and settings shared one file has the package's tables but
+// tracks them in `__drizzle_migrations`, so the new table would re-run CREATE TABLE. An empty
+// package table (an aborted drizzle-kit run) tracks nothing either.
+export const assertNotLegacyControlPlane = async ({
+  query,
+  migrationsTable,
+  packageTable,
+}: {
+  query: MigrationQuery
+  migrationsTable: string
+  packageTable: string
+}) => {
+  const legacy =
+    (await tableExists(query, LEGACY_MIGRATIONS_TABLE)) &&
+    (await appliedMigrationCount(query, migrationsTable)) === 0 &&
+    (await tableExists(query, packageTable))
+  if (!legacy) return
+  throw new Error(
+    `This control-plane database predates consolidation: auth and settings now share one database ` +
+      `tracked by separate migration tables (__drizzle_migrations_auth / __drizzle_migrations_app), ` +
+      `but it has "${packageTable}" tracked in ${LEGACY_MIGRATIONS_TABLE}. ` +
+      `Delete the legacy data/auth.db and data/app.db files, then restart.`
+  )
+}
+
 // Concurrent initializers (two processes, or Cloud replicas) can both read an empty migration
 // table before either commits. The loser then trips over the winner's tables, which is only
 // safe to retry when the migration table proves the winner committed.
@@ -148,7 +172,8 @@ export const migrateRaceSafely = async <T>({
       const retry =
         BUSY_PATTERN.test(text) ||
         (DUPLICATE_DDL_PATTERN.test(text) &&
-          (await appliedMigrationCount(query, migrationsTable)) > before)
+          (await appliedMigrationCount(query, migrationsTable).catch(() => before)) >
+            before)
       if (!retry) throw error
       await sleep(jittered(delayMs))
     }

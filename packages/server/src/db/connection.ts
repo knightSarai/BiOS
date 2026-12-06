@@ -6,7 +6,7 @@ import { migrate as migrateLibsql } from "drizzle-orm/libsql/migrator"
 import type { SQLiteAsyncDatabase } from "drizzle-orm/sqlite-core"
 import { drizzle as drizzleServerless } from "drizzle-orm/tursodatabase-serverless"
 import { migrate as migrateServerless } from "drizzle-orm/tursodatabase-serverless/migrator"
-import { resetAuthDb } from "@knight-os/auth/db"
+import { closeAuthDb } from "@knight-os/auth/db"
 import {
   assertNotLegacyControlPlane,
   migrateRaceSafely,
@@ -15,6 +15,7 @@ import {
 } from "@knight-os/auth/migrations"
 import {
   acquireLocalLibsqlClient,
+  assertNotInLocalTransaction,
   resolveAppDatabasePath,
   scopeTransactions,
   type LibsqlClient,
@@ -26,6 +27,8 @@ import {
   type TursoAppDbCoordinator,
 } from "@knight-os/auth/turso"
 import type { UtcDatetime } from "@knight-os/core/datetime"
+import { logger } from "#services"
+import { onShutdown } from "./shutdown"
 
 export const APP_MIGRATIONS_TABLE = "__drizzle_migrations_app"
 
@@ -165,6 +168,10 @@ export const createAppDbHandle = (options: AppDbHandleOptions = {}) => {
 
   const handle = createManagedHandle<Source, OpenedApp>({
     resolveSource: () => resolveSource(options),
+    beforeGet: (source) => {
+      const resolved = source ?? resolveSource(options)
+      if (resolved.mode === "local") assertNotInLocalTransaction(resolved.path)
+    },
     open: async (source, { runMigrations }) => {
       if (source.mode === "local") {
         const connection = await connectLocalAppDb(source.path, { runMigrations })
@@ -180,6 +187,9 @@ export const createAppDbHandle = (options: AppDbHandleOptions = {}) => {
     },
     close: (opened) => opened.close(),
     refreshBackoffSeconds: options.refreshBackoffSeconds,
+    onRefreshError: (err) => {
+      logger.warn({ err }, "Background app database token refresh failed")
+    },
   })
 
   return {
@@ -200,21 +210,4 @@ export const closeAppDb = async () => {
   resetDefaultTursoAppDb()
 }
 
-const isTestRuntime =
-  process.env.VITEST !== undefined || process.env.NODE_ENV === "test"
-
-// Re-raises the signal once both control-plane handles close, so the default exit still
-// happens when nothing else listens for it.
-const closeOnSignal = (signal: NodeJS.Signals) => {
-  process.once(signal, () => {
-    resetAuthDb()
-    void closeAppDb().finally(() => {
-      if (process.listenerCount(signal) === 0) process.kill(process.pid, signal)
-    })
-  })
-}
-
-if (!isTestRuntime) {
-  closeOnSignal("SIGTERM")
-  closeOnSignal("SIGINT")
-}
+onShutdown(closeAuthDb, closeAppDb)

@@ -34,6 +34,7 @@ import {
 } from "@knight-os/data/db"
 import { migrationsFolder as dataMigrationsFolder } from "@knight-os/data/migrations-folder"
 import { logger } from "#services"
+import { onShutdown } from "./shutdown"
 
 export type WorkspaceDatabase = {
   db: DataDb
@@ -446,19 +447,6 @@ export const workspaceRegistry = createWorkspaceRegistry()
 const isTestRuntime =
   process.env.VITEST !== undefined || process.env.NODE_ENV === "test"
 
-// Re-raises the signal once the handles close, so the default exit still happens when
-// nothing else listens for it.
-const closeOnSignal = (signal: NodeJS.Signals) => {
-  process.once(signal, () => {
-    workspaceRegistry.stopCompactionSweep()
-    void workspaceRegistry.closeAll().finally(() => {
-      if (process.listenerCount(signal) === 0) process.kill(process.pid, signal)
-    })
-  })
-}
+if (!isTestRuntime) workspaceRegistry.startCompactionSweep()
 
-if (!isTestRuntime) {
-  workspaceRegistry.startCompactionSweep()
-  closeOnSignal("SIGTERM")
-  closeOnSignal("SIGINT")
-}
+onShutdown(workspaceRegistry.stopCompactionSweep, workspaceRegistry.closeAll)

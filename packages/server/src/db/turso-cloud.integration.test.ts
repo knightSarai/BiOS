@@ -470,6 +470,24 @@ describe.runIf(hasTursoCloud)("Turso Cloud single control-plane database", () =>
         .catch((error: unknown) => error)
 
       expect(isForeignKeyViolation(orphan)).toBe(true)
+
+      const inTransaction = await authDb.transaction(async (tx) => {
+        const [pragma] = await tx.all<Record<string, unknown>>("PRAGMA foreign_keys")
+        const failure = await tx
+          .insert(members)
+          .values({
+            id: `${organizationId}-tx-member`,
+            organizationId,
+            userId: "missing-user",
+            role: "member",
+            createdAt: now(),
+          })
+          .catch((error: unknown) => error)
+        return { foreignKeys: Number(Object.values(pragma ?? {})[0]), failure }
+      })
+      expect(inTransaction.foreignKeys).toBe(1)
+      expect(isForeignKeyViolation(inTransaction.failure)).toBe(true)
+
       await authDb.$client.execute({
         sql: "delete from organizations where id = ?",
         args: [organizationId],

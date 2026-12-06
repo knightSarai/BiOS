@@ -159,7 +159,7 @@ const runStatement = (
   return resultSet([], [], info.changes, BigInt(info.lastInsertRowid))
 }
 
-const beginFor = (mode: TransactionMode | undefined) =>
+export const beginFor = (mode: TransactionMode | undefined) =>
   mode === "read" || mode === "deferred" ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE"
 
 const runAtomically = (
@@ -180,7 +180,7 @@ const runAtomically = (
   }
 }
 
-const createLock = () => {
+export const createLock = () => {
   let tail: Promise<void> = Promise.resolve()
   return () => {
     let release: () => void = () => undefined
@@ -227,13 +227,9 @@ export const scopeTransactions = <
   return Object.assign(db, { transaction: scoped as TDb["transaction"] })
 }
 
-// One better-sqlite3 connection has one transaction at a time, so every call queues behind
-// an open interactive transaction instead of silently joining it. A call from inside that
-// transaction's own callback would queue behind itself forever, so it fails instead.
-export const createBetterSqliteLibsqlClient = (
-  sqlite: Database.Database
-): LibsqlClient => {
-  const acquire = createLock()
+// A call from inside a transaction's own callback would queue behind that transaction forever,
+// so it fails instead.
+export const createTransactionGuard = () => {
   const connection = {}
 
   const assertOutsideOwnTransaction = () => {
@@ -243,6 +239,28 @@ export const createBetterSqliteLibsqlClient = (
       )
     }
   }
+
+  const enter = () => {
+    const scope = transactionScope.getStore()
+    scope?.connections.add(connection)
+    return () => {
+      scope?.connections.delete(connection)
+    }
+  }
+
+  return { assertOutsideOwnTransaction, enter }
+}
+
+export type TransactionGuard = ReturnType<typeof createTransactionGuard>
+
+// One better-sqlite3 connection has one transaction at a time, so every call queues behind
+// an open interactive transaction instead of silently joining it.
+const createGuardedBetterSqliteClient = (
+  sqlite: Database.Database
+): { client: LibsqlClient; guard: TransactionGuard } => {
+  const acquire = createLock()
+  const guard = createTransactionGuard()
+  const { assertOutsideOwnTransaction } = guard
 
   const withLock = async <T>(fn: () => T): Promise<T> => {
     assertOutsideOwnTransaction()
@@ -275,7 +293,6 @@ export const createBetterSqliteLibsqlClient = (
 
   const transaction = async (mode?: TransactionMode): Promise<Transaction> => {
     assertOutsideOwnTransaction()
-    const scope = transactionScope.getStore()
     const release = await acquire()
     try {
       sqlite.exec(beginFor(mode))
@@ -283,7 +300,7 @@ export const createBetterSqliteLibsqlClient = (
       release()
       throw error
     }
-    scope?.connections.add(connection)
+    const leave = guard.enter()
 
     let closed = false
     // A failed COMMIT (e.g. a deferred foreign key) leaves the transaction open, and Drizzle's
@@ -292,7 +309,7 @@ export const createBetterSqliteLibsqlClient = (
     const finish = (sql: "COMMIT" | "ROLLBACK") => {
       if (closed) return
       closed = true
-      scope?.connections.delete(connection)
+      leave()
       try {
         if (sqlite.inTransaction) sqlite.exec(sql)
       } catch (error) {
@@ -339,20 +356,28 @@ export const createBetterSqliteLibsqlClient = (
   }
 
   return {
-    execute,
-    batch,
-    migrate,
-    transaction,
-    close: () => {
-      sqlite.close()
+    client: {
+      execute,
+      batch,
+      migrate,
+      transaction,
+      close: () => {
+        sqlite.close()
+      },
     },
+    guard,
   }
 }
+
+export const createBetterSqliteLibsqlClient = (
+  sqlite: Database.Database
+): LibsqlClient => createGuardedBetterSqliteClient(sqlite).client
 
 type PoolEntry = {
   file: string
   sqlite: Database.Database
   client: LibsqlClient
+  guard: TransactionGuard
   refs: number
 }
 
@@ -368,7 +393,7 @@ const retainLocal = (file: string): PoolEntry => {
   const entry = {
     file,
     sqlite,
-    client: createBetterSqliteLibsqlClient(sqlite),
+    ...createGuardedBetterSqliteClient(sqlite),
     refs: 1,
   }
   localPool.set(file, entry)
@@ -380,6 +405,12 @@ const releaseLocal = (entry: PoolEntry) => {
   if (entry.refs > 0) return
   if (localPool.get(entry.file) === entry) localPool.delete(entry.file)
   if (entry.sqlite.open) entry.client.close()
+}
+
+// A cold handle joining a pending open from inside a transaction on the same file would wait on
+// a migration that queues behind that very transaction, so this runs before any such join.
+export const assertNotInLocalTransaction = (path: string) => {
+  localPool.get(resolveDataPath(path))?.guard.assertOutsideOwnTransaction()
 }
 
 // Auth and settings share one file, and two better-sqlite3 connections to it would block the

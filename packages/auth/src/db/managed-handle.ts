@@ -14,6 +14,8 @@ export type ManagedHandleOptions<TSource, TOpened extends ManagedOpened> = {
   open: (source: TSource, options: { runMigrations: boolean }) => Promise<TOpened>
   close: (opened: TOpened) => void | Promise<void>
   refreshBackoffSeconds?: number
+  beforeGet?: (source: TSource | null) => void
+  onRefreshError?: (error: unknown) => void
 }
 
 // A refresh starts an hour before the old token expires, so closing the old connection
@@ -36,6 +38,8 @@ export const createManagedHandle = <TSource, TOpened extends ManagedOpened>({
   open,
   close: closeOpened,
   refreshBackoffSeconds = DEFAULT_REFRESH_BACKOFF_SECONDS,
+  beforeGet,
+  onRefreshError,
 }: ManagedHandleOptions<TSource, TOpened>) => {
   let source: TSource | null = null
   let current: TOpened | null = null
@@ -43,6 +47,7 @@ export const createManagedHandle = <TSource, TOpened extends ManagedOpened>({
   let migrated = false
   let generation = 0
   let backoffUntil: UtcDatetime | null = null
+  let lastError: { error: unknown } | null = null
   const retired = new Map<TOpened, ReturnType<typeof setTimeout>>()
 
   const closeQuietly = async (opened: TOpened) => {
@@ -79,6 +84,7 @@ export const createManagedHandle = <TSource, TOpened extends ManagedOpened>({
         }
         migrated = true
         backoffUntil = null
+        lastError = null
         const stale = current
         current = next
         if (stale) retire(stale)
@@ -87,6 +93,7 @@ export const createManagedHandle = <TSource, TOpened extends ManagedOpened>({
       (error: unknown) => {
         if (openGeneration === generation) {
           backoffUntil = utcPlusSeconds(refreshBackoffSeconds)
+          lastError = { error }
         }
         throw error
       }
@@ -100,22 +107,32 @@ export const createManagedHandle = <TSource, TOpened extends ManagedOpened>({
     return settled
   }
 
+  // With no usable connection, a failure inside the backoff window is replayed instead of
+  // calling the Platform API again on every query during an outage.
   const get = async (): Promise<TOpened> => {
+    beforeGet?.(source)
     if (current) {
       const { expiresAt } = current
       if (expiresAt === null || !tokenExpiresSoon(expiresAt)) return current
       if (tokenStillValid(expiresAt)) {
-        if (!opening && !inBackoff()) startOpen().catch(() => undefined)
+        if (!opening && !inBackoff()) {
+          startOpen().catch((error: unknown) => {
+            if (!(error instanceof ManagedHandleClosedError)) onRefreshError?.(error)
+          })
+        }
         return current
       }
     }
-    return opening ?? startOpen()
+    if (opening) return opening
+    if (lastError && inBackoff()) throw lastError.error
+    return startOpen()
   }
 
   const close = async () => {
     generation += 1
     opening = null
     backoffUntil = null
+    lastError = null
     const closing = [...retired].map(([stale, timer]) => {
       clearTimeout(timer)
       return closeQuietly(stale)

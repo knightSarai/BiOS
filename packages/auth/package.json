@@ -33,7 +33,7 @@
   "scripts": {
     "auth:schema": "BETTER_AUTH_URL=${BETTER_AUTH_URL:-http://localhost:3000} pnpm dlx auth@latest generate --config ./src/auth.ts --output ./src/db/better-auth.schema.ts --yes",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate",
+    "db:migrate": "tsx --env-file-if-exists=../../.env src/db/migrate-cli.ts",
     "db:studio": "drizzle-kit studio --port 5556",
     "make-admin": "tsx --env-file-if-exists=../../.env src/scripts/make-admin.ts",
     "lint": "eslint . --quiet",

@@ -492,31 +492,134 @@ const parseAttributes = (raw: string) => {
   return attrs
 }
 
-const ATOM_TAG = /^<(bios-activity|bios-mention)\b([^>]*?)(\/?)>/i
+// Inline scans run at increasing positions, so a search that came back empty (or found a hit
+// further on) answers every later search that starts before that hit. Without this, input
+// with many unclosed openers rescans to the end once per opener.
+const forwardSearch = (find: (from: number) => number) => {
+  let searchedFrom = Number.POSITIVE_INFINITY
+  let found = -1
+  return (from: number) => {
+    if (from < searchedFrom || (found !== -1 && from > found)) {
+      searchedFrom = from
+      found = find(from)
+    }
+    return found
+  }
+}
 
-const parseAtomTag = (src: string, index: number) => {
-  const match = ATOM_TAG.exec(src.slice(index))
-  if (!match) return null
-  const [whole, rawName, rawAttrs, selfClosing] = match
-  const name = (rawName ?? "").toLowerCase()
-  const attrs = parseAttributes(rawAttrs ?? "")
-  let length = whole.length
-  if (!selfClosing) {
-    const close = `</${name}>`
-    const end = src.toLowerCase().indexOf(close, index + length)
+const ATOM_TAG_NAME = /<(bios-activity|bios-mention)\b/iy
+const ATOM_ATTRIBUTE = /([a-zA-Z_][\w-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g
+
+type AtomAttrs = { id: string | undefined; kind: string | undefined }
+
+const noAtomAttrs: AtomAttrs = { id: undefined, kind: undefined }
+
+const atomTagParser = (src: string) => {
+  const nextGt = forwardSearch((from) => src.indexOf(">", from))
+  let lowered: string | null = null
+  const closeSearches = new Map<string, (from: number) => number>()
+  const closeTagAt = (close: string, from: number) => {
+    const text = (lowered ??= src.toLowerCase())
+    const search =
+      closeSearches.get(close) ?? forwardSearch((start) => text.indexOf(close, start))
+    closeSearches.set(close, search)
+    return search(from)
+  }
+
+  // Tags that share a closing ">" share their attribute text's tail. An attribute scan is a
+  // regex walk whose only state is its position, so two scans that land on the same position
+  // finish identically: remember what each visited position led to.
+  let attrsEnd = -1
+  let attrsFrom = new Map<number, AtomAttrs>()
+  const attrsBetween = (from: number, to: number) => {
+    if (to !== attrsEnd) {
+      attrsEnd = to
+      attrsFrom = new Map()
+    }
+    const bounded = src.slice(0, to)
+    const pattern = new RegExp(ATOM_ATTRIBUTE)
+    pattern.lastIndex = from
+    const positions = [from]
+    const assignments: { name: string; value: string }[] = []
+    let rest = attrsFrom.get(from)
+    while (rest === undefined) {
+      const match = pattern.exec(bounded)
+      if (!match) {
+        rest = noAtomAttrs
+        break
+      }
+      const [, rawName = "", double, single, bare] = match
+      const name = rawName.toLowerCase()
+      assignments.push({
+        name,
+        value: name === "id" || name === "kind" ? decodeEntities(double ?? single ?? bare ?? "") : "",
+      })
+      positions.push(pattern.lastIndex)
+      rest = attrsFrom.get(pattern.lastIndex)
+    }
+    let attrs = rest
+    attrsFrom.set(positions[positions.length - 1] ?? from, attrs)
+    for (let step = assignments.length - 1; step >= 0; step--) {
+      const assignment = assignments[step]
+      if (assignment?.name === "id" && attrs.id === undefined) {
+        attrs = { ...attrs, id: assignment.value }
+      } else if (assignment?.name === "kind" && attrs.kind === undefined) {
+        attrs = { ...attrs, kind: assignment.value }
+      }
+      attrsFrom.set(positions[step] ?? from, attrs)
+    }
+    return attrs
+  }
+
+  return (index: number) => {
+    ATOM_TAG_NAME.lastIndex = index
+    const head = ATOM_TAG_NAME.exec(src)
+    if (!head) return null
+    const name = (head[1] ?? "").toLowerCase()
+    const nameEnd = index + head[0].length
+    const gt = nextGt(nameEnd)
+    if (gt === -1) return null
+    const selfClosing = gt - 1 >= nameEnd && src[gt - 1] === "/"
+    let length = gt + 1 - index
+    if (!selfClosing) {
+      const close = `</${name}>`
+      const end = closeTagAt(close, index + length)
+      if (end === -1) return null
+      length = end + close.length - index
+    }
+    const attrs = attrsBetween(nameEnd, selfClosing ? gt - 1 : gt)
+    const id = attrs.id
+    if (!id) return null
+    if (name === "bios-activity") {
+      return { node: coreNodes.activity.create({ activityId: id }), length }
+    }
+    const kind = attrs.kind ?? "document"
+    if (kind !== "document" && kind !== "activity") return null
+    return {
+      node: coreNodes.mention.create({ targetKind: kind, targetId: id }),
+      length,
+    }
+  }
+}
+
+const CODE_ELEMENT_OPEN = /<code>/iy
+const CODE_ELEMENT_CLOSE = /<\/code>/gi
+
+const codeElementParser = (src: string) => {
+  const nextClose = forwardSearch((from) => {
+    CODE_ELEMENT_CLOSE.lastIndex = from
+    return CODE_ELEMENT_CLOSE.exec(src)?.index ?? -1
+  })
+  return (index: number) => {
+    CODE_ELEMENT_OPEN.lastIndex = index
+    if (!CODE_ELEMENT_OPEN.test(src)) return null
+    const contentStart = index + "<code>".length
+    const end = nextClose(contentStart)
     if (end === -1) return null
-    length = end + close.length - index
-  }
-  const id = attrs.get("id")
-  if (!id) return null
-  if (name === "bios-activity") {
-    return { node: coreNodes.activity.create({ activityId: id }), length }
-  }
-  const kind = attrs.get("kind") ?? "document"
-  if (kind !== "document" && kind !== "activity") return null
-  return {
-    node: coreNodes.mention.create({ targetKind: kind, targetId: id }),
-    length,
+    return {
+      content: src.slice(contentStart, end),
+      length: end + "</code>".length - index,
+    }
   }
 }
 
@@ -530,55 +633,119 @@ const MARK_TAGS: Record<string, MarkName> = {
   strike: "strike",
 }
 
-const parseLinkTail = (src: string, start: number) => {
-  if (src[start] !== "(") return null
-  let index = start + 1
-  while (index < src.length && /[ \t\n]/.test(src[index] ?? "")) index++
-  let href = ""
-  if (src[index] === "<") {
-    index++
-    while (index < src.length && src[index] !== ">") {
-      if (src[index] === "\n") return null
+const nextWhere = (length: number, matches: (index: number) => boolean) => {
+  const next = new Int32Array(length + 1)
+  next[length] = length
+  for (let index = length - 1; index >= 0; index--) {
+    next[index] = matches(index) ? index : (next[index + 1] ?? length)
+  }
+  return next
+}
+
+const isLinkBlank = (char: string | undefined) => char === " " || char === "\t" || char === "\n"
+
+// A link tail that never closes would otherwise be rescanned to the end of the paragraph by
+// every "]" before it. Each lookup is a table built once per paragraph, on first use.
+// Escapes pair up from the start of each backslash run; a tail's href never starts right
+// after a backslash, so that pairing is the one its own scan would see.
+const linkTailParser = (src: string) => {
+  const length = src.length
+  let escaped: Uint8Array | null = null
+  const escapedChars = () => {
+    if (escaped) return escaped
+    const flags = new Uint8Array(length + 1)
+    for (let index = 0; index < length; index++) {
+      if (
+        src[index] === "\\" &&
+        flags[index] === 0 &&
+        ASCII_PUNCTUATION.test(src[index + 1] ?? "")
+      ) {
+        flags[index + 1] = 1
+      }
+    }
+    escaped = flags
+    return flags
+  }
+  const isBare = (index: number, char: string) =>
+    src[index] === char && escapedChars()[index] === 0
+
+  const tables = new Map<string, Int32Array>()
+  const table = (name: string, build: () => Int32Array) => {
+    const built = tables.get(name) ?? build()
+    tables.set(name, built)
+    return built
+  }
+  const at = (name: string, build: () => Int32Array, index: number) =>
+    table(name, build)[index] ?? length
+
+  const skipBlank = (index: number) =>
+    at("blank", () => nextWhere(length, (i) => !isLinkBlank(src[i])), index)
+  const nextOf = (char: string, index: number) =>
+    at(`char:${char}`, () => nextWhere(length, (i) => src[i] === char), index)
+  const angleHrefEnd = (index: number) =>
+    at(
+      "angle",
+      () => nextWhere(length, (i) => src[i] === "\n" || isBare(i, ">")),
+      index
+    )
+  const whitespace = (index: number) =>
+    at("space", () => nextWhere(length, (i) => /\s/.test(src[i] ?? "")), index)
+  // The first bare ")" back at the depth the href started at.
+  const closingParen = (index: number) =>
+    at(
+      "paren",
+      () => {
+        const depth = new Int32Array(length + 1)
+        for (let i = 0; i < length; i++) {
+          const step = isBare(i, "(") ? 1 : isBare(i, ")") ? -1 : 0
+          depth[i + 1] = (depth[i] ?? 0) + step
+        }
+        const nearest = new Map<number, number>()
+        const next = new Int32Array(length + 1)
+        next[length] = length
+        for (let i = length - 1; i >= 0; i--) {
+          const level = depth[i] ?? 0
+          if (isBare(i, ")")) nearest.set(level, i)
+          next[i] = nearest.get(level) ?? length
+        }
+        return next
+      },
+      index
+    )
+
+  const unescape = (from: number, to: number) => {
+    let out = ""
+    for (let index = from; index < to; ) {
       if (src[index] === "\\" && ASCII_PUNCTUATION.test(src[index + 1] ?? "")) {
-        href += src[index + 1]
+        out += src[index + 1]
         index += 2
-        continue
+      } else {
+        out += src[index]
+        index++
       }
-      href += src[index]
-      index++
     }
-    if (src[index] !== ">") return null
-    index++
-  } else {
-    let depth = 0
-    while (index < src.length) {
-      const char = src[index] ?? ""
-      if (/\s/.test(char)) break
-      if (char === "\\" && ASCII_PUNCTUATION.test(src[index + 1] ?? "")) {
-        href += src[index + 1]
-        index += 2
-        continue
-      }
-      if (char === "(") depth++
-      if (char === ")") {
-        if (depth === 0) break
-        depth--
-      }
-      href += char
-      index++
+    return out
+  }
+
+  return (start: number) => {
+    if (src[start] !== "(") return null
+    const afterParen = skipBlank(start + 1)
+    const angled = src[afterParen] === "<"
+    const hrefFrom = angled ? afterParen + 1 : afterParen
+    const hrefTo = angled
+      ? angleHrefEnd(hrefFrom)
+      : Math.min(whitespace(hrefFrom), closingParen(hrefFrom))
+    if (angled && src[hrefTo] !== ">") return null
+    let index = skipBlank(angled ? hrefTo + 1 : hrefTo)
+    const quote = src[index]
+    if (quote === '"' || quote === "'" || quote === "(") {
+      const end = nextOf(quote === "(" ? ")" : quote, index + 1)
+      if (end >= length) return null
+      index = skipBlank(end + 1)
     }
+    if (src[index] !== ")") return null
+    return { href: decodeEntities(unescape(hrefFrom, hrefTo)), end: index + 1 }
   }
-  while (index < src.length && /[ \t\n]/.test(src[index] ?? "")) index++
-  const quote = src[index]
-  if (quote === '"' || quote === "'" || quote === "(") {
-    const closer = quote === "(" ? ")" : quote
-    const end = src.indexOf(closer, index + 1)
-    if (end === -1) return null
-    index = end + 1
-    while (index < src.length && /[ \t\n]/.test(src[index] ?? "")) index++
-  }
-  if (src[index] !== ")") return null
-  return { href: decodeEntities(href), end: index + 1 }
 }
 
 const isDelim = (item: InlineItem | undefined): item is Delim =>
@@ -589,56 +756,135 @@ const delimMark = (ch: Delim["ch"], strong: boolean) => {
   return strong ? coreMarks.strong.create() : coreMarks.em.create()
 }
 
-// CommonMark's "process emphasis", run over one bracket-free slice.
-const processEmphasis = (items: InlineItem[]) => {
-  for (let closerIndex = 0; closerIndex < items.length; closerIndex++) {
-    const closer = items[closerIndex]
-    if (!isDelim(closer) || !closer.canClose) continue
-    let matched = false
-    for (let openerIndex = closerIndex - 1; openerIndex >= 0; openerIndex--) {
-      const opener = items[openerIndex]
-      if (!isDelim(opener) || opener.ch !== closer.ch || !opener.canOpen) continue
-      if (closer.ch === "~") {
-        if (opener.n !== closer.n || opener.n > 2) continue
-      } else if (
-        (opener.canClose || closer.canOpen) &&
-        (opener.n + closer.n) % 3 === 0 &&
-        !(opener.n % 3 === 0 && closer.n % 3 === 0)
-      ) {
-        continue
-      }
+const canPair = (
+  opener: Pick<Delim, "n" | "canClose">,
+  closer: Pick<Delim, "ch" | "n" | "canOpen">
+) => {
+  if (closer.ch === "~") return opener.n === closer.n && opener.n <= 2
+  return !(
+    (opener.canClose || closer.canOpen) &&
+    (opener.n + closer.n) % 3 === 0 &&
+    !(opener.n % 3 === 0 && closer.n % 3 === 0)
+  )
+}
+
+// Whether an opener can pair with a closer depends only on its character, whether it can also
+// close, and its run length (exactly for "~", modulo 3 otherwise).
+type OpenerShape = { ch: Delim["ch"]; canClose: boolean; n: number }
+
+const openerShapes: readonly OpenerShape[] = [
+  ...(["*", "_"] as const).flatMap((ch) =>
+    [false, true].flatMap((canClose) => [0, 1, 2].map((n) => ({ ch, canClose, n })))
+  ),
+  { ch: "~", canClose: false, n: 1 },
+  { ch: "~", canClose: false, n: 2 },
+]
+
+const openerShapeOf = (delim: Delim) =>
+  openerShapes.findIndex((shape) =>
+    delim.ch === "~"
+      ? shape.ch === "~" && shape.n === delim.n
+      : shape.ch === delim.ch && shape.canClose === delim.canClose && shape.n === delim.n % 3
+  )
+
+const asText = (item: InlineItem): InlineItem => {
+  if (isDelim(item)) return { t: "text", s: item.ch.repeat(item.n) }
+  if (item.t === "bracket") return { t: "text", s: "[" }
+  if (item.t === "tag") return { t: "text", s: item.raw }
+  return item
+}
+
+// CommonMark's "process emphasis", run over one bracket-free slice. Items are moved into `out`
+// as they are passed, and each open delimiter is filed by shape, so finding a closer's opener
+// takes a look at the top of a handful of stacks rather than a walk back over every item.
+const processEmphasis = (items: readonly InlineItem[]) => {
+  const out: InlineItem[] = []
+  const openers = openerShapes.map((): number[] => [])
+  const fileOpener = (delim: Delim) => {
+    const shape = openerShapeOf(delim)
+    if (shape !== -1) openers[shape]?.push(out.length - 1)
+  }
+  const nearestOpener = (closer: Delim) => {
+    let nearest = -1
+    openerShapes.forEach((shape, index) => {
+      if (shape.ch !== closer.ch || !canPair(shape, closer)) return
+      const top = openers[index]?.at(-1) ?? -1
+      if (top > nearest) nearest = top
+    })
+    return nearest
+  }
+  for (const item of items) {
+    if (!isDelim(item)) {
+      out.push(item)
+      continue
+    }
+    const closer = item
+    while (closer.canClose && closer.n > 0) {
+      const openerIndex = nearestOpener(closer)
+      const opener = out[openerIndex]
+      if (!isDelim(opener)) break
       const used =
         closer.ch === "~" ? opener.n : opener.n >= 2 && closer.n >= 2 ? 2 : 1
-      const inner = items.slice(openerIndex + 1, closerIndex)
-      const wrap: InlineItem = {
-        t: "wrap",
-        mark: delimMark(closer.ch, used === 2),
-        children: inner.map((item) =>
-          isDelim(item) ? { t: "text", s: item.ch.repeat(item.n) } : item
-        ),
+      const inner = out.splice(openerIndex + 1)
+      for (const stack of openers) {
+        while ((stack.at(-1) ?? -1) >= openerIndex) stack.pop()
       }
       opener.n -= used
       closer.n -= used
-      const replacement: InlineItem[] = []
-      if (opener.n > 0) replacement.push(opener)
-      replacement.push(wrap)
-      if (closer.n > 0) replacement.push(closer)
-      items.splice(openerIndex, closerIndex - openerIndex + 1, ...replacement)
-      closerIndex = openerIndex + replacement.length - (closer.n > 0 ? 2 : 1)
-      matched = true
-      break
+      if (opener.n > 0) fileOpener(opener)
+      else out.pop()
+      out.push({
+        t: "wrap",
+        mark: delimMark(closer.ch, used === 2),
+        children: inner.map((child) =>
+          isDelim(child) ? { t: "text", s: child.ch.repeat(child.n) } : child
+        ),
+      })
     }
-    if (!matched && !closer.canOpen) {
-      items[closerIndex] = { t: "text", s: closer.ch.repeat(closer.n) }
+    if (closer.n === 0) continue
+    if (closer.canClose && !closer.canOpen) {
+      out.push({ t: "text", s: closer.ch.repeat(closer.n) })
+      continue
     }
+    out.push(closer)
+    if (closer.canOpen) fileOpener(closer)
   }
-  for (let index = 0; index < items.length; index++) {
-    const item = items[index]
-    if (isDelim(item)) items[index] = { t: "text", s: item.ch.repeat(item.n) }
-    else if (item?.t === "bracket") items[index] = { t: "text", s: "[" }
-    else if (item?.t === "tag") items[index] = { t: "text", s: item.raw }
+  return out.map(asText)
+}
+
+const isSpaceOrTab = (char: string | undefined) => char === " " || char === "\t"
+
+const trailingSpaceStart = (value: string) => {
+  let end = value.length
+  while (end > 0 && isSpaceOrTab(value[end - 1])) end--
+  return end
+}
+
+const backtickRunsByLength = (src: string) => {
+  const runs = new Map<number, number[]>()
+  for (let index = 0; index < src.length; ) {
+    if (src[index] !== "`") {
+      index++
+      continue
+    }
+    const start = index
+    while (src[index] === "`") index++
+    const starts = runs.get(index - start) ?? []
+    starts.push(start)
+    runs.set(index - start, starts)
   }
-  return items
+  return runs
+}
+
+const firstAtOrAfter = (sorted: readonly number[], min: number) => {
+  let low = 0
+  let high = sorted.length
+  while (low < high) {
+    const middle = (low + high) >> 1
+    if ((sorted[middle] ?? min) < min) low = middle + 1
+    else high = middle
+  }
+  return sorted[low] ?? -1
 }
 
 const tokenizeInline = (src: string) => {
@@ -648,44 +894,56 @@ const tokenizeInline = (src: string) => {
     if (text) items.push({ t: "text", s: text })
     text = ""
   }
-  const closeBracket = (index: number) => {
-    let bracketIndex = -1
-    for (let i = items.length - 1; i >= 0; i--) {
-      if (items[i]?.t === "bracket") {
-        bracketIndex = i
-        break
-      }
+  // Items only ever change at the end of the list, so these indexes stay put until cut off.
+  const bracketsAt: number[] = []
+  const tagsAt: Record<MarkName, number[]> = { strong: [], em: [], strike: [], link: [] }
+  const cut = (from: number) => {
+    const taken = items.splice(from)
+    for (const stack of [bracketsAt, ...Object.values(tagsAt)]) {
+      while ((stack.at(-1) ?? -1) >= from) stack.pop()
     }
+    return taken
+  }
+  const parseLinkTail = linkTailParser(src)
+  const parseAtomTag = atomTagParser(src)
+  const parseCodeElement = codeElementParser(src)
+  let backtickRuns: Map<number, number[]> | null = null
+  const closingBacktickRun = (length: number, from: number) => {
+    backtickRuns ??= backtickRunsByLength(src)
+    return firstAtOrAfter(backtickRuns.get(length) ?? [], from)
+  }
+
+  const closeBracket = (index: number) => {
+    const bracketIndex = bracketsAt.at(-1) ?? -1
     const bracket = items[bracketIndex]
     if (bracketIndex === -1 || bracket?.t !== "bracket") return null
-    const tail = bracket.active ? parseLinkTail(src, index + 1) : null
+    const tail = bracket.active ? parseLinkTail(index + 1) : null
     if (!tail) {
       items[bracketIndex] = { t: "text", s: "[" }
+      bracketsAt.pop()
       return null
     }
-    const children = processEmphasis(items.splice(bracketIndex + 1))
-    items.pop()
+    const children = processEmphasis(cut(bracketIndex + 1))
+    cut(bracketIndex)
     const href = tail.href.trim()
     if (href && isSafeHref(href)) {
       items.push({ t: "wrap", mark: coreMarks.link.create({ href }), children })
-      for (const item of items) if (item.t === "bracket") item.active = false
+      // Brackets go inactive together, so the active ones are always the top of the stack.
+      for (let i = bracketsAt.length - 1; i >= 0; i--) {
+        const open = items[bracketsAt[i] ?? -1]
+        if (open?.t !== "bracket" || !open.active) break
+        open.active = false
+      }
     } else {
       items.push(...children)
     }
     return tail.end
   }
   const closeTag = (mark: MarkName) => {
-    let tagIndex = -1
-    for (let i = items.length - 1; i >= 0; i--) {
-      const item = items[i]
-      if (item?.t === "tag" && item.mark === mark) {
-        tagIndex = i
-        break
-      }
-    }
+    const tagIndex = tagsAt[mark].at(-1) ?? -1
     if (tagIndex === -1) return false
-    const children = processEmphasis(items.splice(tagIndex + 1))
-    items.pop()
+    const children = processEmphasis(cut(tagIndex + 1))
+    cut(tagIndex)
     items.push({ t: "wrap", mark: coreMarks[mark].create(), children })
     return true
   }
@@ -712,8 +970,9 @@ const tokenizeInline = (src: string) => {
       continue
     }
     if (char === "\n") {
-      text = text.replace(/[ \t]+$/, "")
-      text += " "
+      text = text.slice(0, trailingSpaceStart(text))
+      flush()
+      text = " "
       index++
       while (src[index] === " " || src[index] === "\t") index++
       continue
@@ -728,18 +987,7 @@ const tokenizeInline = (src: string) => {
     }
     if (char === "`") {
       const run = /^`+/.exec(src.slice(index))?.[0] ?? "`"
-      let search = index + run.length
-      let end = -1
-      while (search < src.length) {
-        const found = src.indexOf(run, search)
-        if (found === -1) break
-        const after = /^`+/.exec(src.slice(found))?.[0] ?? ""
-        if (after.length === run.length) {
-          end = found
-          break
-        }
-        search = found + after.length
-      }
+      const end = closingBacktickRun(run.length, index + run.length)
       if (end === -1) {
         text += run
         index += run.length
@@ -776,6 +1024,7 @@ const tokenizeInline = (src: string) => {
     }
     if (char === "[") {
       flush()
+      bracketsAt.push(items.length)
       items.push({ t: "bracket", active: true })
       index++
       continue
@@ -793,7 +1042,7 @@ const tokenizeInline = (src: string) => {
     }
     if (char === "<") {
       const rest = src.slice(index)
-      const atom = parseAtomTag(src, index)
+      const atom = parseAtomTag(index)
       if (atom) {
         flush()
         items.push({ t: "atom", node: atom.node })
@@ -807,11 +1056,11 @@ const tokenizeInline = (src: string) => {
         index += br[0].length
         continue
       }
-      const code = /^<code>([\s\S]*?)<\/code>/i.exec(rest)
+      const code = parseCodeElement(index)
       if (code) {
         flush()
-        items.push({ t: "code", s: decodeEntities(code[1] ?? "") })
-        index += code[0].length
+        items.push({ t: "code", s: decodeEntities(code.content) })
+        index += code.length
         continue
       }
       const tag = /^<(\/?)([a-z]+)>/i.exec(rest)
@@ -821,6 +1070,7 @@ const tokenizeInline = (src: string) => {
         if (tag[1]) {
           if (!closeTag(mark)) text += tag[0]
         } else {
+          tagsAt[mark].push(items.length)
           items.push({ t: "tag", mark, raw: tag[0] })
         }
         index += tag[0].length
@@ -901,8 +1151,41 @@ const isBlank = (line: string) => /^[ \t]*$/.test(line)
 
 const indentOf = (line: string) => /^ */.exec(line)?.[0].length ?? 0
 
+const trimSpacesAndTabs = (line: string) => {
+  let start = 0
+  while (start < line.length && isSpaceOrTab(line[start])) start++
+  return line.slice(start, Math.max(start, trailingSpaceStart(line)))
+}
+
+// Hand-written because the equivalent regex backtracks over every space in a long line:
+// /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/
+const parseHeading = (line: string) => {
+  let index = 0
+  while (index < 3 && line[index] === " ") index++
+  const hashesStart = index
+  while (line[index] === "#") index++
+  const level = index - hashesStart
+  if (level < 1 || level > 6) return null
+  const end = trailingSpaceStart(line)
+  if (end <= index) return { level, text: "" }
+  if (!isSpaceOrTab(line[index])) return null
+  while (isSpaceOrTab(line[index])) index++
+  const text = line.slice(index, end)
+  if (/[\n\r\u2028\u2029]/.test(text)) return null
+  return { level, text }
+}
+
+// Same as text.replace(/(?:^|[ \t]+)#+[ \t]*$/, "") on text with no space at either end.
+const withoutClosingHashes = (text: string) => {
+  let hashes = text.length
+  while (hashes > 0 && text[hashes - 1] === "#") hashes--
+  if (hashes === text.length) return text
+  if (hashes === 0) return ""
+  if (!isSpaceOrTab(text[hashes - 1])) return text
+  return text.slice(0, trailingSpaceStart(text.slice(0, hashes)))
+}
+
 const FENCE_OPEN = /^( {0,3})(`{3,}|~{3,})(.*)$/
-const HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/
 const THEMATIC_BREAK = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/
 const BLOCKQUOTE = /^ {0,3}>/
 const DRAWING = /^ {0,3}<bios-drawing\b([^>]*?)\/?>(?:\s*<\/bios-drawing>)?\s*$/i
@@ -929,7 +1212,7 @@ const isFenceClose = (line: string, fence: string) => {
 
 const startsBlock = (line: string) =>
   fenceInfo(line) !== null ||
-  HEADING.test(line) ||
+  parseHeading(line) !== null ||
   THEMATIC_BREAK.test(line) ||
   BLOCKQUOTE.test(line) ||
   DRAWING.test(line) ||
@@ -962,11 +1245,54 @@ const asParagraphs = (blocks: readonly Node[]): Node[] =>
     return asParagraphs(children)
   })
 
-const findDetailsEnd = (lines: readonly string[], start: number) => {
-  let depth = 0
+// A stretch of a shared line array, optionally led by one line from outside it (the text after
+// a <details> tag). Details bodies are views rather than copies, so nesting them doesn't copy
+// the rest of the document once per level.
+type LineView = {
+  source: readonly string[]
+  head: string | null
+  from: number
+  to: number
+}
+
+const allLines = (source: readonly string[]): LineView => ({
+  source,
+  head: null,
+  from: 0,
+  to: source.length,
+})
+
+const viewLength = (view: LineView) => (view.head === null ? 0 : 1) + view.to - view.from
+
+const sourceIndex = (view: LineView, index: number) =>
+  view.from + index - (view.head === null ? 0 : 1)
+
+const viewIndex = (view: LineView, source: number) =>
+  source - view.from + (view.head === null ? 0 : 1)
+
+const viewLine = (view: LineView, index: number) => {
+  if (index < 0 || index >= viewLength(view)) return ""
+  if (view.head !== null && index === 0) return view.head
+  return view.source[sourceIndex(view, index)] ?? ""
+}
+
+type DetailsEnd = { at: number } | { noneBefore: number }
+
+// Nested details bodies would each rescan to their close. A scan already passes every nested
+// opener with no fence open, which is exactly how a scan starting after that opener begins,
+// so it records where each nested body ends on the way.
+const detailsEnds = new WeakMap<readonly string[], Map<number, DetailsEnd>>()
+
+const findDetailsEnd = (source: readonly string[], start: number, to: number) => {
+  const known = detailsEnds.get(source) ?? new Map<number, DetailsEnd>()
+  detailsEnds.set(source, known)
+  const recorded = known.get(start)
+  if (recorded && "at" in recorded) return Math.min(recorded.at, to)
+  if (recorded && recorded.noneBefore >= to) return to
+  const nestedStarts: number[] = []
   let fence: string | null = null
-  for (let index = start; index < lines.length; index++) {
-    const line = lines[index] ?? ""
+  for (let index = start; index < to; index++) {
+    const line = source[index] ?? ""
     if (fence !== null) {
       if (isFenceClose(line, fence)) fence = null
       continue
@@ -976,13 +1302,23 @@ const findDetailsEnd = (lines: readonly string[], start: number) => {
       fence = open.fence
       continue
     }
-    if (DETAILS_OPEN.test(line)) depth++
+    if (DETAILS_OPEN.test(line)) nestedStarts.push(index + 1)
     else if (DETAILS_CLOSE.test(line)) {
-      if (depth === 0) return index
-      depth--
+      const nested = nestedStarts.pop()
+      if (nested === undefined) {
+        known.set(start, { at: index })
+        return index
+      }
+      known.set(nested, { at: index })
     }
   }
-  return lines.length
+  for (const nested of [start, ...nestedStarts]) {
+    const earlier = known.get(nested)
+    if (!earlier || ("noneBefore" in earlier && earlier.noneBefore < to)) {
+      known.set(nested, { noneBefore: to })
+    }
+  }
+  return to
 }
 
 type ListFamily = { ordered: boolean; char: string; task: boolean }
@@ -1021,10 +1357,42 @@ const listMarkerOf = (line: string) => {
 const sameFamily = (a: ListFamily, b: ListFamily) =>
   a.ordered === b.ordered && a.char === b.char && a.task === b.task
 
-function parseBlockLines(
-  lines: readonly string[],
-  context: BuildContext
-): Node[] {
+// Kept out of parseBlockLines so that its stack frame, which nested details multiply, stays small.
+const detailsParts = (lines: LineView, index: number, details: RegExpExecArray) => {
+  const bodyFrom = sourceIndex(lines, index + 1)
+  const bodyTo = findDetailsEnd(lines.source, bodyFrom, lines.to)
+  const inner: LineView = {
+    source: lines.source,
+    head: details[2] ?? "",
+    from: bodyFrom,
+    to: bodyTo,
+  }
+  let firstContent = 0
+  while (firstContent < viewLength(inner) && isBlank(viewLine(inner, firstContent))) {
+    firstContent++
+  }
+  const summaryMatch =
+    firstContent < viewLength(inner) ? SUMMARY.exec(viewLine(inner, firstContent)) : null
+  return {
+    open: parseAttributes(details[1] ?? "").has("open"),
+    next: viewIndex(lines, bodyTo) + 1,
+    summary: summaryMatch
+      ? coreNodes.paragraph.create(null, parseInline(summaryMatch[1] ?? ""))
+      : coreNodes.paragraph.create(),
+    // Only blank lines come before the summary, and leading blank lines parse to nothing, so
+    // the body can start right after it.
+    body: summaryMatch
+      ? {
+          source: lines.source,
+          head: null,
+          from: firstContent === 0 ? bodyFrom : sourceIndex(inner, firstContent) + 1,
+          to: bodyTo,
+        }
+      : inner,
+  }
+}
+
+function parseBlockLines(lines: LineView, context: BuildContext): Node[] {
   const blocks: Node[] = []
   let pendingId: string | null = null
   const push = (node: Node) => {
@@ -1032,8 +1400,8 @@ function parseBlockLines(
     pendingId = null
   }
   let index = 0
-  while (index < lines.length) {
-    const line = lines[index] ?? ""
+  while (index < viewLength(lines)) {
+    const line = viewLine(lines, index)
     if (isBlank(line)) {
       index++
       continue
@@ -1050,8 +1418,8 @@ function parseBlockLines(
     if (fence) {
       const body: string[] = []
       index++
-      while (index < lines.length && !isFenceClose(lines[index] ?? "", fence.fence)) {
-        const bodyLine = lines[index] ?? ""
+      while (index < viewLength(lines) && !isFenceClose(viewLine(lines, index), fence.fence)) {
+        const bodyLine = viewLine(lines, index)
         const strip = Math.min(fence.indent, indentOf(bodyLine))
         body.push(bodyLine.slice(strip))
         index++
@@ -1068,13 +1436,12 @@ function parseBlockLines(
       continue
     }
 
-    const heading = HEADING.exec(line)
+    const heading = parseHeading(line)
     if (heading) {
-      const raw = (heading[2] ?? "").replace(/(?:^|[ \t]+)#+[ \t]*$/, "")
       push(
         coreNodes.heading.create(
-          { level: (heading[1] ?? "#").length },
-          parseInline(raw)
+          { level: heading.level },
+          parseInline(withoutClosingHashes(heading.text))
         )
       )
       index++
@@ -1089,11 +1456,11 @@ function parseBlockLines(
 
     if (BLOCKQUOTE.test(line)) {
       const inner: string[] = []
-      while (index < lines.length && BLOCKQUOTE.test(lines[index] ?? "")) {
-        inner.push((lines[index] ?? "").replace(/^ {0,3}> ?/, ""))
+      while (index < viewLength(lines) && BLOCKQUOTE.test(viewLine(lines, index))) {
+        inner.push(viewLine(lines, index).replace(/^ {0,3}> ?/, ""))
         index++
       }
-      const paragraphs = asParagraphs(parseBlockLines(inner, context))
+      const paragraphs = asParagraphs(parseBlockLines(allLines(inner), context))
       push(
         coreNodes.blockquote.create(
           null,
@@ -1115,22 +1482,12 @@ function parseBlockLines(
 
     const details = DETAILS_OPEN.exec(line)
     if (details) {
-      const open = parseAttributes(details[1] ?? "").has("open")
-      const end = findDetailsEnd(lines, index + 1)
-      const inner = [details[2] ?? "", ...lines.slice(index + 1, end)]
-      index = end + 1
-      let summary: Node = coreNodes.paragraph.create()
-      const firstContent = inner.findIndex((innerLine) => !isBlank(innerLine))
-      const summaryMatch =
-        firstContent === -1 ? null : SUMMARY.exec(inner[firstContent] ?? "")
-      if (summaryMatch) {
-        summary = coreNodes.paragraph.create(null, parseInline(summaryMatch[1] ?? ""))
-        inner.splice(firstContent, 1)
-      }
+      const parts = detailsParts(lines, index, details)
+      index = parts.next
       push(
-        coreNodes.collapsible.create({ open }, [
-          summary,
-          ...parseBlockLines(inner, context),
+        coreNodes.collapsible.create({ open: parts.open }, [
+          parts.summary,
+          ...parseBlockLines(parts.body, context),
         ])
       )
       continue
@@ -1146,13 +1503,13 @@ function parseBlockLines(
     if (marker) {
       const family = marker.family
       const items: Node[] = []
-      while (index < lines.length) {
-        const current = listMarkerOf(lines[index] ?? "")
+      while (index < viewLength(lines)) {
+        const current = listMarkerOf(viewLine(lines, index))
         if (!current || !sameFamily(current.family, family)) break
         const itemLines = [current.rest]
         index++
-        while (index < lines.length) {
-          const next = lines[index] ?? ""
+        while (index < viewLength(lines)) {
+          const next = viewLine(lines, index)
           if (isBlank(next)) {
             itemLines.push("")
             index++
@@ -1169,8 +1526,8 @@ function parseBlockLines(
           itemLines.pop()
         }
         const children = current.rest.trim()
-          ? parseBlockLines(itemLines, context)
-          : [coreNodes.paragraph.create(), ...parseBlockLines(itemLines.slice(1), context)]
+          ? parseBlockLines(allLines(itemLines), context)
+          : [coreNodes.paragraph.create(), ...parseBlockLines(allLines(itemLines.slice(1)), context)]
         if (children[0]?.type !== coreNodes.paragraph) {
           children.unshift(coreNodes.paragraph.create())
         }
@@ -1192,8 +1549,8 @@ function parseBlockLines(
 
     const paragraph: string[] = [line]
     index++
-    while (index < lines.length) {
-      const next = lines[index] ?? ""
+    while (index < viewLength(lines)) {
+      const next = viewLine(lines, index)
       if (isBlank(next) || startsBlock(next)) break
       paragraph.push(next)
       index++
@@ -1202,7 +1559,7 @@ function parseBlockLines(
       coreNodes.paragraph.create(
         null,
         parseInline(
-          paragraph.map((part) => part.replace(/^[ \t]+|[ \t]+$/g, "")).join("\n")
+          paragraph.map(trimSpacesAndTabs).join("\n")
         )
       )
     )
@@ -1239,7 +1596,7 @@ const parseMarkdownBlocksWithoutIds = (
   options: MarkdownParseOptions = {}
 ) =>
   atLeastOneBlock(
-    parseBlockLines(splitLines(markdown), {
+    parseBlockLines(allLines(splitLines(markdown)), {
       existingDrawings: options.existingDrawings ?? new Map(),
     })
   )

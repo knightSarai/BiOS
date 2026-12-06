@@ -205,15 +205,39 @@ describe("fileServingPolicy", () => {
     expect(policy.headers["Content-Security-Policy"]).toBe(PDF_CSP)
   })
 
-  it.each(["image/svg+xml", "text/html", "application/javascript", "application/octet-stream"])(
-    "forces %s to download in a sandbox",
-    (mimeType) => {
-      const policy = fileServingPolicy(mimeType, { filename: "file" })
-      expect(policy.disposition).toBe("attachment")
-      expect(policy.headers["Content-Disposition"]).toMatch(/^attachment; /)
-      expect(policy.headers["Content-Security-Policy"]).toBe(SANDBOX_CSP)
-    }
-  )
+  it.each([
+    "image/svg+xml",
+    "text/html",
+    "application/javascript",
+    "text/javascript",
+    "text/css",
+    "audio/ogg",
+    "application/octet-stream",
+  ])("forces %s to download as an opaque octet stream in a sandbox", (mimeType) => {
+    const policy = fileServingPolicy(mimeType, { filename: "file" })
+    expect(policy.disposition).toBe("attachment")
+    expect(policy.headers["Content-Type"]).toBe("application/octet-stream")
+    expect(policy.headers["Content-Disposition"]).toMatch(/^attachment; /)
+    expect(policy.headers["Content-Security-Policy"]).toBe(SANDBOX_CSP)
+    expect(policy.headers["X-Content-Type-Options"]).toBe("nosniff")
+  })
+
+  it.each([
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/avif",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/webm",
+    "video/mp4",
+    "video/webm",
+    "application/pdf",
+  ])("keeps the inline type %s, even on download", (mimeType) => {
+    expect(fileServingPolicy(mimeType).headers["Content-Type"]).toBe(mimeType)
+    expect(fileServingPolicy(mimeType, { download: true }).headers["Content-Type"]).toBe(mimeType)
+  })
 
   it("downloads any type when asked", () => {
     expect(fileServingPolicy("image/png", { download: true }).disposition).toBe("attachment")

@@ -12,12 +12,14 @@ import {
   type WorkspaceRegistry,
 } from "@knight-os/server/db/workspace-registry"
 import {
+  BlobAlreadyExistsError,
   blobStore as defaultBlobStore,
   canAccessFile,
   fileServingPolicy,
   logger,
   receiveLocalUpload,
   resolveBlobsDir,
+  resolveFilesBaseUrl,
   resolveFilesSigningSecret,
   runWorkspaceFileGc,
   verifyLocalUploadToken,
@@ -27,6 +29,7 @@ import {
   type WorkspaceFileGcResult,
 } from "@knight-os/server/services"
 import { z } from "zod"
+import { buildFileUrl } from "./file-url"
 
 export const MEDIA_COOKIE_NAME = "bios_media"
 
@@ -54,8 +57,10 @@ export const parseFileSplat = (splat: string) => {
   if (segments.length < 2 || segments.length > 3) return null
   const [workspaceId, fileId, filename] = segments as [string, string, string | undefined]
   if (!ID_SEGMENT.test(workspaceId) || !ID_SEGMENT.test(fileId)) return null
-  if (filename !== undefined && filename.length === 0) return null
-  return { workspaceId, fileId }
+  if (filename !== undefined && (filename.length === 0 || filename === "." || filename === "..")) {
+    return null
+  }
+  return { workspaceId, fileId, filename }
 }
 
 const bearerToken = (request: Request) => {
@@ -148,6 +153,30 @@ export const handleFileServe = async (
   })
 }
 
+export type AppOriginFileServeDeps = FileServeDeps & { filesBaseUrl?: string | null }
+
+// With a files host configured, the app origin never serves bytes: an inline PDF here would run with the app's origin.
+// Redirecting before auth answers every id the same way, so it reveals nothing about which files exist.
+export const handleAppOriginFileServe = async (
+  request: Request,
+  splat: string,
+  deps: AppOriginFileServeDeps = {}
+) => {
+  const filesBaseUrl = deps.filesBaseUrl === undefined ? resolveFilesBaseUrl() : deps.filesBaseUrl
+  if (filesBaseUrl === null) return handleFileServe(request, splat, deps)
+
+  const target = parseFileSplat(splat)
+  if (!target) return status(404)
+  const location = buildFileUrl({
+    baseUrl: filesBaseUrl,
+    workspaceId: target.workspaceId,
+    fileId: target.fileId,
+    ...(target.filename !== undefined && { filename: target.filename }),
+    download: new URL(request.url).searchParams.get("download") === "1",
+  })
+  return status(302, { Location: location })
+}
+
 export type MediaCookieDeps = {
   appOrigin?: string
   secret?: string
@@ -233,6 +262,7 @@ export const handleLocalUploadPut = async (
   try {
     await receiveLocalUpload(blobsDir, payload, request.body ?? new Uint8Array())
   } catch (error) {
+    if (error instanceof BlobAlreadyExistsError) return status(409)
     if (error instanceof BadRequestError) return status(400)
     throw error
   }

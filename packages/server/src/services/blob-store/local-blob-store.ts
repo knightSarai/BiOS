@@ -1,5 +1,15 @@
 import { randomUUID } from "node:crypto"
-import { mkdir, open, readFile, rename, rm, stat, writeFile, type FileHandle } from "node:fs/promises"
+import {
+  link,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+  type FileHandle,
+} from "node:fs/promises"
 import { dirname, isAbsolute, resolve, sep } from "node:path"
 import { z } from "zod"
 import { resolveDataPath } from "@knight-os/auth/sqlite"
@@ -8,6 +18,7 @@ import { BadRequestError } from "@knight-os/core/errors"
 import { resolveFilesSigningSecret } from "../files/media-token"
 import { nowUnixSeconds, signCompactToken, verifyCompactToken } from "../files/signed-token"
 import {
+  BlobAlreadyExistsError,
   BlobTooLargeError,
   InvalidBlobKeyError,
   type BlobHead,
@@ -57,6 +68,9 @@ export const resolveBlobPath = (dir: string, key: string) => {
 
 const isMissing = (error: unknown) =>
   error instanceof Error && "code" in error && error.code === "ENOENT"
+
+const isAlreadyExisting = (error: unknown) =>
+  error instanceof Error && "code" in error && error.code === "EEXIST"
 
 const statOrNull = async (path: string) => {
   try {
@@ -165,12 +179,18 @@ export const receiveLocalUpload = async (
     await writeFile(tempMeta, JSON.stringify({ contentType: payload.contentType }), {
       flag: "wx",
     })
+    // link() fails with EEXIST atomically, unlike rename(), so a finalized blob is never replaced.
+    try {
+      await link(tempBlob, path)
+    } catch (error) {
+      if (isAlreadyExisting(error)) throw new BlobAlreadyExistsError()
+      throw error
+    }
+    // Only the writer that won the link reaches the sidecar.
     await rename(tempMeta, `${path}${META_SUFFIX}`)
-    await rename(tempBlob, path)
-  } catch (error) {
+  } finally {
     await rm(tempBlob, { force: true })
     await rm(tempMeta, { force: true })
-    throw error
   }
 
   return { sizeBytes: payload.contentLength, contentType: payload.contentType }

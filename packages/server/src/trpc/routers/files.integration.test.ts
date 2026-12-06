@@ -187,6 +187,25 @@ describe("files upload flow", () => {
     expect(file).toMatchObject({ mimeType: "text/html", width: null, height: null })
   })
 
+  it("keeps a declared script type on the row for display", async () => {
+    const world = await setup("files-script")
+    const prepared = await uploadFile(world, {
+      body: new TextEncoder().encode("console.log('hi')\n"),
+      mimeType: "text/javascript",
+      filename: "app.js",
+    })
+
+    const { file } = await world.caller.files.finalizeUpload({
+      workspace: world.workspace.slug,
+      fileId: prepared.fileId,
+    })
+
+    expect(file.mimeType).toBe("text/javascript")
+    expect(
+      await world.data.files.get({ workspace: world.workspace.slug, id: prepared.fileId })
+    ).toMatchObject({ mimeType: "text/javascript" })
+  })
+
   it("refuses to finalize before the bytes arrive", async () => {
     const world = await setup("files-early")
     const prepared = await world.caller.files.prepareUpload({

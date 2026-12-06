@@ -8,7 +8,7 @@ import {
   UploadSizeMismatchError,
   verifyLocalUploadToken,
 } from "./local-blob-store"
-import { BlobTooLargeError, InvalidBlobKeyError } from "./types"
+import { BlobAlreadyExistsError, BlobTooLargeError, InvalidBlobKeyError } from "./types"
 
 const SECRET = "local-blob-store-test-secret"
 const KEY = "ws-workspace-1/0193a8d2-7b6c-7def-8abc-0123456789ab"
@@ -118,6 +118,59 @@ describe("LocalBlobStore", () => {
     )
     expect(await store.head(KEY)).toBeNull()
     expect(readdirSync(join(store.dir, "ws-workspace-1"))).toEqual([])
+  })
+
+  it("refuses to overwrite a stored blob or its metadata and leaves no temp files", async () => {
+    const store = newStore()
+    await upload(store, KEY, "first", "image/png")
+
+    await expect(upload(store, KEY, "evil!", "image/png")).rejects.toBeInstanceOf(
+      BlobAlreadyExistsError
+    )
+    await expect(upload(store, KEY, "<html>", "text/html")).rejects.toBeInstanceOf(
+      BlobAlreadyExistsError
+    )
+
+    expect(await store.head(KEY)).toEqual({ sizeBytes: 5, contentType: "image/png" })
+    expect(await readText((await store.getStream(KEY))!.body)).toBe("first")
+    expect(readdirSync(join(store.dir, "ws-workspace-1")).sort()).toEqual([
+      "0193a8d2-7b6c-7def-8abc-0123456789ab",
+      "0193a8d2-7b6c-7def-8abc-0123456789ab.meta.json",
+    ])
+  })
+
+  it("lets exactly one of two concurrent uploads to the same key win", async () => {
+    const store = newStore()
+    const results = await Promise.allSettled([
+      upload(store, KEY, "aaaaa"),
+      upload(store, KEY, "bbbbb"),
+    ])
+
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1)
+    const rejected = results.find((result) => result.status === "rejected")
+    expect(rejected?.reason).toBeInstanceOf(BlobAlreadyExistsError)
+    expect(["aaaaa", "bbbbb"]).toContain(await readText((await store.getStream(KEY))!.body))
+  })
+
+  it("keeps a key writable after a failed first upload", async () => {
+    const store = newStore()
+    const payload = { key: KEY, contentType: "text/plain", contentLength: 5, exp: 0 }
+
+    await expect(receiveLocalUpload(store.dir, payload, streamOf("ab"))).rejects.toBeInstanceOf(
+      UploadSizeMismatchError
+    )
+    await receiveLocalUpload(store.dir, payload, bytes("hello"))
+
+    expect(await readText((await store.getStream(KEY))!.body)).toBe("hello")
+  })
+
+  it("can store a key again after it was deleted", async () => {
+    const store = newStore()
+    await upload(store, KEY, "first")
+    await store.delete(KEY)
+    await upload(store, KEY, "again")
+
+    expect(await readText((await store.getStream(KEY))!.body)).toBe("again")
   })
 
   it.each([

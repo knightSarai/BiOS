@@ -57,6 +57,8 @@ type UploadFileOptions = {
 const OCTET_STREAM = "application/octet-stream"
 // A PUT that starts this close to expiry may be cut off before the bytes land.
 const UPLOAD_URL_MARGIN_SECONDS = 30
+// Storage refuses to overwrite a key (S3 412, local 409): an earlier PUT whose answer was lost may have landed, so finalize decides.
+const ALREADY_STORED_STATUSES: ReadonlySet<number> = new Set([409, 412])
 
 const fileUploadsAtom = atom<Record<string, FileUploadEntry>>({})
 
@@ -103,7 +105,7 @@ const putBytes = (
   file: File,
   onProgress: (progress: number) => void
 ) =>
-  new Promise<void>((resolve, reject) => {
+  new Promise<"stored" | "already-stored">((resolve, reject) => {
     const request = new XMLHttpRequest()
     request.open(prepared.method, prepared.uploadUrl)
     for (const [name, value] of Object.entries(prepared.headers)) {
@@ -119,7 +121,9 @@ const putBytes = (
       }
     })
     request.addEventListener("load", () => {
-      if (request.status >= 200 && request.status < 300) resolve()
+      if (request.status >= 200 && request.status < 300) resolve("stored")
+      else if (ALREADY_STORED_STATUSES.has(request.status))
+        resolve("already-stored")
       else reject(new UploadRequestError(request.status))
     })
     request.addEventListener("error", () => reject(new UploadRequestError(0)))
@@ -196,10 +200,11 @@ const uploadFile = ({
       }
       const target = prepared
       if (!uploaded) {
-        await putBytes(target, file, (progress) =>
+        const outcome = await putBytes(target, file, (progress) =>
           updateEntry(store, fileId, (entry) => ({ ...entry, progress }))
         )
-        uploaded = true
+        // A refused overwrite stays retryable: if finalize then finds no bytes, retry PUTs again.
+        uploaded = outcome === "stored"
       }
       const meta = await metaPromise
       const finalized = await trpcClient.files.finalizeUpload.mutate({

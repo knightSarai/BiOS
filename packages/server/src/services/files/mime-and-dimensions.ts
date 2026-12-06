@@ -346,7 +346,8 @@ export const fileServingPolicy = (
   return {
     disposition,
     headers: {
-      "Content-Type": normalized,
+      // A declared text/javascript or text/css would otherwise be a valid same-origin script or stylesheet.
+      "Content-Type": inlineAllowed ? normalized : OCTET_STREAM,
       "Content-Disposition": contentDisposition(disposition, options.filename),
       "Content-Security-Policy": csp,
       "X-Content-Type-Options": "nosniff",

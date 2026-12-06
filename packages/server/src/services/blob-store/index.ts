@@ -62,6 +62,7 @@ export {
 } from "./local-blob-store"
 export { createS3BlobStore, createS3Client, type S3BlobStoreOptions } from "./s3-blob-store"
 export {
+  BlobAlreadyExistsError,
   BlobTooLargeError,
   InvalidBlobKeyError,
   type BlobHead,

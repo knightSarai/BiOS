@@ -125,6 +125,7 @@ export type BlobStore = {
 
 - **Production (`S3BlobStore`).** Uses `@aws-sdk/client-s3` and `@aws-sdk/s3-request-presigner`, configured via `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, and `S3_SECRET_ACCESS_KEY`. Works unchanged with Cloudflare R2, Tigris, AWS S3, or MinIO.
 - **Development (`LocalBlobStore`).** Writes files under `data/blobs/` (configurable via `BLOBS_DIR`) and mints an HMAC-signed `PUT /api/files/upload/:token` URL. Local dev runs the exact same presigned PUT flow without cloud credentials.
+- **Write once.** A key is written at most once. `S3BlobStore` signs `If-None-Match: *` into the presigned PUT, so the bucket refuses a second write to the key with `412 Precondition Failed` (AWS S3 can also answer `409 Conflict` when a delete races the write). `LocalBlobStore` commits the upload with an atomic `link()` that fails if the blob already exists and answers `409 Conflict`; the `.meta.json` sidecar is only written by the upload that won that link. A PUT that fails before it completes leaves nothing behind and can be retried with the same URL. The S3 protection depends on the provider honouring `If-None-Match` on `PutObject`: AWS S3 and Cloudflare R2 document it; a provider that ignores the header silently allows the overwrite.
 - **Object keys.** `ws-<workspaceId>/<fileId>`. One DB row maps to one blob, which avoids cross-file reference counting during deletion.
 
 ## Upload flow
@@ -137,7 +138,8 @@ Uploads use a two-step presigned direct PUT plus finalize flow so large files ne
    - Server checks workspace membership, rejects files over `MAX_FILE_SIZE_BYTES` (default 50 MB, configurable via env), inserts a `pending` row in `files`, and returns `{ fileId, uploadUrl, headers, expiresAt }`.
    - If the client supplies `id`, the server validates it is a UUID and does not already exist in the workspace.
 2. **Direct PUT.**
-   - Client sends bytes directly to `uploadUrl`. The presigned signature binds `Content-Length`, so storage rejects mismatched or oversized uploads before finalize runs.
+   - Client sends bytes directly to `uploadUrl` with every header in `headers` (today `Content-Type`, plus `If-None-Match: *` on S3). The presigned signature binds `Content-Length`, `Content-Type`, and `If-None-Match`, so storage rejects mismatched or oversized uploads before finalize runs and a client that drops `If-None-Match` fails the signature check.
+   - A `409` or `412` answer means the key already holds bytes, for example from an earlier PUT whose response was lost. The client goes on to finalize, which verifies the stored size and type; if finalize finds nothing, the client may PUT again.
 3. **Finalize (`finalizeUpload`).**
    - Client calls `finalizeUpload({ workspace, fileId, width?, height?, thumbhash?, attachToOwner? })`.
    - Server calls `BlobStore.head(storageKey)` to confirm the blob landed and verify `sizeBytes`.
@@ -155,6 +157,8 @@ SQLite and Yjs store only `fileId`. Clients derive URLs at render time from `FIL
 
 - **Production:** `https://uploads.<domain>/f/<workspaceId>/<fileId>/<safeFilename>`
 - **Local dev fallback:** `/api/files/<workspaceId>/<fileId>/<safeFilename>`
+
+When `FILES_BASE_URL` is set, `/api/files/<workspaceId>/<fileId>[/<safeFilename>]` on the app origin never serves bytes. It answers `302` with `Cache-Control: no-store` to `<FILES_BASE_URL>/f/<workspaceId>/<fileId>[/<safeFilename>]`, keeping only `?download=1`. The target is built from the configured `FILES_BASE_URL` and the validated ids, never from the request's host, and the redirect is sent before any auth check, so it looks the same for every id and caller. Fetch does not forward an `Authorization` header across that cross-origin redirect, so Bearer clients (mobile, MCP) must build URLs from the `filesBaseUrl` that `mintMediaToken` returns rather than calling `/api/files`.
 
 Appending `<safeFilename>` gives browsers the right default name for "Save Image As...", while the server looks up the object strictly by `workspaceId` and `fileId`. Changing hosts, switching buckets, or enabling the subdomain later requires zero database or document migrations.
 
@@ -180,19 +184,21 @@ Serving uploads on a dedicated subdomain isolates uploaded files from `app.<doma
 
 ### Response headers
 
-Every file response sets `Cache-Control: private, max-age=31536000, immutable` and `X-Content-Type-Options: nosniff`. Disposition and CSP depend on the verified MIME type:
+Every file response sets `Cache-Control: private, max-age=31536000, immutable` and `X-Content-Type-Options: nosniff`. Content type, disposition and CSP depend on the verified MIME type:
 
-| Verified MIME type | `Content-Disposition` | `Content-Security-Policy` |
-| --- | --- | --- |
-| Safe raster images (`png`, `jpeg`, `webp`, `gif`, `avif`) and safe audio/video (`mpeg`, `mp4`, `webm`) | `inline` | `default-src 'none'; sandbox` |
-| `application/pdf` | `inline` | `default-src 'none'; object-src 'self'` |
-| Everything else (including `image/svg+xml`, `text/html`, `application/javascript`) | `attachment` | `default-src 'none'; sandbox` |
+| Verified MIME type | `Content-Type` | `Content-Disposition` | `Content-Security-Policy` |
+| --- | --- | --- | --- |
+| Safe raster images (`png`, `jpeg`, `webp`, `gif`, `avif`) and safe audio/video (`mpeg`, `mp4`, `webm`) | the verified type | `inline` | `default-src 'none'; sandbox` |
+| `application/pdf` | `application/pdf` | `inline` | `default-src 'none'; object-src 'self'` |
+| Everything else (including `image/svg+xml`, `text/html`, `text/javascript`, `text/css`) | `application/octet-stream` | `attachment` | `default-src 'none'; sandbox` |
 
-Adding `sandbox` to a PDF response breaks Chrome's built-in PDF viewer, so inline PDFs rely on the separate `uploads.` origin plus `default-src 'none'; object-src 'self'`. Passing `?download=1` on any file overrides `Content-Disposition` to `attachment; filename="<safeFilename>"` so download buttons work for images and PDFs too.
+Serving everything outside the inline list as `application/octet-stream` keeps an uploaded script or stylesheet from being a valid `<script src>` or `<link rel="stylesheet">` target. The verified or declared type stays in `files.mime_type`, so the UI still shows it and picks icons from it.
+
+Adding `sandbox` to a PDF response breaks Chrome's built-in PDF viewer, so inline PDFs rely on the separate `uploads.` origin plus `default-src 'none'; object-src 'self'`; this is why `/api/files` redirects to the files host whenever `FILES_BASE_URL` is set. Passing `?download=1` on any file overrides `Content-Disposition` to `attachment; filename="<safeFilename>"` so download buttons work for images and PDFs too.
 
 ### Hosting portability
 
-Initially, the main Node/TanStack Start server handles both `app.` and `uploads.`. If you later want edge serving in front of R2, the serving route can move to a small (~50-line) Cloudflare Worker that holds `FILES_SIGNING_SECRET` and the R2 bucket binding. Because object metadata (`Content-Type`, filename) travels with the R2 object and token verification is stateless HMAC, the Worker serves files with zero database queries per request.
+Initially, the main Node/TanStack Start server handles both `app.` and `uploads.`. If you later want edge serving in front of R2, the serving route can move to a small (~50-line) Cloudflare Worker that holds `FILES_SIGNING_SECRET` and the R2 bucket binding. Because object metadata (`Content-Type`, filename) travels with the R2 object and token verification is stateless HMAC, the Worker serves files with zero database queries per request. The object's `Content-Type` is the client-declared type from the upload, so such a Worker must still apply the response header table above (sniffed inline types only, `application/octet-stream` otherwise) rather than pass the stored type through.
 
 ## Production setup
 
@@ -201,7 +207,7 @@ Running file attachments in production takes four pieces and no extra services:
 1. **One private S3-compatible bucket.** Cloudflare R2 is the default recommendation (10 GB free tier, zero egress fees), though Tigris and AWS S3 work unchanged. Keep the bucket private, create an API key with Read & Write access scoped to it, and add one CORS rule so browsers can send direct presigned `PUT` requests:
    - Allowed Origin: `https://app.<yourdomain>`
    - Allowed Methods: `PUT`
-   - Allowed Headers: `Content-Type`, `Content-Length`
+   - Allowed Headers: `Content-Type`, `Content-Length`, `If-None-Match` (the upload sends `If-None-Match: *`, which is not a CORS-safelisted header, so the preflight fails without it)
    - No `GET` CORS is needed because downloads flow through `uploads.<yourdomain>`, not directly from the bucket.
 2. **One DNS record for `uploads.<yourdomain>`.** Point `uploads.<yourdomain>` at the same server hosting the main app and provision TLS for both hosts. Leaving `FILES_BASE_URL` unset falls back to `https://app.<yourdomain>/api/files/...`, so enabling the subdomain later requires no database or document migration.
 3. **Environment variables on the app server.**
@@ -289,7 +295,7 @@ Metadata queries and mutations (`getFile`, `listFilesForOwner`, `attachFile`, `d
 ### Agent MCP
 
 - **Compact document dialect.** Storing only `fileId` and `caption` in Yjs lets the MCP Markdown dialect render `<bios-image fileId="..." caption="..." />` and `<bios-file fileId="..." />` with no expiring URLs or JWTs in document text.
-- **Uploads.** Agents use the same two-step `prepare_file_upload` -> `PUT` -> `finalize_file_upload` flow so binary bytes never pass through JSON-RPC payloads. `width`, `height`, and `thumbhash` are optional; the server parses image dimensions from the first 4 KB during finalize.
+- **Uploads.** Agents use the same two-step `prepare_file_upload` -> `PUT` -> `finalize_file_upload` flow so binary bytes never pass through JSON-RPC payloads. The PUT must carry every header returned in `headers` exactly (including `If-None-Match: *` on S3), and treats `409`/`412` as "already stored" and goes on to finalize. `width`, `height`, and `thumbhash` are optional; the server parses image dimensions from the first 4 KB during finalize.
 - **Downloads and multimodal reads.** `get_file(id, format: "url")` returns the file URL plus a short-lived, single-file-scoped `Authorization: Bearer <mediaToken>` header. `get_file(id, format: "content")` reads bytes through `BlobStore.getBytes(key, { maxBytes })` so multimodal agents can inspect screenshots, diagrams, and PDFs under a strict memory cap.
 - **Attribution.** MCP requests authenticate as a real workspace member and populate `uploaded_by_user_id`.
 

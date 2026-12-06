@@ -73,15 +73,17 @@ export const createS3BlobStore = (options: S3BlobStoreOptions): BlobStore => {
           Key: key,
           ContentType: contentType,
           ContentLength: contentLength,
+          // The bucket refuses a second write to the key, so a replayed URL cannot swap finalized bytes.
+          IfNoneMatch: "*",
         }),
         {
           expiresIn: expiresInSeconds,
-          signableHeaders: new Set(["content-type", "content-length"]),
+          signableHeaders: new Set(["content-type", "content-length", "if-none-match"]),
         }
       )
       return {
         url,
-        headers: { "content-type": contentType },
+        headers: { "content-type": contentType, "if-none-match": "*" },
         expiresAt: addSeconds(parseUtc(now()), expiresInSeconds),
       }
     },

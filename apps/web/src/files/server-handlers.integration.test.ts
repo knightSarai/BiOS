@@ -13,12 +13,14 @@ import {
 } from "@knight-os/server/services"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
+  handleAppOriginFileServe,
   handleFileGcPost,
   handleFileServe,
   handleLocalUploadPut,
   handleMediaCookieExchange,
   handleMediaCookieOptions,
   MEDIA_COOKIE_NAME,
+  type AppOriginFileServeDeps,
   type FileGcDeps,
   type FileServeDeps,
 } from "./server-handlers"
@@ -105,7 +107,33 @@ const setup = () => {
 
   const bearer = (token: string) => ({ authorization: `Bearer ${token}` })
 
-  return { registry, blobStore, workspaceA, workspaceB, userA, userB, upload, serve, bearer }
+  const fileRow = async (workspaceId: string, fileId: string) => {
+    const { database, release } = await registry.acquire(workspaceId)
+    try {
+      return await createUseCaseContext({
+        workspaceId,
+        db: database.db,
+        withTransaction: database.withTransaction,
+      }).repos.files.byIdIncludingDeleted(fileId)
+    } finally {
+      release()
+    }
+  }
+
+  return {
+    registry,
+    blobStore,
+    serviceDeps,
+    memberships,
+    workspaceA,
+    workspaceB,
+    userA,
+    userB,
+    upload,
+    serve,
+    bearer,
+    fileRow,
+  }
 }
 
 const workspaceToken = (sub: string, ws: string[]) =>
@@ -281,6 +309,142 @@ describe("file serving access", () => {
   })
 })
 
+describe("app-origin file route", () => {
+  const serveOnApp = (
+    world: ReturnType<typeof setup>,
+    url: string,
+    options: { headers?: Record<string, string>; deps?: Partial<AppOriginFileServeDeps> } = {}
+  ) => {
+    const parsed = new URL(url)
+    return handleAppOriginFileServe(
+      new Request(parsed, { headers: options.headers ?? {} }),
+      decodeURIComponent(parsed.pathname.slice("/api/files/".length)),
+      {
+        registry: world.registry,
+        blobStore: world.blobStore,
+        secret: SECRET,
+        listWorkspaceIds: (userId) => Promise.resolve(world.memberships[userId] ?? []),
+        filesBaseUrl: FILES_ORIGIN,
+        ...options.deps,
+      }
+    )
+  }
+
+  it("redirects to the files host instead of serving bytes when one is configured", async () => {
+    const world = setup()
+    const { fileId } = await world.upload(world.workspaceA, { body: PDF, mimeType: "application/pdf", filename: "plan.pdf" })
+
+    const response = await serveOnApp(
+      world,
+      `${APP_ORIGIN}/api/files/${world.workspaceA}/${fileId}/plan.pdf`,
+      { deps: { sessionUserId: world.userA } }
+    )
+
+    expect(response.status).toBe(302)
+    expect(response.headers.get("location")).toBe(
+      `${FILES_ORIGIN}/f/${world.workspaceA}/${fileId}/plan.pdf`
+    )
+    expect(response.headers.get("cache-control")).toBe("no-store")
+    expect(response.headers.get("content-type")).toBeNull()
+    expect(response.headers.get("content-disposition")).toBeNull()
+    expect(response.body).toBeNull()
+  })
+
+  it("answers every caller and every id with the same redirect", async () => {
+    const world = setup()
+    const { fileId } = await world.upload(world.workspaceB)
+    const unknownId = uuidV7()
+    const expectRedirect = async (
+      path: string,
+      deps: Partial<AppOriginFileServeDeps>,
+      headers: Record<string, string> = {}
+    ) => {
+      const response = await serveOnApp(world, `${APP_ORIGIN}/api/files/${path}`, { deps, headers })
+      expect(response.status).toBe(302)
+      expect(response.headers.get("location")).toBe(`${FILES_ORIGIN}/f/${path}`)
+    }
+
+    await expectRedirect(`${world.workspaceB}/${fileId}`, {})
+    await expectRedirect(`${world.workspaceB}/${fileId}`, { sessionUserId: world.userA })
+    await expectRedirect(`${world.workspaceB}/${unknownId}`, {})
+    await expectRedirect(
+      `${world.workspaceB}/${fileId}`,
+      {},
+      world.bearer(workspaceToken(world.userB, [world.workspaceB]))
+    )
+  })
+
+  it("keeps ?download=1 and drops every other query parameter", async () => {
+    const world = setup()
+    const response = await serveOnApp(
+      world,
+      `${APP_ORIGIN}/api/files/ws-1/file-1/plan.pdf?token=secret&download=1&next=https://evil.test`
+    )
+
+    expect(response.headers.get("location")).toBe(`${FILES_ORIGIN}/f/ws-1/file-1/plan.pdf?download=1`)
+  })
+
+  it("builds the target only from the configured files host", async () => {
+    const world = setup()
+    const steer = async (url: string, headers: Record<string, string> = {}) => {
+      const response = await serveOnApp(world, url, { headers })
+      const location = response.headers.get("location")
+      return { status: response.status, location: location === null ? null : new URL(location) }
+    }
+
+    const viaHost = await steer(`https://evil.test/api/files/ws-1/file-1/a.png`, {
+      host: "evil.test",
+      "x-forwarded-host": "evil.test",
+    })
+    expect(viaHost.location?.origin).toBe(FILES_ORIGIN)
+
+    for (const filename of ["@evil.test", "%5C%5Cevil.test", "a%3F.png%23x", "%2e%2e.png"]) {
+      const { status, location } = await steer(`${APP_ORIGIN}/api/files/ws-1/file-1/${filename}`)
+      expect(status).toBe(302)
+      expect(location?.origin).toBe(FILES_ORIGIN)
+      expect(location?.pathname.startsWith("/f/ws-1/file-1")).toBe(true)
+      expect(location?.search).toBe("")
+      expect(location?.hash).toBe("")
+    }
+
+    for (const path of [
+      "%2F%2Fevil.test",
+      "ws-1/file-1/%2F%2Fevil.test",
+      "ws-1/..%2F..%2Fevil.test",
+      "https:%2F%2Fevil.test%2Fx",
+      "ws-1/file-1/%2e%2e",
+      "ws-1/file-1/.",
+    ]) {
+      expect((await steer(`${APP_ORIGIN}/api/files/${path}`)).status).toBe(404)
+    }
+  })
+
+  it("normalizes a trailing slash on the configured files host", async () => {
+    const world = setup()
+    const response = await serveOnApp(world, `${APP_ORIGIN}/api/files/ws-1/file-1`, {
+      deps: { filesBaseUrl: `${FILES_ORIGIN}/` },
+    })
+
+    expect(response.headers.get("location")).toBe(`${FILES_ORIGIN}/f/ws-1/file-1`)
+  })
+
+  it("keeps serving from the app origin with the session when no files host is configured", async () => {
+    const world = setup()
+    const { fileId } = await world.upload(world.workspaceA)
+    const url = `${APP_ORIGIN}/api/files/${world.workspaceA}/${fileId}/photo.png`
+
+    const signedIn = await serveOnApp(world, url, {
+      deps: { filesBaseUrl: null, sessionUserId: world.userA },
+    })
+    expect(signedIn.status).toBe(200)
+    expect(signedIn.headers.get("location")).toBeNull()
+    expect(await bytesOf(signedIn)).toEqual(PNG_640x480)
+
+    const anonymous = await serveOnApp(world, url, { deps: { filesBaseUrl: null } })
+    expect(anonymous.status).toBe(401)
+  })
+})
+
 describe("file serving headers", () => {
   const fetchAs = async (
     world: ReturnType<typeof setup>,
@@ -327,9 +491,31 @@ describe("file serving headers", () => {
       mimeType: "image/png",
       filename: "cat.png",
     })
-    expect(response.headers.get("content-type")).toBe("text/html")
+    expect(response.headers.get("content-type")).toBe("application/octet-stream")
     expect(response.headers.get("content-disposition")).toMatch(/^attachment/)
     expect(response.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox")
+  })
+
+  it("serves a declared script as an opaque download while the row keeps its type", async () => {
+    const world = setup()
+    const script = new TextEncoder().encode("document.title = 'pwned'\n")
+    const { fileId } = await world.upload(world.workspaceA, {
+      body: script,
+      mimeType: "text/javascript",
+      filename: "app.js",
+    })
+
+    const response = await world.serve(`${world.workspaceA}/${fileId}/app.js`, {
+      headers: world.bearer(workspaceToken(world.userA, [world.workspaceA])),
+    })
+
+    expect(response.status).toBe(200)
+    expect(response.headers.get("content-type")).toBe("application/octet-stream")
+    expect(response.headers.get("content-disposition")).toMatch(/^attachment; filename="app.js"/)
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff")
+    expect(response.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox")
+    expect(await bytesOf(response)).toEqual(script)
+    expect((await world.fileRow(world.workspaceA, fileId))?.mimeType).toBe("text/javascript")
   })
 })
 
@@ -439,6 +625,44 @@ describe("local upload receiver", () => {
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(addSeconds(parseUtc(now()), UPLOAD_URL_TTL_SECONDS + 1))
     expect((await put(token, PNG_640x480, deps)).status).toBe(401)
+  })
+
+  it("refuses to replace a finalized upload through its still-valid URL", async () => {
+    const world = setup()
+    const { fileId, uploadUrl } = await world.upload(world.workspaceA)
+    const token = uploadUrl.split("/").at(-1)!
+    const sameLengthHtml = new Uint8Array(PNG_640x480.length).fill(0x20)
+    sameLengthHtml.set(HTML.subarray(0, PNG_640x480.length))
+
+    const replay = await put(token, sameLengthHtml, {
+      localBlobsDir: world.blobStore.dir,
+      secret: SECRET,
+    })
+    expect(replay.status).toBe(409)
+    expect(replay.headers.get("cache-control")).toBe("no-store")
+
+    const response = await world.serve(`${world.workspaceA}/${fileId}/photo.png`, {
+      headers: world.bearer(workspaceToken(world.userA, [world.workspaceA])),
+    })
+    expect(response.headers.get("content-type")).toBe("image/png")
+    expect(await bytesOf(response)).toEqual(PNG_640x480)
+  })
+
+  it("accepts a retry after a failed first PUT and finalizes it", async () => {
+    const world = setup()
+    const { token, storageKey } = await prepare(world, PNG_640x480.length)
+    const deps = { localBlobsDir: world.blobStore.dir, secret: SECRET }
+
+    expect((await put(token, PNG_640x480.subarray(0, 10), deps)).status).toBe(400)
+    expect((await put(token, PNG_640x480, deps)).status).toBe(204)
+    expect((await put(token, PNG_640x480, deps)).status).toBe(409)
+
+    const fileId = storageKey.split("/").at(-1)!
+    const { file } = await finalizeUpload(world.serviceDeps, {
+      workspaceId: world.workspaceA,
+      fileId,
+    })
+    expect(file).toMatchObject({ status: "ready", mimeType: "image/png", width: 640 })
   })
 
   it("is switched off when S3 storage is configured", async () => {

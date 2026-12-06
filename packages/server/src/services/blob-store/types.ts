@@ -1,5 +1,5 @@
 import type { UtcDatetime } from "@knight-os/core/datetime"
-import { BadRequestError } from "@knight-os/core/errors"
+import { BadRequestError, ConflictError } from "@knight-os/core/errors"
 
 export type PreparePutInput = {
   key: string
@@ -34,6 +34,12 @@ export type BlobStore = {
 export class BlobTooLargeError extends BadRequestError {
   constructor(maxBytes: number) {
     super(`File is larger than ${maxBytes} bytes`)
+  }
+}
+
+export class BlobAlreadyExistsError extends ConflictError {
+  constructor() {
+    super("This upload has already been stored")
   }
 }
 

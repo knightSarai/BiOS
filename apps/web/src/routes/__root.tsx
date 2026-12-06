@@ -1,5 +1,5 @@
 import type { AppRouter } from "@knight-os/server/trpc"
-import { THEME, type Theme } from "@knight-os/server/core"
+import { THEME, type Theme } from "@knight-os/core"
 import type { AuthContext } from "@knight-os/auth"
 import { getSession } from "@knight-os/auth/services"
 import { queryOptions, type QueryClient } from "@tanstack/react-query"

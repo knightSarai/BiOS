@@ -1,6 +1,6 @@
 import { atom } from "jotai"
 import { atomWithStorage } from "jotai/utils"
-import { now, parseUtc } from "@knight-os/server/core"
+import { now, parseUtc } from "@knight-os/core"
 import {
   LIST_DATES,
   LIST_STATUSES,

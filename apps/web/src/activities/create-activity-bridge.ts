@@ -1,19 +1,24 @@
-import { QueryObserver, type QueryClient } from "@tanstack/react-query"
-import { toast } from "sonner"
-import type { ActivityBridge } from "@/editor/activity-bridge"
-import type { DeletedActivity } from "@/local-db/activities"
-import { resyncRunningRoutine } from "@/local-db/activity-mutations"
-import type { ActivityOrigin } from "@/local-db/db"
 import {
-  activitiesRepository,
+  MutationObserver,
+  QueryObserver,
+  type QueryClient,
+} from "@tanstack/react-query"
+import { toast } from "sonner"
+import type { ActivityOrigin } from "@knight-os/data/schema"
+import type { ActivityBridge } from "@/editor/activity-bridge"
+import {
   activityKeys,
-  activitySummaryQuery,
-  type WorkspaceRef,
-} from "@/local-db/activity-queries"
+  toggleActivityDoneOptions,
+} from "@/data/activity-mutations"
+import { activitySummaryQuery } from "@/data/activity-queries"
+import { dataKeys } from "@/data/keys"
+import { invalidateAll } from "@/data/optimistic"
+import { rearmQuietly } from "@/data/routine-sync"
+import { dataClient } from "@/trpc/data-client"
 
 type ActivityBridgeOptions = {
   queryClient: QueryClient
-  workspace: WorkspaceRef
+  workspace: string
   origin: (blockId: string | null) => ActivityOrigin | null
   parentId?: string | null
   areaId: () => Promise<string>
@@ -26,10 +31,10 @@ const countLabel = (count: number) =>
 const createActivityBridge = (
   options: ActivityBridgeOptions
 ): ActivityBridge => {
-  const repository = activitiesRepository(options.workspace.id)
+  const { queryClient, workspace } = options
   const pending = new Set<string>()
   const createdHere = new Set<string>()
-  const discarded = new Map<string, DeletedActivity>()
+  const discarded = new Set<string>()
   let queue: Promise<void> = Promise.resolve()
 
   // Creating, discarding and restoring run one after another, so an undo that
@@ -40,15 +45,12 @@ const createActivityBridge = (
     })
   }
 
-  const invalidate = () =>
-    options.queryClient.invalidateQueries({
-      queryKey: activityKeys.all(options.workspace.id),
-    })
+  const invalidate = () => invalidateAll(queryClient, activityKeys(workspace))
 
   // Any of these can change the running routine's tree or its playing activity.
   const invalidateAndRearm = async () => {
     await invalidate()
-    await resyncRunningRoutine(options.queryClient, options.workspace.id, true)
+    await rearmQuietly(queryClient, workspace)
   }
 
   const create: ActivityBridge["create"] = (drafts) => {
@@ -58,12 +60,16 @@ const createActivityBridge = (
       createdHere.add(id)
     }
 
+    // The server writes each activity's titled body with it.
     enqueue(async () => {
-      let created: Awaited<ReturnType<typeof repository.insertMany>>
+      let created: Awaited<
+        ReturnType<typeof dataClient.activities.createMany.mutate>
+      >
       try {
         const areaId = await options.areaId()
-        created = await repository.insertMany(
-          drafts.map((draft) => ({
+        created = await dataClient.activities.createMany.mutate({
+          workspace,
+          activities: drafts.map((draft) => ({
             id: draft.activityId,
             areaId,
             goalId: null,
@@ -71,8 +77,8 @@ const createActivityBridge = (
             title: draft.title,
             status: draft.status,
             origin: options.origin(draft.blockId),
-          }))
-        )
+          })),
+        })
       } catch {
         for (const id of ids) pending.delete(id)
         await invalidate()
@@ -90,15 +96,6 @@ const createActivityBridge = (
           ? `Created ${first.key}`
           : `Created ${countLabel(created.length)}`
       )
-      try {
-        await repository.seedContents(
-          drafts.map((draft) => ({ id: draft.activityId, title: draft.title }))
-        )
-      } catch {
-        toast.error(
-          "The activities were created, but their pages couldn't be prepared. They'll be repaired when you open them."
-        )
-      }
     })
   }
 
@@ -109,11 +106,14 @@ const createActivityBridge = (
       let removed = 0
       try {
         for (const id of ownIds) {
-          const snapshot = await repository.delete(id)
-          if (snapshot) {
-            discarded.set(id, snapshot)
-            options.queryClient.removeQueries({
-              queryKey: activityKeys.detail(options.workspace.id, id),
+          const deleted = await dataClient.activities.delete.mutate({
+            workspace,
+            id,
+          })
+          if (deleted) {
+            discarded.add(id)
+            queryClient.removeQueries({
+              queryKey: dataKeys.activityDetail(workspace, id),
             })
             removed += 1
           }
@@ -132,9 +132,11 @@ const createActivityBridge = (
       let restored = 0
       try {
         for (const id of activityIds) {
-          const snapshot = discarded.get(id)
-          if (!snapshot) continue
-          const wasRestored = await repository.restore(snapshot)
+          if (!discarded.has(id)) continue
+          const wasRestored = await dataClient.activities.restore.mutate({
+            workspace,
+            id,
+          })
           discarded.delete(id)
           if (wasRestored) restored += 1
         }
@@ -146,11 +148,18 @@ const createActivityBridge = (
     })
   }
 
+  const toggleDone = new MutationObserver(
+    queryClient,
+    toggleActivityDoneOptions(workspace, () =>
+      toast.error("Couldn't update that activity.")
+    )
+  )
+
   return {
     observe: (activityId, onChange) => {
       const observer = new QueryObserver(
-        options.queryClient,
-        activitySummaryQuery(options.workspace.id, activityId)
+        queryClient,
+        activitySummaryQuery(workspace, activityId)
       )
       const emit = (
         summary: ReturnType<typeof observer.getCurrentResult>["data"]
@@ -162,9 +171,7 @@ const createActivityBridge = (
       return observer.subscribe((result) => emit(result.data))
     },
     toggleDone: (activityId) => {
-      repository.toggleDone(activityId).then(invalidateAndRearm, () => {
-        toast.error("Couldn't update that activity.")
-      })
+      toggleDone.mutate(activityId).catch(() => undefined)
     },
     open: options.open,
     create,

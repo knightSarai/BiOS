@@ -16,14 +16,16 @@ import {
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { ROOT_FOLDER_ID, type DocumentRow, type FolderRow } from "@/local-db/db"
-import { notebookTreeQuery } from "@/local-db/notebook-queries"
+import { ROOT_FOLDER_ID } from "@knight-os/data/domain"
+import type { DocumentRow, FolderRow } from "@knight-os/data/schema"
+import { notebookTreeQuery } from "@/data/notebook-queries"
 import { cn } from "@/lib/utils"
 import { keyBetween } from "../sort-keys"
 import {
   buildTree,
   canMoveFolder,
   indexFolders,
+  isMovableFolder,
   pathTo,
   type TreeNode,
 } from "../tree"
@@ -43,11 +45,11 @@ import {
   type RowAction,
 } from "./row-actions"
 import { useRowHandlers } from "./use-row-handlers"
-import { isMovableFolder } from "../use-cases"
 import {
   useNotebookActions,
   type NotebookWorkspace,
 } from "./use-notebook-actions"
+import { offlineActionProps, useIsOffline } from "@/data/connection"
 
 type Node = TreeNode<FolderRow, DocumentRow>
 
@@ -106,7 +108,7 @@ function NotebookTree({
   workspace: NotebookWorkspace
   onNavigate?: () => void
 }) {
-  const { data } = useQuery(notebookTreeQuery(workspace.id))
+  const { data } = useQuery(notebookTreeQuery(workspace.slug))
   const params = useParams({ strict: false })
   const expanded = useAtomValue(expandedFoldersAtom)
   const [hiddenReveal, setHiddenReveal] = useAtom(hiddenRevealAtom)
@@ -126,7 +128,7 @@ function NotebookTree({
       ? hiddenReveal.folderIds
       : []
   const openIds = new Set([
-    ...(expanded[workspace.id] ?? []),
+    ...(expanded[workspace.slug] ?? []),
     ...(currentFolderId
       ? pathTo(currentFolderId, byId)
           .map((folder) => folder.id)
@@ -137,6 +139,7 @@ function NotebookTree({
   const nodesByKey = new Map<string, Node>()
   const collect = (nodes: Node[]) => {
     for (const node of nodes) {
+      if (nodesByKey.has(nodeKeyOf(node))) continue
       nodesByKey.set(nodeKeyOf(node), node)
       if (node.kind === "folder") collect(node.children)
     }
@@ -322,7 +325,7 @@ const rowClassName =
   "group/row relative flex min-h-7 items-center gap-1.5 rounded-md pr-1 text-sidebar-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground has-[a[data-status=active]]:bg-selection has-[a[data-status=active]]:text-sidebar-accent-foreground max-md:min-h-11"
 
 const rowButtonClassName =
-  "relative z-10 flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-sidebar-border hover:text-foreground aria-expanded:bg-sidebar-border aria-expanded:text-foreground max-md:size-9"
+  "relative z-10 flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-sidebar-border hover:text-foreground disabled:opacity-50 aria-expanded:bg-sidebar-border aria-expanded:text-foreground max-md:size-9"
 
 function TreeRow({
   node,
@@ -336,9 +339,12 @@ function TreeRow({
   const nodeKey = nodeKeyOf(node)
   const [renaming, setRenaming] = useAtom(renamingAtom)
   const setActionSheet = useSetAtom(actionSheetAtom)
+  const offline = useIsOffline()
   const dropTarget = useAtomValue(dropTargetAtom)
   const locked =
-    ctx.touch || (node.kind === "folder" && !isMovableFolder(node.folder))
+    ctx.touch ||
+    offline ||
+    (node.kind === "folder" && !isMovableFolder(node.folder))
   const draggable = useDraggable({
     id: nodeKey,
     data: { nodeKey } satisfies DragData,
@@ -506,6 +512,7 @@ function TreeRow({
             <button
               type="button"
               aria-label={`New document in ${title}`}
+              {...offlineActionProps(offline)}
               onClick={handlers.newDocument}
               className={rowButtonClassName}
             >

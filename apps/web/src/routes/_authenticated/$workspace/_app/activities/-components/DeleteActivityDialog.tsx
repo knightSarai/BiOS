@@ -13,12 +13,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { useDeleteActivity } from "@/local-db/activity-mutations"
 import {
-  useDeleteFolder,
-  useRestoreDeleted,
-} from "@/local-db/notebook-mutations"
-import { entityDocumentsQuery } from "@/local-db/notebook-queries"
+  useDeleteActivity,
+  useRestoreActivity,
+} from "@/data/activity-mutations"
+import { useDeleteFolder, useRestoreDeleted } from "@/data/notebook-mutations"
+import { entityDocumentsQuery } from "@/data/notebook-queries"
+import { offlineActionProps, useIsOffline } from "@/data/connection"
 
 const deleteActivityDialogOpenAtom = atom<string | null>(null)
 const deleteFolderTooAtom = atom(false)
@@ -26,7 +27,7 @@ const deleteFolderTooAtom = atom(false)
 type DeleteActivityDialogProps = {
   activityId: string
   activityKey: string
-  workspace: { id: string; slug: string }
+  workspace: { slug: string }
 }
 
 function DeleteActivityDialog({
@@ -42,11 +43,16 @@ function DeleteActivityDialog({
     if (!next) setDeleteFolderToo(false)
   }
   const navigate = useNavigate()
-  const remove = useDeleteActivity(workspace.id, activityId)
-  const deleteFolder = useDeleteFolder(workspace.id)
-  const restoreFolder = useRestoreDeleted(workspace.id)
+  const remove = useDeleteActivity(workspace.slug, activityId)
+  const restoreActivity = useRestoreActivity(workspace.slug)
+  const offline = useIsOffline()
+  const deleteFolder = useDeleteFolder(workspace.slug)
+  const restoreFolder = useRestoreDeleted(workspace.slug)
   const { data: documents } = useQuery({
-    ...entityDocumentsQuery(workspace.id, { kind: "activity", id: activityId }),
+    ...entityDocumentsQuery(workspace.slug, {
+      kind: "activity",
+      id: activityId,
+    }),
     enabled: open,
   })
   const folder = documents?.folder ?? null
@@ -59,13 +65,21 @@ function DeleteActivityDialog({
     folderSnapshot: Awaited<ReturnType<typeof removeFolder>>
   ) => {
     if (!folderSnapshot) {
-      toast.success(`Deleted ${activityKey}`)
+      toast.success(`Deleted ${activityKey}`, {
+        action: {
+          label: "Undo",
+          onClick: () => restoreActivity.mutate(activityId),
+        },
+      })
       return
     }
     toast.success(`Deleted ${activityKey} and its folder`, {
       action: {
-        label: "Restore folder",
-        onClick: () => restoreFolder.mutate(folderSnapshot),
+        label: "Undo",
+        onClick: () => {
+          restoreActivity.mutate(activityId)
+          restoreFolder.mutate({ kind: "folder", id: folderSnapshot.id })
+        },
       },
     })
   }
@@ -92,8 +106,8 @@ function DeleteActivityDialog({
         <DialogHeader>
           <DialogTitle>Delete {activityKey}?</DialogTitle>
           <DialogDescription>
-            This removes the activity and its page from this device. Lines in
-            documents that point to it will show it as deleted.
+            This deletes the activity and its sub-activities. Lines in documents
+            that point to it will show it as deleted.
           </DialogDescription>
         </DialogHeader>
         {folder ? (
@@ -121,7 +135,11 @@ function DeleteActivityDialog({
           <DialogClose render={<Button variant="outline" />}>
             Cancel
           </DialogClose>
-          <Button variant="destructive" onClick={confirm}>
+          <Button
+            variant="destructive"
+            {...offlineActionProps(offline)}
+            onClick={confirm}
+          >
             Delete
           </Button>
         </DialogFooter>

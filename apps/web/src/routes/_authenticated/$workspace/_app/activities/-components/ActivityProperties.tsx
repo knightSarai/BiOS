@@ -14,7 +14,7 @@ import {
   formatDayLabel,
   now,
   parseUtc,
-} from "@knight-os/server/core"
+} from "@knight-os/core"
 import { activityKey } from "@/activities/areas"
 import { AreaMenu } from "@/activities/components/AreaMenu"
 import { ColorDot } from "@/activities/components/ColorDot"
@@ -34,22 +34,22 @@ import {
   useMoveActivityToArea,
   useSetActivityDueDate,
   useSetActivityGoal,
-} from "@/local-db/activity-mutations"
-import { goalListQuery } from "@/local-db/goal-queries"
+} from "@/data/activity-mutations"
+import { goalListQuery } from "@/data/goal-queries"
 import {
   activityQuery,
   activitySummaryQuery,
   areasQuery,
   routineQuery,
-} from "@/local-db/activity-queries"
-import type { ActivityOrigin, ActivityRow } from "@/local-db/db"
-import { documentQuery } from "@/local-db/document-queries"
+} from "@/data/activity-queries"
+import type { ActivityOrigin, ActivityRow } from "@knight-os/data/schema"
+import { documentQuery } from "@/data/notebook-queries"
 import { cn } from "@/lib/utils"
 import { TypeControl, useActivityType } from "./ActivityTypeFields"
 import { openParentDialogAtom } from "./ParentDialog"
+import { useIsOffline } from "@/data/connection"
 
 type Workspace = {
-  id: string
   name: string
   slug: string
   timezone: string
@@ -70,10 +70,17 @@ function Property({
   label: string
   children: React.ReactNode
 }) {
+  const offline = useIsOffline()
+  // A disabled fieldset turns off every control inside it at once; links keep working.
   return (
     <div className="grid grid-cols-[76px_minmax(0,1fr)] items-center gap-2">
       <span className="px-2 text-xs text-muted-foreground">{label}</span>
-      {children}
+      <fieldset
+        disabled={offline}
+        className="contents [&_button:disabled]:opacity-60"
+      >
+        {children}
+      </fieldset>
     </div>
   )
 }
@@ -89,14 +96,14 @@ function OriginLink({
 }) {
   const document = useQuery({
     ...documentQuery(
-      workspace.id,
+      workspace.slug,
       origin.kind === "document" ? origin.documentId : ""
     ),
     enabled: origin.kind === "document",
   })
   const parent = useQuery({
     ...activityQuery(
-      workspace.id,
+      workspace.slug,
       origin.kind === "activity" ? origin.activityId : ""
     ),
     enabled: origin.kind === "activity",
@@ -160,7 +167,7 @@ type PropertyControlProps = ActivityPropertiesProps & { className: string }
 
 function AreaControl({ activity, workspace, className }: PropertyControlProps) {
   const { data: areas } = useSuspenseQuery(areasQuery(workspace))
-  const moveToArea = useMoveActivityToArea(workspace.id)
+  const moveToArea = useMoveActivityToArea(workspace.slug)
   const area = areas.find((candidate) => candidate.id === activity.areaId)
   const label = area?.name ?? "No area"
 
@@ -186,8 +193,8 @@ function AreaControl({ activity, workspace, className }: PropertyControlProps) {
 }
 
 function GoalControl({ activity, workspace, className }: PropertyControlProps) {
-  const { data: goals } = useQuery(goalListQuery(workspace.id))
-  const setGoal = useSetActivityGoal(workspace.id)
+  const { data: goals } = useQuery(goalListQuery(workspace.slug))
+  const setGoal = useSetActivityGoal(workspace.slug)
   const goal = goals?.find((candidate) => candidate.id === activity.goalId)
   const label = goal ? goal.title || "Untitled goal" : "No goal"
 
@@ -224,7 +231,7 @@ function DueDateControl({
   workspace,
   className,
 }: PropertyControlProps) {
-  const setDueDate = useSetActivityDueDate(workspace.id)
+  const setDueDate = useSetActivityDueDate(workspace.slug)
   const label = activity.dueDate ? formatDayLabel(activity.dueDate) : "No date"
 
   return (
@@ -262,7 +269,7 @@ function ParentControl({
 }: PropertyControlProps & { activityKey: string }) {
   const openParentDialog = useSetAtom(openParentDialogAtom)
   const { data: parent } = useQuery({
-    ...activitySummaryQuery(workspace.id, activity.parentId ?? ""),
+    ...activitySummaryQuery(workspace.slug, activity.parentId ?? ""),
     enabled: activity.parentId !== null,
   })
   const label = parent ? `${parent.key} ${parent.title}` : "No parent"
@@ -340,9 +347,9 @@ function StatusAndTimer({
   addTime: "popover" | "sheet"
   buttonClassName: string
 }) {
-  const { data: state } = useQuery(routineQuery(workspace.id, activity.id))
+  const { data: state } = useQuery(routineQuery(workspace.slug, activity.id))
   const global = useRoutineSession(state)
-  const { type } = useActivityType(activity, workspace.id)
+  const { type } = useActivityType(activity, workspace.slug)
   const status = { value: activity.status, names: type?.statusNames ?? null }
   const offer = useAddTimeOffer(global?.root.id ?? activity.id)
   const statusRef = useRef<HTMLButtonElement>(null)
@@ -350,7 +357,7 @@ function StatusAndTimer({
     <>
       <Property label="Status">
         <StatusValue
-          workspaceId={workspace.id}
+          workspaceSlug={workspace.slug}
           activityId={activity.id}
           status={status}
           offer={offer}
@@ -388,7 +395,7 @@ function TimerProperty({
   statusRef: React.RefObject<HTMLButtonElement | null>
   addTime: "popover" | "sheet"
 }) {
-  const timer = useRoutine(workspace.id, global, activity.id)
+  const timer = useRoutine(workspace.slug, global, activity.id)
   const addRef = useRef<HTMLButtonElement>(null)
   return (
     <>

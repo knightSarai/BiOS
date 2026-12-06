@@ -1,14 +1,10 @@
 import { useMemo } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import { useRouter } from "@tanstack/react-router"
-import {
-  activitiesRepository,
-  areasRepository,
-} from "@/local-db/activity-queries"
+import { dataClient } from "@/trpc/data-client"
 import { createActivityBridge } from "./create-activity-bridge"
 
 type BridgeWorkspace = {
-  id: string
   name: string
   slug: string
 }
@@ -31,7 +27,7 @@ const useActivityBridge = (
     () =>
       createActivityBridge({
         queryClient,
-        workspace: { id: workspace.id, name: workspace.name },
+        workspace: workspace.slug,
         origin: (blockId) => {
           if (source.kind === "document") {
             return { kind: "document", documentId: sourceId, blockId }
@@ -41,14 +37,16 @@ const useActivityBridge = (
         parentId: source.kind === "activity" ? sourceId : null,
         areaId: async () => {
           if (source.kind === "activity") {
-            const parent = await activitiesRepository(workspace.id).byId(
-              sourceId
-            )
+            const parent = await dataClient.activities.byId.query({
+              workspace: workspace.slug,
+              id: sourceId,
+            })
             if (parent) return parent.areaId
           }
-          const area = await areasRepository(workspace.id).ensureDefault(
-            workspace.name
-          )
+          const area = await dataClient.areas.ensureDefault.mutate({
+            workspace: workspace.slug,
+            workspaceName: workspace.name,
+          })
           return area.id
         },
         open: (activityId) => {
@@ -58,15 +56,7 @@ const useActivityBridge = (
           })
         },
       }),
-    [
-      queryClient,
-      router,
-      workspace.id,
-      workspace.name,
-      workspace.slug,
-      source.kind,
-      sourceId,
-    ]
+    [queryClient, router, workspace.name, workspace.slug, source.kind, sourceId]
   )
 }
 

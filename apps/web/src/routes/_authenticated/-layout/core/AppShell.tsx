@@ -4,6 +4,7 @@ import { ClientOnly, Link, useMatches } from "@tanstack/react-router"
 import { ChevronRight, Menu } from "lucide-react"
 import { Toaster } from "@/components/common/Toaster"
 import { Button } from "@/components/ui/button"
+import { useIsOffline } from "@/data/connection"
 import {
   Sheet,
   SheetContent,
@@ -149,6 +150,21 @@ function MobileNavButton() {
   )
 }
 
+function OfflineIndicator() {
+  const offline = useIsOffline()
+  if (!offline) return null
+
+  return (
+    <span
+      role="status"
+      aria-live="polite"
+      className="ml-auto shrink-0 text-xs text-muted-foreground"
+    >
+      Offline
+    </span>
+  )
+}
+
 function AppShell({
   menu,
   nav,
@@ -191,6 +207,7 @@ function AppShell({
           <header className="flex min-h-[46px] shrink-0 items-center gap-1 overflow-x-auto border-b px-4 md:px-[26px]">
             <MobileNavButton />
             <Breadcrumb />
+            <OfflineIndicator />
           </header>
         ) : (
           header
@@ -202,4 +219,4 @@ function AppShell({
   )
 }
 
-export { AppShell, MobileNavButton, navRowClassName }
+export { AppShell, MobileNavButton, navRowClassName, OfflineIndicator }

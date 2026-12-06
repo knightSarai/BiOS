@@ -5,7 +5,7 @@ import {
   type AppDBOrTx,
 } from "#db"
 import { workspaceSettings } from "#db/schema"
-import type { WorkspaceGeneralSettings } from "#core/schemas"
+import type { WorkspaceGeneralSettings } from "@knight-os/core/schemas"
 import type { RepositoryContext } from "./context"
 
 export class WorkspaceSettingsRepository {

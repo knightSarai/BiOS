@@ -51,6 +51,11 @@ export const buildAuthOptions = (database: DB) =>
               message: "Invitations are not available",
             })
           },
+          beforeDeleteOrganization: async () => {
+            throw new APIError("FORBIDDEN", {
+              message: "Workspace deletion is not available",
+            })
+          },
         },
       }),
       tanstackStartCookies(),

@@ -7,6 +7,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import { cn } from "@/lib/utils"
+import { useIsOffline } from "@/data/connection"
 import { actionSheetAtom, type NotebookItemTarget } from "./atoms"
 import { documentActions, folderActions } from "./row-actions"
 import { useRowHandlers } from "./use-row-handlers"
@@ -52,6 +53,7 @@ function SheetActions({
     { kind: item.kind, id: item.id, title: item.title },
     { current: item.anchor }
   )
+  const offline = useIsOffline()
   const actions =
     item.kind === "folder"
       ? folderActions(handlers, { movable: item.movable ?? true })
@@ -66,12 +68,13 @@ function SheetActions({
           ) : null}
           <button
             type="button"
+            disabled={offline && !action.offlineSafe}
             onClick={() => {
               onClose()
               action.onSelect()
             }}
             className={cn(
-              "flex min-h-12 w-full items-center gap-3 rounded-lg px-3 text-left text-sm active:bg-accent",
+              "flex min-h-12 w-full items-center gap-3 rounded-lg px-3 text-left text-sm active:bg-accent disabled:opacity-50",
               action.destructive && "text-destructive"
             )}
           >

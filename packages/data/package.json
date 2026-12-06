@@ -1,0 +1,40 @@
+{
+  "name": "@knight-os/data",
+  "private": true,
+  "type": "module",
+  "description": "Workspace data schema, migrations and the transport-free data router shared by server, desktop and mobile",
+  "exports": {
+    ".": "./src/index.ts",
+    "./content": "./src/content/index.ts",
+    "./db": "./src/db/index.ts",
+    "./domain": "./src/domain/index.ts",
+    "./migrations-folder": "./src/migrations-folder.ts",
+    "./router": "./src/router/index.ts",
+    "./schema": "./src/schema/index.ts",
+    "./testing": "./src/test/data-caller.ts"
+  },
+  "scripts": {
+    "db:generate": "drizzle-kit generate",
+    "lint": "eslint . --quiet",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@knight-os/core": "workspace:*",
+    "@knight-os/editor-core": "workspace:*",
+    "@trpc/server": "catalog:",
+    "drizzle-orm": "catalog:drizzleRc",
+    "yjs": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@tursodatabase/database": "catalog:",
+    "@types/node": "catalog:",
+    "@typescript/native": "catalog:",
+    "drizzle-kit": "catalog:drizzleRc",
+    "eslint": "catalog:",
+    "typescript": "catalog:",
+    "typescript-eslint": "catalog:",
+    "vitest": "catalog:"
+  }
+}

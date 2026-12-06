@@ -8,7 +8,7 @@ import {
   parseUtc,
   toCivilDate,
   toLocalDate,
-} from "@knight-os/server/core"
+} from "@knight-os/core"
 import { Form } from "@/components/forms/Form"
 import { calendarBounds } from "@/components/forms/calendar-bounds"
 import { Button } from "@/components/ui/button"
@@ -22,8 +22,8 @@ import {
 } from "@/components/ui/popover"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { useAppForm } from "@/hooks/form"
-import { useLogTime } from "@/local-db/activity-mutations"
-import { InvalidLogError } from "@/local-db/time-entries"
+import { useLogTime } from "@/data/activity-mutations"
+import { getUserFacingErrorMessage } from "@/lib/errors"
 import { valueToSeconds } from "../duration"
 import {
   addTimeDraft,
@@ -39,6 +39,7 @@ import {
 import type { RoutineNode } from "../routine"
 import { timerActionsAtom, type Routine } from "../use-routine"
 import { DurationChip } from "./DurationField"
+import { OFFLINE_ACTION_MESSAGE, useIsOffline } from "@/data/connection"
 
 const chipClassName =
   "h-[30px] gap-1.5 rounded-md bg-background px-2.5 text-[13px] font-normal max-md:h-11"
@@ -168,25 +169,19 @@ function AddTimeForm({
   onClose: () => void
   onSaved: () => void
 }) {
-  const logTime = useLogTime(timer.workspaceId)
+  const logTime = useLogTime(timer.workspaceSlug)
+  const offline = useIsOffline()
+  const offered = counted ?? waitingOf(node, timer.session.run)
   const form = useAppForm({
-    defaultValues: addTimeDraft(
-      counted ?? waitingOf(node, timer.session.run),
-      timezone
-    ),
+    defaultValues: addTimeDraft(offered, timezone),
     validators: {
       onSubmitAsync: async ({ value }) => {
-        const plan = logPlan(node, value, timezone, parseUtc(now()))
+        const plan = logPlan(node, value, timezone, parseUtc(now()), offered)
         if ("error" in plan) return { form: plan.error }
         try {
           await logTime.mutateAsync(plan)
         } catch (error) {
-          return {
-            form:
-              error instanceof InvalidLogError
-                ? error.message
-                : "Couldn't save the time.",
-          }
+          return { form: getUserFacingErrorMessage(error) }
         }
         return null
       },
@@ -249,7 +244,8 @@ function AddTimeForm({
           {([isSubmitting, seconds]) => (
             <Button
               type="submit"
-              disabled={isSubmitting || seconds === 0}
+              disabled={isSubmitting || seconds === 0 || offline}
+              title={offline ? OFFLINE_ACTION_MESSAGE : undefined}
               className="max-md:h-11 max-md:flex-1"
             >
               Save

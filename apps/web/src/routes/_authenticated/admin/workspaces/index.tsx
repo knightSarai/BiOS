@@ -4,7 +4,7 @@ import { Boxes, Plus } from "lucide-react"
 import {
   DEFAULT_WORKSPACE_GENERAL_SETTINGS,
   formatWorkspaceDate,
-} from "@knight-os/server/core"
+} from "@knight-os/core"
 import { EmptyState } from "@/components/common/EmptyState"
 import { buttonVariants } from "@/components/ui/button"
 import {

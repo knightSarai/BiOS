@@ -1,6 +1,6 @@
 import { useRouteContext } from "@tanstack/react-router"
 import { Moon, Sun } from "lucide-react"
-import { THEME } from "@knight-os/server/core"
+import { THEME } from "@knight-os/core"
 import { useSetTheme } from "@/hooks/use-set-theme"
 
 function ThemeToggle() {

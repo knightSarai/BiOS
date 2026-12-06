@@ -7,13 +7,17 @@ import {
 } from "@tanstack/react-query"
 import { atom, useAtom, useAtomValue, useSetAtom } from "jotai"
 import { toast } from "sonner"
-import { now, parseUtc, type UtcDatetime } from "@knight-os/server/core"
+import { now, parseUtc, type UtcDatetime } from "@knight-os/core"
+import { useRoutineAction } from "@/data/activity-mutations"
+import { activityTypesQuery } from "@/data/activity-queries"
 import {
-  resyncRunningRoutine,
-  useRoutineAction,
-} from "@/local-db/activity-mutations"
-import { activityTypesQuery } from "@/local-db/activity-queries"
-import { toSeconds } from "@/local-db/routines"
+  isNetworkError,
+  onReconnect,
+  onReturn,
+  useIsOffline,
+} from "@/data/connection"
+import { resyncRunningRoutine } from "@/data/routine-sync"
+import { serverSecondsAt } from "@/data/server-clock"
 import {
   runningEntry,
   sessionOf,
@@ -71,7 +75,7 @@ const useRoutineSession = (
     ? sessionOf(
         state.root,
         state.run,
-        toSeconds(ticking ?? parseUtc(now())),
+        serverSecondsAt(ticking ?? parseUtc(now())),
         () => "unsaved"
       )
     : null
@@ -79,11 +83,11 @@ const useRoutineSession = (
 
 // Audio is unlocked inside the click, since browsers allow it only there.
 const useRoutineAct = (
-  workspaceId: string,
+  workspaceSlug: string,
   routineId: string,
   session: Session
 ) => {
-  const routineAction = useRoutineAction(workspaceId)
+  const routineAction = useRoutineAction(workspaceSlug)
   const setAsking = useSetAtom(confirmStartOverAtom)
   const countAction = useSetAtom(timerActionsAtom)
   return (action: Action) => {
@@ -108,30 +112,58 @@ const useRoutineAct = (
             ? target
             : null,
       },
-      { onError: () => toast.error(failureOf(action)) }
+      {
+        // Offline is reported once for every write, so only a refusal gets its own message.
+        onError: (error) => {
+          if (!isNetworkError(error)) toast.error(failureOf(action))
+        },
+      }
     )
   }
 }
 
+// Offline, the catch-up waits for the connection to come back rather than reporting it.
+const catchUp = (
+  queryClient: QueryClient,
+  workspaceSlug: string,
+  force: boolean
+) =>
+  resyncRunningRoutine(queryClient, workspaceSlug, force).catch(
+    (error: unknown) => {
+      if (isNetworkError(error)) return
+      toast.error("Couldn't catch the timer up. Reload to try again.")
+    }
+  )
+
 // A reload forgets what was armed, so a routine still running catches up as soon as the
-// timer's chrome mounts, without waiting for a click.
-const resumeAtomFor = (workspaceId: string, queryClient: QueryClient) => {
+// timer's chrome mounts, without waiting for a click; coming back online catches up the
+// hand-overs missed while away, and coming back to the page picks up a pause or a skip made
+// on another device without writing when the same routine is still armed.
+const resumeAtomFor = (workspaceSlug: string, queryClient: QueryClient) => {
   const resume = atom(null)
   resume.onMount = () => {
-    resyncRunningRoutine(queryClient, workspaceId, false).catch(() =>
-      toast.error("Couldn't catch the timer up. Reload to try again.")
+    void catchUp(queryClient, workspaceSlug, false)
+    const stopReconnect = onReconnect(
+      () => void catchUp(queryClient, workspaceSlug, true)
     )
+    const stopReturn = onReturn(
+      () => void catchUp(queryClient, workspaceSlug, false)
+    )
+    return () => {
+      stopReconnect()
+      stopReturn()
+    }
   }
   return resume
 }
 
-const useResumeRoutine = (workspaceId: string) => {
+const useResumeRoutine = (workspaceSlug: string) => {
   const queryClient = useQueryClient()
   // Identity matters: one atom per workspace, so its onMount runs once when the chrome
   // mounts rather than on every render.
   const resumeAtom = useMemo(
-    () => resumeAtomFor(workspaceId, queryClient),
-    [workspaceId, queryClient]
+    () => resumeAtomFor(workspaceSlug, queryClient),
+    [workspaceSlug, queryClient]
   )
   useAtomValue(resumeAtom)
 }
@@ -141,18 +173,20 @@ type Routine = ReturnType<typeof useRoutine>
 // On a sub-activity's page the timer shows only that activity's part, and Start there plays
 // just that part; other actions keep what the routine is playing.
 const useRoutine = (
-  workspaceId: string,
+  workspaceSlug: string,
   global: Session,
   pageId: string | null
 ) => {
-  const { data: types = [] } = useQuery(activityTypesQuery(workspaceId))
+  const { data: types = [] } = useQuery(activityTypesQuery(workspaceSlug))
   const session = pageId === null ? global : pageViewOf(global, pageId)
-  const act = useRoutineAct(workspaceId, global.root.id, session)
+  const act = useRoutineAct(workspaceSlug, global.root.id, session)
+  const offline = useIsOffline()
   return {
     session,
     routine: global.root,
-    workspaceId,
+    workspaceSlug,
     act,
+    offline,
     typeOf: (node: RoutineNode | null | undefined) =>
       node?.typeId
         ? (types.find((type) => type.id === node.typeId) ?? null)

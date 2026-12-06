@@ -13,19 +13,17 @@ import {
   goalStatusLabels,
   type GoalStatus,
 } from "@/goals/status"
-import {
-  useSetGoalStatus,
-  useSetGoalTargetMonth,
-} from "@/local-db/goal-mutations"
-import type { AreaRow, GoalRow } from "@/local-db/db"
+import { useSetGoalStatus, useSetGoalTargetMonth } from "@/data/goal-mutations"
+import type { AreaRow, GoalRow } from "@knight-os/data/schema"
 import { cn } from "@/lib/utils"
 import { TargetMonthPicker } from "./TargetMonthPicker"
+import { useIsOffline } from "@/data/connection"
 
 type GoalPropertiesProps = {
   goal: GoalRow
   progress: GoalProgress
   areas: AreaRow[]
-  workspaceId: string
+  workspaceSlug: string
   timezone: string
   // The aside on wide screens; full-height touch rows under the title below lg.
   layout: "aside" | "rows"
@@ -49,10 +47,19 @@ function Property({
   label: string
   children: React.ReactNode
 }) {
+  const offline = useIsOffline()
+  // A disabled fieldset turns off every control inside it at once; links keep working.
   return (
     <div className="grid grid-cols-[76px_minmax(0,1fr)] items-center gap-2">
       <dt className="px-2 text-xs text-muted-foreground">{label}</dt>
-      <dd>{children}</dd>
+      <dd>
+        <fieldset
+          disabled={offline}
+          className="contents [&_button:disabled]:opacity-60"
+        >
+          {children}
+        </fieldset>
+      </dd>
     </div>
   )
 }
@@ -61,12 +68,12 @@ function GoalProperties({
   goal,
   progress,
   areas,
-  workspaceId,
+  workspaceSlug,
   timezone,
   layout,
 }: GoalPropertiesProps) {
-  const setStatus = useSetGoalStatus(workspaceId, goal.id)
-  const setTarget = useSetGoalTargetMonth(workspaceId, goal.id)
+  const setStatus = useSetGoalStatus(workspaceSlug, goal.id)
+  const setTarget = useSetGoalTargetMonth(workspaceSlug, goal.id)
 
   return (
     <dl

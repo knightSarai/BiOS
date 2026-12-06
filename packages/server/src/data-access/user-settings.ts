@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm"
 import type { AppDBOrTx } from "#db"
 import { userSettings } from "#db/schema"
-import type { Preferences } from "#core/schemas"
+import type { Preferences } from "@knight-os/core/schemas"
 import type { RepositoryContext } from "./context"
 
 export class UserSettingsRepository {

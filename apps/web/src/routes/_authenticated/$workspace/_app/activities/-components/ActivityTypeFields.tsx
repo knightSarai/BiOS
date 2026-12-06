@@ -6,18 +6,20 @@ import { TypeMenu } from "@/activities/components/TypeMenu"
 import {
   useChangeActivityType,
   useSetActivityField,
-} from "@/local-db/activity-mutations"
+} from "@/data/activity-mutations"
 import {
   activityFieldLibraryQuery,
   activityTypesQuery,
-} from "@/local-db/activity-queries"
-import type { ActivityFieldRow, ActivityRow } from "@/local-db/db"
+} from "@/data/activity-queries"
+import type { ActivityFieldRow, ActivityRow } from "@knight-os/data/schema"
+import { getUserFacingErrorMessage } from "@/lib/errors"
 import { cn } from "@/lib/utils"
+import { useIsOffline } from "@/data/connection"
 
-type Workspace = { id: string; timezone: string }
+type Workspace = { slug: string; timezone: string }
 
-const useActivityType = (activity: ActivityRow, workspaceId: string) => {
-  const { data: types } = useQuery(activityTypesQuery(workspaceId))
+const useActivityType = (activity: ActivityRow, workspaceSlug: string) => {
+  const { data: types } = useQuery(activityTypesQuery(workspaceSlug))
   return {
     types: types ?? [],
     type: types?.find((candidate) => candidate.id === activity.typeId) ?? null,
@@ -34,21 +36,18 @@ function TypeControl({
   workspace: Workspace
   className: string
 }) {
-  const { types, type } = useActivityType(activity, workspace.id)
-  const changeType = useChangeActivityType(workspace.id)
+  const { types, type } = useActivityType(activity, workspace.slug)
+  const changeType = useChangeActivityType(workspace.slug, () =>
+    toast.error("Couldn't change the type.")
+  )
   const label = type?.name ?? "No type"
 
   return (
     <TypeMenu
       types={types}
       value={activity.typeId}
-      workspaceId={workspace.id}
-      onChange={(typeId) =>
-        changeType.mutate(
-          { id: activity.id, typeId },
-          { onError: () => toast.error("Couldn't change the type.") }
-        )
-      }
+      workspaceSlug={workspace.slug}
+      onChange={(typeId) => changeType.mutate({ id: activity.id, typeId })}
       trigger={
         <button
           type="button"
@@ -76,11 +75,14 @@ function ActivityFields({
   workspace: Workspace
   className?: string
 }) {
-  const { type } = useActivityType(activity, workspace.id)
+  const { type } = useActivityType(activity, workspace.slug)
   const { data: library = [] } = useQuery(
-    activityFieldLibraryQuery(workspace.id)
+    activityFieldLibraryQuery(workspace.slug)
   )
-  const setField = useSetActivityField(workspace.id)
+  const setField = useSetActivityField(workspace.slug, (error) =>
+    toast.error(getUserFacingErrorMessage(error))
+  )
+  const offline = useIsOffline()
   const typeFields = type?.fields ?? []
   const onType = new Set(typeFields.map((field) => field.id))
   const otherFields = library.filter(
@@ -97,17 +99,7 @@ function ActivityFields({
       layout="stacked"
       commitOnBlur
       onChange={(value) =>
-        setField.mutate(
-          { id: activity.id, fieldId: field.id, value },
-          {
-            onError: (error) =>
-              toast.error(
-                error instanceof Error
-                  ? error.message
-                  : "Couldn't save the field."
-              ),
-          }
-        )
+        setField.mutate({ id: activity.id, fieldId: field.id, value })
       }
     />
   )
@@ -117,11 +109,16 @@ function ActivityFields({
       aria-label={type ? `${type.name} fields` : "Fields"}
       className={cn("flex flex-col gap-3", className)}
     >
-      {typeFields.map(input)}
-      {typeFields.length > 0 && otherFields.length > 0 ? (
-        <hr className="border-border" />
-      ) : null}
-      {otherFields.map(input)}
+      <fieldset
+        disabled={offline}
+        className="contents [&_button:disabled]:opacity-60"
+      >
+        {typeFields.map(input)}
+        {typeFields.length > 0 && otherFields.length > 0 ? (
+          <hr className="border-border" />
+        ) : null}
+        {otherFields.map(input)}
+      </fieldset>
     </section>
   )
 }

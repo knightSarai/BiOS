@@ -1,4 +1,4 @@
-import { formatCivilDate } from "@knight-os/server/core"
+import { formatCivilDate } from "@knight-os/core"
 import { useWorkspaceSettings } from "./use-workspace-settings"
 
 export function useFormatCivilDate() {

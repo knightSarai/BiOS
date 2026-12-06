@@ -17,7 +17,8 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover"
-import { useSetTypeParent } from "@/local-db/activity-type-mutations"
+import { useSetTypeParent } from "@/data/activity-type-mutations"
+import { getUserFacingErrorMessage } from "@/lib/errors"
 import { cn } from "@/lib/utils"
 
 type PlacedType = {
@@ -56,10 +57,12 @@ function TypePlacement({
 }: {
   type: Omit<PlacedType, "depth">
   types: PlacedType[]
-  workspace: { id: string; slug: string }
+  workspace: { slug: string }
 }) {
   const navigate = useNavigate()
-  const setParent = useSetTypeParent(workspace.id)
+  const setParent = useSetTypeParent(workspace.slug, (error) =>
+    toast.error(getUserFacingErrorMessage(error))
+  )
   const [newSubtypeOpen, setNewSubtypeOpen] = useAtom(newSubtypeOpenAtom)
   const parent = types.find((entry) => entry.id === type.parentId) ?? null
   const subtypes = types.filter((entry) => entry.parentId === type.id)
@@ -71,23 +74,11 @@ function TypePlacement({
         <TypeMenu
           types={parentChoices(types, type.id)}
           value={type.parentId}
-          workspaceId={workspace.id}
+          workspaceSlug={workspace.slug}
           label="Parent type"
           noneLabel="No parent"
           canCreate={false}
-          onChange={(parentId) =>
-            setParent.mutate(
-              { id: type.id, parentId },
-              {
-                onError: (error) =>
-                  toast.error(
-                    error instanceof Error
-                      ? error.message
-                      : "Couldn't move the type."
-                  ),
-              }
-            )
-          }
+          onChange={(parentId) => setParent.mutate({ id: type.id, parentId })}
           trigger={
             <button
               type="button"
@@ -136,7 +127,7 @@ function TypePlacement({
               </PopoverTrigger>
               <PopoverContent align="start" className="w-80">
                 <NewTypeForm
-                  workspaceId={workspace.id}
+                  workspaceSlug={workspace.slug}
                   parent={{ id: type.id, color: type.color, icon: type.icon }}
                   onCancel={() => setNewSubtypeOpen(false)}
                   onCreated={(created) => {

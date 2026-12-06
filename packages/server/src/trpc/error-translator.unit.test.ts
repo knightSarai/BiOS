@@ -16,7 +16,7 @@ import {
   GENERIC_ERROR_MESSAGE,
   NotFoundError,
   UnauthorizedError,
-} from "#core/errors"
+} from "@knight-os/core/errors"
 
 class RecordOwnedElsewhereError extends ConflictError {
   constructor() {

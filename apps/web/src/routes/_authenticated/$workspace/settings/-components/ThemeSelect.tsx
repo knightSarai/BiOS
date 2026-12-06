@@ -1,5 +1,5 @@
 import { useRouteContext } from "@tanstack/react-router"
-import { THEME, type Theme } from "@knight-os/server/core"
+import { THEME, type Theme } from "@knight-os/core"
 import {
   Select,
   SelectContent,

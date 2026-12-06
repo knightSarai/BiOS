@@ -23,7 +23,7 @@ import {
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
 } from "@/components/ui/dropdown-menu"
-import { documentDetailsQuery } from "@/local-db/notebook-queries"
+import { documentDetailsQuery } from "@/data/notebook-queries"
 import {
   deletingAtom,
   iconPickerAtom,
@@ -49,7 +49,7 @@ function DocumentCrumb() {
   const setMoving = useSetAtom(movingAtom)
   const setDeleting = useSetAtom(deletingAtom)
   const setIconPicker = useSetAtom(iconPickerAtom)
-  const { data } = useQuery(documentDetailsQuery(workspace.id, documentId))
+  const { data } = useQuery(documentDetailsQuery(workspace.slug, documentId))
   if (!data) return <PageCrumb>Document</PageCrumb>
   const { document, folderPath } = data
   const title = document.title || "Untitled"

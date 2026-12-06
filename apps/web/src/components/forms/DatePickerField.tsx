@@ -1,7 +1,7 @@
 import { useMemo } from "react"
 import { atom, useAtom } from "jotai"
 import { CalendarIcon, XIcon } from "lucide-react"
-import { parseCivilDate, toCivilDate } from "@knight-os/server/core"
+import { parseCivilDate, toCivilDate } from "@knight-os/core"
 import { useFieldContext, useStore } from "@/hooks/form"
 import { useFormatCivilDate } from "@/hooks/use-format-civil-date"
 import { cn } from "@/lib/utils"

@@ -3,7 +3,7 @@ import { updateWorkspace } from "@knight-os/auth/services"
 import {
   preferencesSchema,
   workspaceGeneralSettingsSchema,
-} from "#core/schemas"
+} from "@knight-os/core/schemas"
 import { makeRepos } from "#data-access/make-repos"
 import { createTRPCRouter } from "#trpc/init"
 import {

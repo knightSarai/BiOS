@@ -15,7 +15,7 @@ import {
   createUserSchema,
   createWorkspaceSchema,
 } from "@knight-os/auth/validation"
-import { timezoneSchema } from "#core/schemas"
+import { timezoneSchema } from "@knight-os/core/schemas"
 import { createWorkspace } from "#use-cases/workspaces"
 import { createTRPCRouter } from "#trpc/init"
 import { adminProcedure } from "#trpc/procedures"

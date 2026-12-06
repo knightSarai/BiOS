@@ -1,20 +1,22 @@
 import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import { FilePlus2, FolderPlus, Link2 } from "lucide-react"
-import { formatActivityTimestamp, now, parseUtc } from "@knight-os/server/core"
+import { formatActivityTimestamp, now, parseUtc } from "@knight-os/core"
 import { EmptyState } from "@/components/common/EmptyState"
 import { Button } from "@/components/ui/button"
-import { ROOT_FOLDER_ID, type DocumentRow, type FolderRow } from "@/local-db/db"
-import { notebookTreeQuery } from "@/local-db/notebook-queries"
+import { ROOT_FOLDER_ID } from "@knight-os/data/domain"
+import type { DocumentRow, FolderRow } from "@knight-os/data/schema"
+import { notebookTreeQuery } from "@/data/notebook-queries"
 import { Page } from "@layout/content/Page"
 import { parseOwnerKey } from "../owners"
 import { buildTree, type TreeNode } from "../tree"
 import { DocumentIcon, FolderIcon } from "./ItemIcon"
 import { OwnerLink } from "./OwnerLink"
 import { useNotebookActions } from "./use-notebook-actions"
+import { offlineActionProps, useIsOffline } from "@/data/connection"
 
 type FolderPageProps = {
-  workspace: { id: string; slug: string; timezone: string }
+  workspace: { slug: string; timezone: string }
   folderId: string
 }
 
@@ -38,8 +40,9 @@ const countLabel = (node: Node & { kind: "folder" }) => {
 const ownerKindLabel = { area: "area", activity: "activity", goal: "goal" }
 
 function FolderPage({ workspace, folderId }: FolderPageProps) {
-  const { data } = useQuery(notebookTreeQuery(workspace.id))
+  const { data } = useQuery(notebookTreeQuery(workspace.slug))
   const actions = useNotebookActions(workspace)
+  const offline = useIsOffline()
   if (!data) return null
   const tree = buildTree(data.folders, data.documents)
   const findFolder = (nodes: Node[]): (Node & { kind: "folder" }) | null => {
@@ -79,12 +82,16 @@ function FolderPage({ workspace, folderId }: FolderPageProps) {
         <Page.HeaderActions>
           <Button
             variant="outline"
+            {...offlineActionProps(offline)}
             onClick={() => void actions.newFolder(folderId)}
           >
             <FolderPlus data-icon="inline-start" />
             Folder
           </Button>
-          <Button onClick={() => void actions.newDocument(folderId)}>
+          <Button
+            {...offlineActionProps(offline)}
+            onClick={() => void actions.newDocument(folderId)}
+          >
             <FilePlus2 data-icon="inline-start" />
             Document
           </Button>

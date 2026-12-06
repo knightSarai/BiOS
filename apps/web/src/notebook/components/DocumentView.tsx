@@ -3,9 +3,7 @@ import { useLocation, useRouter } from "@tanstack/react-router"
 import { useActivityBridge } from "@/activities/use-activity-bridge"
 import { NotFound } from "@/components/common/NotFound"
 import { DocumentEditor } from "@/editor/components/DocumentEditor"
-import { useSyncDocumentTitle } from "@/local-db/document-mutations"
-import { documentQuery } from "@/local-db/document-queries"
-import { useSaveDocumentContent } from "@/local-db/notebook-mutations"
+import { documentQuery } from "@/data/notebook-queries"
 import { Page } from "@layout/content/Page"
 import { DocumentDetails } from "./DocumentDetails"
 import { PageIconButton } from "./PageIconButton"
@@ -14,7 +12,7 @@ import { useMentionBridge } from "./use-mention-bridge"
 const BLOCK_HASH_PREFIX = "block-"
 
 type DocumentViewProps = {
-  workspace: { id: string; name: string; slug: string; timezone: string }
+  workspace: { name: string; slug: string; timezone: string }
   documentId: string
 }
 
@@ -22,10 +20,8 @@ function DocumentView({ workspace, documentId }: DocumentViewProps) {
   const router = useRouter()
   const hash = useLocation({ select: (location) => location.hash })
   const { data: document } = useSuspenseQuery(
-    documentQuery(workspace.id, documentId)
+    documentQuery(workspace.slug, documentId)
   )
-  const saveContent = useSaveDocumentContent(workspace.id, documentId)
-  const syncTitle = useSyncDocumentTitle(workspace.id, documentId)
   const activities = useActivityBridge(workspace, {
     kind: "document",
     documentId,
@@ -52,7 +48,6 @@ function DocumentView({ workspace, documentId }: DocumentViewProps) {
   }
 
   const detailsWorkspace = {
-    id: workspace.id,
     slug: workspace.slug,
     timezone: workspace.timezone,
   }
@@ -69,15 +64,14 @@ function DocumentView({ workspace, documentId }: DocumentViewProps) {
             <DocumentEditor
               height="page"
               key={documentId}
-              ydoc={document.content}
+              workspace={workspace.slug}
+              owner={{ kind: "document", id: documentId }}
               focusBlockId={
                 hash.startsWith(BLOCK_HASH_PREFIX)
                   ? hash.slice(BLOCK_HASH_PREFIX.length)
                   : undefined
               }
               blockLink={blockLink}
-              onContentChange={saveContent.mutate}
-              onLoaded={syncTitle.mutate}
               activities={activities}
               mentions={mentions}
               titleAccessory={

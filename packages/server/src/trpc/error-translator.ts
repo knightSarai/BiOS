@@ -1,6 +1,6 @@
 import { TRPCError, type TRPC_ERROR_CODE_KEY } from "@trpc/server"
 import { isAPIError } from "@knight-os/auth/utils"
-import { DomainError, GENERIC_ERROR_MESSAGE } from "#core/errors"
+import { DomainError, GENERIC_ERROR_MESSAGE } from "@knight-os/core/errors"
 
 const CODE_BY_STATUS: Record<number, TRPC_ERROR_CODE_KEY> = {
   400: "BAD_REQUEST",

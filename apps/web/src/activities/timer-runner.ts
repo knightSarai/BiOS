@@ -83,6 +83,9 @@ type Armed = {
   ids: Set<string>
   cues: Sounding[]
   handOver: ReturnType<typeof setTimeout> | null
+  // The instant the waiting hand-over is for, and whether its timeout has already fired.
+  handOverAt: number | null
+  handedOver: boolean
   waitingForGesture: AbortController
 }
 
@@ -93,11 +96,34 @@ const armed = new Map<string, Armed>()
 // Results can land out of order; one computed before the last arm must not undo it.
 const armedAsOf = new Map<string, number>()
 
+// Moves on every arm and disarm, so a read that went out before one can tell it's stale even
+// when its clock reads later.
+const armGeneration = new Map<string, number>()
+
 // setTimeout fires at once for a wait beyond this (about 24.8 days).
 const MAX_TIMEOUT_MS = 2 ** 31 - 1
 
+// A hand-over the server hasn't reached yet comes back as the same cue, or as one already
+// due on this clock; waiting at least this long keeps the two clocks from spinning on it.
+const HAND_OVER_RETRY_MS = 1000
+
 const isArmed = (workspaceId: string, activityId: string) =>
   armed.get(workspaceId)?.ids.has(activityId) ?? false
+
+// Only a waiting hand-over counts: a routine that finished by itself keeps its entry while the
+// finish cue rings out, with nothing left that could go stale.
+const hasArmed = (workspaceId: string) =>
+  (armed.get(workspaceId)?.handOver ?? null) !== null
+
+const armedAsOfFor = (workspaceId: string) =>
+  armedAsOf.get(workspaceId) ?? -Infinity
+
+const armGenerationFor = (workspaceId: string) =>
+  armGeneration.get(workspaceId) ?? 0
+
+const nextGeneration = (workspaceId: string) => {
+  armGeneration.set(workspaceId, armGenerationFor(workspaceId) + 1)
+}
 
 // Disconnecting silences sounds already playing and never throws, unlike a second stop().
 const release = (current: Armed, keep: Sounding[] = []) => {
@@ -117,6 +143,7 @@ const disarmRoutine = (
   if (!current || (activityId !== null && !current.ids.has(activityId))) return
   release(current)
   armed.delete(workspaceId)
+  nextGeneration(workspaceId)
 }
 
 // A routine that finished by itself has nothing scheduled, only its finish cue ringing out,
@@ -157,6 +184,20 @@ const isSounding = (cue: Sounding, asOf: number, audioNow: number) =>
 const sameCue = (a: { at: number; cue: TimerCue }, b: ScheduledCue) =>
   a.cue === b.cue && Math.abs(a.at - b.at) <= CUE_TOLERANCE_SECONDS
 
+const handOverDelayMs = (
+  next: ScheduledCue,
+  now: number,
+  previous: Armed | null
+) => {
+  const due = Math.max(0, next.at - now) * 1000
+  const retried =
+    previous?.handedOver === true &&
+    previous.handOverAt !== null &&
+    Math.abs(previous.handOverAt - next.at) <= CUE_TOLERANCE_SECONDS
+  const wait = due === 0 || retried ? Math.max(due, HAND_OVER_RETRY_MS) : due
+  return Math.min(MAX_TIMEOUT_MS, wait)
+}
+
 // Sounds are scheduled on the audio clock, which stays accurate in background tabs where
 // timeouts are throttled; a timeout only writes the next hand-over to the database, and that
 // write arms the one after. Audio only exists once a tap or click made it (after a reload it
@@ -189,10 +230,11 @@ const armRoutine = ({
   clock: () => number
   onHandOver: () => void
 }) => {
-  if (asOf < (armedAsOf.get(workspaceId) ?? -Infinity)) return
+  if (asOf < armedAsOfFor(workspaceId)) return
   const previous = armed.get(workspaceId) ?? null
   if (!running && previous && !ids.some((id) => previous.ids.has(id))) return
   armedAsOf.set(workspaceId, asOf)
+  nextGeneration(workspaceId)
   const sounding =
     !silence && audio && previous?.routineId === routineId
       ? previous.cues.filter((cue) =>
@@ -218,10 +260,15 @@ const armRoutine = ({
     ],
     handOver: next
       ? setTimeout(
-          onHandOver,
-          Math.min(MAX_TIMEOUT_MS, Math.max(0, next.at - now) * 1000)
+          () => {
+            current.handedOver = true
+            onHandOver()
+          },
+          handOverDelayMs(next, now, previous)
         )
       : null,
+    handOverAt: next?.at ?? null,
+    handedOver: false,
     waitingForGesture,
   }
   armed.set(workspaceId, current)
@@ -245,8 +292,11 @@ const armRoutine = ({
 }
 
 export {
+  armedAsOfFor,
+  armGenerationFor,
   armRoutine,
   disarmPending,
+  hasArmed,
   disarmRoutine,
   isArmed,
   previewSound,

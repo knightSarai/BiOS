@@ -1,6 +1,7 @@
 import { useId, useRef } from "react"
 import { Dialog } from "@base-ui/react/dialog"
 import { useQuery } from "@tanstack/react-query"
+import { OFFLINE_ACTION_MESSAGE, offlineActionProps } from "@/data/connection"
 import { Link, useParams } from "@tanstack/react-router"
 import { useAtom, useSetAtom } from "jotai"
 import {
@@ -48,8 +49,8 @@ import {
   useSetActivitySound,
   useSetActivityStatus,
   useSetActivityTimer,
-} from "@/local-db/activity-mutations"
-import { activityQuery } from "@/local-db/activity-queries"
+} from "@/data/activity-mutations"
+import { activityQuery } from "@/data/activity-queries"
 import { cn } from "@/lib/utils"
 import { statusName, type StatusNames } from "../activity-types"
 import { EMPTY, secondsToValue } from "../duration"
@@ -62,7 +63,7 @@ import {
   leafWeight,
   nodesOf,
   plannedSeconds,
-  heldSeconds,
+  tookSeconds,
   type RoutineNode,
 } from "../routine"
 import {
@@ -272,7 +273,13 @@ function SectionBar({
   )
 }
 
-function Controls({ timer }: { timer: Routine }) {
+function Controls({
+  timer,
+  onDone,
+}: {
+  timer: Routine
+  onDone: (() => void) | null
+}) {
   const { session, act } = timer
   const { primary, prev, lap, next } = controlsOf(session)
   const PrimaryIcon = primaryIcons[primary.icon]
@@ -296,7 +303,7 @@ function Controls({ timer }: { timer: Routine }) {
             )}
             aria-label="Previous"
             title="Previous activity (its logged time stays)"
-            disabled={prev.disabled}
+            disabled={prev.disabled || timer.offline}
             onClick={() => act(prev.action)}
           >
             <SkipBack />
@@ -314,7 +321,7 @@ function Controls({ timer }: { timer: Routine }) {
           runningType(timer) &&
             "bg-foreground text-background hover:bg-foreground/85"
         )}
-        disabled={primary.disabled}
+        disabled={primary.disabled || timer.offline}
         onClick={() => act(primary.action)}
       >
         <PrimaryIcon
@@ -329,7 +336,8 @@ function Controls({ timer }: { timer: Routine }) {
             type="button"
             variant="outline"
             className={peer}
-            title={lap.hint}
+            title={timer.offline ? OFFLINE_ACTION_MESSAGE : lap.hint}
+            disabled={timer.offline}
             onClick={() => act(lap.action)}
           >
             <Flag data-icon="inline-start" />
@@ -341,11 +349,25 @@ function Controls({ timer }: { timer: Routine }) {
             type="button"
             variant="outline"
             className={peer}
-            title={next.hint}
+            title={timer.offline ? OFFLINE_ACTION_MESSAGE : next.hint}
+            disabled={timer.offline}
             onClick={() => act(next.action)}
           >
             <SkipForward data-icon="inline-start" />
             {next.label}
+          </Button>
+        ) : null}
+        {onDone ? (
+          <Button
+            type="button"
+            variant="outline"
+            className={peer}
+            title={timer.offline ? OFFLINE_ACTION_MESSAGE : "Mark done (D)"}
+            disabled={timer.offline}
+            onClick={onDone}
+          >
+            <Check data-icon="inline-start" />
+            Done
           </Button>
         ) : null}
       </div>
@@ -455,6 +477,7 @@ function StartOverConfirm({
           type="button"
           autoFocus
           className="max-md:h-11"
+          {...offlineActionProps(timer.offline)}
           onClick={() => timer.act({ kind: "startOver" })}
         >
           Start over
@@ -502,6 +525,7 @@ function MoreMenu({
         {again ? (
           <DropdownMenuItem
             className="max-md:min-h-11"
+            {...offlineActionProps(timer.offline)}
             onClick={() => timer.act(again)}
           >
             <RotateCw />
@@ -551,7 +575,12 @@ function ScopeLine({ timer }: { timer: Routine }) {
         variant="ghost"
         size="sm"
         className="max-md:h-11"
-        title="The timer covers the whole routine again; it keeps doing what it was doing"
+        title={
+          timer.offline
+            ? OFFLINE_ACTION_MESSAGE
+            : "The timer covers the whole routine again; it keeps doing what it was doing"
+        }
+        disabled={timer.offline}
         onClick={() => act({ kind: "widen" })}
       >
         Back to the whole routine
@@ -753,20 +782,19 @@ function UpNext({ timer }: { timer: Routine }) {
 // One sound for the whole routine, kept on its top activity. A lone activity without a timer
 // of its own plays its type's; choosing here would freeze a copy of that timer onto it.
 function SoundMenu({ timer }: { timer: Routine }) {
-  const setSound = useSetActivitySound(timer.workspaceId)
+  const setSound = useSetActivitySound(timer.workspaceSlug, () =>
+    toast.error("Couldn't save the sound.")
+  )
   const { routine } = timer
   const { data: stored } = useQuery(
-    activityQuery(timer.workspaceId, routine.id)
+    activityQuery(timer.workspaceSlug, routine.id)
   )
   const sound = routine.timer.sound
   const type = timer.typeOf(routine)
   const locked = routine.children.length === 0 && !stored?.activity.timer
   const choose = (next: TimerSound) => {
     previewSound(next)
-    setSound.mutate(
-      { id: routine.id, sound: next },
-      { onError: () => toast.error("Couldn't save the sound.") }
-    )
+    setSound.mutate({ id: routine.id, sound: next })
   }
   return (
     <DropdownMenu>
@@ -823,20 +851,19 @@ const stepDigitsClassName =
 // A step's length, typed over in its row. A stopwatch says so in a word and shows its digits
 // only while typed over. Saved on Enter or leaving the field, so typing 1, 2, 0 writes once.
 function TimerField({
-  workspaceId,
+  workspaceSlug,
   node,
 }: {
-  workspaceId: string
+  workspaceSlug: string
   node: RoutineNode
 }) {
-  const setTimer = useSetActivityTimer(workspaceId)
+  const setTimer = useSetActivityTimer(workspaceSlug, () =>
+    toast.error("Couldn't save the timer.")
+  )
   const value =
     node.timer.mode === "down" ? secondsToValue(node.timer.seconds) : EMPTY
   const set = (next: string) =>
-    setTimer.mutate(
-      { id: node.id, timer: timerFrom(next, node.timer.sound) },
-      { onError: () => toast.error("Couldn't save the timer.") }
-    )
+    setTimer.mutate({ id: node.id, timer: timerFrom(next, node.timer.sound) })
   if (node.timer.mode === "up") {
     return (
       <label
@@ -884,6 +911,44 @@ const targetOf = (timer: Routine) => {
   }
 }
 
+// Done from the timer stops it and finishes what it's about, keeping the time it ran on
+// that activity (and on each lap) instead of offering it back to add. The dock goes as soon
+// as the change shows, so it says what it did then.
+const useMarkDone = (timer: Routine, announce: boolean) => {
+  const setStatus = useSetActivityStatus(timer.workspaceSlug, () =>
+    toast.error("Couldn't mark it done.")
+  )
+  const target = targetOf(timer)
+  return () => {
+    setStatus.mutate({ id: target.id, status: "done", recordTime: true })
+    if (announce) toast.success(`Marked ${target.title} done`)
+  }
+}
+
+function MarkDoneButton({
+  timer,
+  onClick,
+  className,
+}: {
+  timer: Routine
+  onClick: () => void
+  className: string
+}) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      className={cn("shrink-0 text-muted-foreground", className)}
+      aria-label="Mark done"
+      title={timer.offline ? OFFLINE_ACTION_MESSAGE : "Mark done"}
+      disabled={timer.offline}
+      onClick={onClick}
+    >
+      <Check />
+    </Button>
+  )
+}
+
 function DoneLine({
   timer,
   className,
@@ -914,21 +979,23 @@ type PageStatus = { value: ActivityStatus; names: StatusNames | null }
 // The activity's Status, one of its properties. Done drops what the timer was holding and
 // offers it as time to add, from what that Done actually dropped.
 function StatusValue({
-  workspaceId,
+  workspaceSlug,
   activityId,
   status,
   offer,
   buttonRef,
   className,
 }: {
-  workspaceId: string
+  workspaceSlug: string
   activityId: string
   status: PageStatus
   offer: AddTimeOffer
   buttonRef: React.RefObject<HTMLButtonElement | null>
   className: string
 }) {
-  const setStatus = useSetActivityStatus(workspaceId)
+  const setStatus = useSetActivityStatus(workspaceSlug, () =>
+    toast.error("Couldn't change the status.")
+  )
   const label = statusName(status.value, status.names)
   return (
     <StatusMenu
@@ -938,7 +1005,8 @@ function StatusValue({
         setStatus.mutate(
           { id: activityId, status: next },
           {
-            onSuccess: (dropped) => {
+            onSuccess: (result) => {
+              const dropped = result?.discarded ?? []
               // Leaving Done ends what that Done counted.
               if (next !== "done") offer.forget()
               // A Done that dropped nothing (the step had just ticked itself) offers the
@@ -950,7 +1018,6 @@ function StatusValue({
                 )
               }
             },
-            onError: () => toast.error("Couldn't change the status."),
           }
         )
       }}
@@ -1051,7 +1118,7 @@ const readingOf = (
       : { mark: null, lead: null, text, clock: true, tone: "quiet" }
   }
   if (state.done) {
-    const took = heldSeconds(session.run, logTargetOf(timer), session.now)
+    const took = tookSeconds(session.run, logTargetOf(timer), session.now)
     return took > 0
       ? {
           mark: "done",
@@ -1166,7 +1233,9 @@ function LengthReading({
   node: RoutineNode
   reading: Reading
 }) {
-  const setTimer = useSetActivityTimer(timer.workspaceId)
+  const setTimer = useSetActivityTimer(timer.workspaceSlug, () =>
+    toast.error("Couldn't save the timer.")
+  )
   return (
     <Popover>
       <PopoverTrigger
@@ -1188,12 +1257,7 @@ function LengthReading({
         <TimerConfigEditor
           config={node.timer}
           sound={false}
-          onChange={(next) =>
-            setTimer.mutate(
-              { id: node.id, timer: next },
-              { onError: () => toast.error("Couldn't save the timer.") }
-            )
-          }
+          onChange={(next) => setTimer.mutate({ id: node.id, timer: next })}
         />
       </PopoverContent>
     </Popover>
@@ -1243,6 +1307,7 @@ function PartReading({
           variant="outline"
           size="sm"
           className="self-start max-md:h-10"
+          {...offlineActionProps(timer.offline)}
           onClick={() => timer.act({ kind: "widen" })}
         >
           <ListRestart data-icon="inline-start" />
@@ -1281,14 +1346,18 @@ function TimerValue({
   const idle = !live && !done && !finished
   const reading = readingOf(timer, { live, ended, done, finished })
   const part = narrowedTo(session)
+  // Only a single activity has a length of its own; a parent counts its sub-activities up.
   const ownLength =
     idle &&
     !part &&
+    session.root.children.length === 0 &&
     session.leaves.length === 1 &&
     current?.node.id === session.root.id
       ? current.node
       : null
   const running = live && phase === "running"
+  const markDone = useMarkDone(timer, false)
+  const offersDone = (live || finished) && status.value !== "done"
   return (
     <div
       className={cn(
@@ -1301,7 +1370,7 @@ function TimerValue({
           <PlayToggle
             label={idle ? "Start" : primary.label}
             look={running ? "pause" : idle ? "play" : "resume"}
-            disabled={primary.disabled}
+            disabled={primary.disabled || timer.offline}
             onClick={() =>
               act(idle ? { kind: part ? "play" : "playAll" } : primary.action)
             }
@@ -1334,6 +1403,13 @@ function TimerValue({
           >
             Add time
           </Button>
+        ) : null}
+        {offersDone ? (
+          <MarkDoneButton
+            timer={timer}
+            onClick={markDone}
+            className="size-7 max-md:size-9 @max-[13rem]/timer:max-md:size-7"
+          />
         ) : null}
         {live ? (
           <Button
@@ -1369,9 +1445,11 @@ function TimerMenu({
 }) {
   const [asking, setAsking] = useAtom(confirmStartOverAtom)
   const anchorRef = useRef<HTMLButtonElement>(null)
-  const setSound = useSetActivitySound(timer.workspaceId)
+  const setSound = useSetActivitySound(timer.workspaceSlug, () =>
+    toast.error("Couldn't save the sound.")
+  )
   const { data: stored } = useQuery(
-    activityQuery(timer.workspaceId, timer.routine.id)
+    activityQuery(timer.workspaceSlug, timer.routine.id)
   )
   const { session, routine } = timer
   const live =
@@ -1420,6 +1498,7 @@ function TimerMenu({
           {again ? (
             <DropdownMenuItem
               className="max-md:min-h-11"
+              {...offlineActionProps(timer.offline)}
               onClick={() => timer.act(again)}
             >
               <RotateCw />
@@ -1429,6 +1508,7 @@ function TimerMenu({
           {narrowed ? (
             <DropdownMenuItem
               className="max-md:min-h-11"
+              disabled={timer.offline}
               onClick={() => timer.act({ kind: "widen" })}
             >
               <ListRestart />
@@ -1462,10 +1542,10 @@ function TimerMenu({
                   value={sound}
                   onValueChange={(next) => {
                     previewSound(next as TimerSound)
-                    setSound.mutate(
-                      { id: routine.id, sound: next as TimerSound },
-                      { onError: () => toast.error("Couldn't save the sound.") }
-                    )
+                    setSound.mutate({
+                      id: routine.id,
+                      sound: next as TimerSound,
+                    })
                   }}
                 >
                   {TIMER_SOUNDS.map((option) => (
@@ -1507,6 +1587,7 @@ function Dock({
 }) {
   const { session, act } = timer
   const fullScreen = useFullScreen()
+  const markDone = useMarkDone(timer, true)
   const { current, phase } = session
   if (phase === "idle") return null
   const { primary } = controlsOf(session)
@@ -1524,7 +1605,7 @@ function Dock({
             className="shrink-0 rounded-full max-sm:size-11"
             aria-label={primary.label}
             title={primary.label}
-            disabled={primary.disabled}
+            disabled={primary.disabled || timer.offline}
             onClick={() => act(primary.action)}
           >
             <PrimaryIcon className={filledIcon(primary.icon)} />
@@ -1550,6 +1631,13 @@ function Dock({
         </Link>
         {live && isPaused(session) ? (
           <PausedLabel ended={timerEnded(session)} />
+        ) : null}
+        {live ? (
+          <MarkDoneButton
+            timer={timer}
+            onClick={markDone}
+            className="size-9 max-sm:size-11"
+          />
         ) : null}
         <Button
           type="button"
@@ -1649,9 +1737,11 @@ function ToActivity({
 function FinishedFace({
   timer,
   workspaceSlug,
+  onDone,
 }: {
   timer: Routine
   workspaceSlug: string
+  onDone: () => void
 }) {
   const summary = summaryOf(timer.session)
   const again = replayOf(timer.session, timerTargetId(timer.session))
@@ -1680,12 +1770,25 @@ function FinishedFace({
         ) : null}
       </div>
       <div className="flex flex-wrap items-center justify-center gap-3">
+        {open ? (
+          <Button
+            type="button"
+            className="h-14 min-w-44 rounded-full px-8 text-base font-semibold has-data-[icon=inline-start]:pl-7 [&_svg]:size-5"
+            {...offlineActionProps(timer.offline)}
+            onClick={onDone}
+          >
+            <Check data-icon="inline-start" />
+            Mark done
+          </Button>
+        ) : null}
         <ToActivity
           timer={timer}
           workspaceSlug={workspaceSlug}
           className={cn(
-            buttonVariants(),
-            "h-14 min-w-44 rounded-full px-8 text-base font-semibold"
+            buttonVariants({ variant: open ? "outline" : "default" }),
+            open
+              ? "h-11 rounded-full px-5 text-sm"
+              : "h-14 min-w-44 rounded-full px-8 text-base font-semibold"
           )}
         >
           Back to the activity
@@ -1695,6 +1798,7 @@ function FinishedFace({
             type="button"
             variant="outline"
             className="h-11 rounded-full px-5 text-sm has-data-[icon=inline-start]:pl-4 [&_svg]:size-4"
+            {...offlineActionProps(timer.offline)}
             onClick={() => timer.act(again)}
           >
             <RotateCw data-icon="inline-start" />
@@ -1707,7 +1811,11 @@ function FinishedFace({
 }
 
 // The keys that work right now, so the hint never promises one that doesn't.
-const keyHint = (controls: ReturnType<typeof controlsOf>, steps: boolean) => {
+const keyHint = (
+  controls: ReturnType<typeof controlsOf>,
+  steps: boolean,
+  done: boolean
+) => {
   const { primary, next, lap } = controls
   const back = steps && controls.prev !== null && !controls.prev.disabled
   const space =
@@ -1728,6 +1836,7 @@ const keyHint = (controls: ReturnType<typeof controlsOf>, steps: boolean) => {
           ? "→ moves on"
           : null,
     lap ? "L laps" : null,
+    done ? "D marks done" : null,
     "Esc closes",
   ]
     .filter((part) => part !== null)
@@ -1752,6 +1861,8 @@ function RunMode({
   const popupRef = useRef<HTMLDivElement>(null)
   const target = targetOf(timer)
   const finished = phase === "finished" || phase === "scopeDone" || !current
+  const markDone = useMarkDone(timer, false)
+  const offersDone = (phase === "running" || phase === "paused") && !finished
   return (
     <Dialog.Root
       open
@@ -1802,6 +1913,13 @@ function RunMode({
             if (event.key.toLowerCase() === "l" && controls.lap) {
               act(controls.lap.action)
             }
+            if (
+              event.key.toLowerCase() === "d" &&
+              offersDone &&
+              !timer.offline
+            ) {
+              markDone()
+            }
           }}
           style={typeStyle(type)}
           className={cn(
@@ -1845,7 +1963,11 @@ function RunMode({
           </div>
           <main className="flex min-h-0 flex-1 flex-col items-center justify-center-safe gap-6 overflow-y-auto px-4 pt-2 pb-8 text-center max-sm:gap-5 md:pb-10 [@media(max-height:900px)]:gap-4 [@media(max-height:900px)]:pb-4">
             {finished ? (
-              <FinishedFace timer={timer} workspaceSlug={workspaceSlug} />
+              <FinishedFace
+                timer={timer}
+                workspaceSlug={workspaceSlug}
+                onDone={markDone}
+              />
             ) : (
               <>
                 {current.node.id === target.id ? null : (
@@ -1873,7 +1995,10 @@ function RunMode({
                       Back to the activity
                     </ToActivity>
                   ) : null}
-                  <Controls timer={timer} />
+                  <Controls
+                    timer={timer}
+                    onDone={offersDone ? markDone : null}
+                  />
                 </div>
                 {session.next || stepsBack(timer) ? (
                   <div className="flex w-full max-w-xl flex-col items-center gap-3">
@@ -1886,7 +2011,7 @@ function RunMode({
                   </div>
                 ) : null}
                 <p className="text-sm text-muted-foreground max-md:hidden">
-                  {keyHint(controls, stepsBack(timer))}
+                  {keyHint(controls, stepsBack(timer), offersDone)}
                 </p>
               </>
             )}

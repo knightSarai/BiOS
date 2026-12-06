@@ -1,14 +1,15 @@
 import { useCallback, useId, useMemo } from "react"
 import { createPortal } from "react-dom"
 import { useMediaQuery } from "@base-ui/react/unstable-use-media-query"
+import { useQueryClient } from "@tanstack/react-query"
 import { useStore } from "jotai"
 import { toast } from "sonner"
-import type * as Y from "yjs"
+import type { ContentOwner } from "@knight-os/data/schema"
+import { invalidateDerived } from "@/data/content"
 import { DrawingEditorDialog } from "@/drawing/components/DrawingEditorDialog"
 import { createDrawingEditor } from "@/drawing/drawing-editor"
 import type { ActivityBridge } from "../activity-bridge"
 import type { MentionBridge } from "../mention-bridge"
-import type { EditorContent } from "../mention-index"
 import { activeLinkHref, isInTitle } from "../commands"
 import { mountEditor, type EditorHeight } from "../mount-editor"
 import { DocumentOutline } from "./DocumentOutline"
@@ -20,29 +21,31 @@ import { SelectionToolbar } from "./SelectionToolbar"
 import { SlashMenu } from "./SlashMenu"
 
 type DocumentEditorProps = {
-  ydoc: Y.Doc
+  workspace: string
+  owner: ContentOwner
   focusBlockId?: string
   blockLink: (blockId: string) => string
-  onContentChange: (content: EditorContent) => void
-  onLoaded: (title: string) => void
   activities: ActivityBridge
   mentions?: MentionBridge
   titleAccessory?: React.ReactNode
   height: EditorHeight
 }
 
+const NEWER_VERSION_MESSAGE =
+  "This page was saved by a newer version of the app. Reload to edit it."
+
 function DocumentEditor({
-  ydoc,
+  workspace,
+  owner,
   focusBlockId,
   blockLink,
-  onContentChange,
-  onLoaded,
   activities,
   mentions,
   titleAccessory,
   height,
 }: DocumentEditorProps) {
   const store = useStore()
+  const queryClient = useQueryClient()
   const slashMenuId = useId()
   const coarsePointer = useMediaQuery("(pointer: coarse)", { noSsr: true })
   // The atoms hold this editor's UI state, so each instance needs its own set.
@@ -55,23 +58,37 @@ function DocumentEditor({
     () => (hasTitleAccessory ? document.createElement("div") : null),
     [hasTitleAccessory]
   )
-  // A new ref callback on every render would destroy and remount the editor.
+  const ownerKind = owner.kind
+  const ownerId = owner.id
+  // A new ref callback on every render would destroy and remount the editor, and with it the
+  // body's connection to the server.
   const mountRef = useCallback(
     (element: HTMLDivElement | null) => {
       if (!element) return
       const unmount = mountEditor({
         element,
-        ydoc,
+        workspace,
+        owner: { kind: ownerKind, id: ownerId },
         focusBlockId,
         slashMenuId,
         titleAccessory: titleAccessoryElement,
-        onContentChange,
-        onLoaded,
+        onDerivedChange: () =>
+          void invalidateDerived(queryClient, workspace, {
+            kind: ownerKind,
+            id: ownerId,
+          }),
+        // An open drawing is bound to the live doc, which the preview no longer edits.
+        onNewerVersion: () => {
+          store.get(atoms.drawingEditor)?.destroy()
+          store.set(atoms.drawingEditor, null)
+          store.set(atoms.drawingOpen, false)
+          toast.warning(NEWER_VERSION_MESSAGE, { id: NEWER_VERSION_MESSAGE })
+        },
         activities,
         mentions,
         height,
         onError: (message) => toast.error(message),
-        onOpenDrawing: (drawingId) => {
+        onOpenDrawing: (drawingId, ydoc) => {
           store.get(atoms.drawingEditor)?.destroy()
           store.set(
             atoms.drawingEditor,
@@ -96,12 +113,13 @@ function DocumentEditor({
       }
     },
     [
-      ydoc,
+      workspace,
+      ownerKind,
+      ownerId,
       focusBlockId,
       slashMenuId,
       titleAccessoryElement,
-      onContentChange,
-      onLoaded,
+      queryClient,
       activities,
       mentions,
       height,

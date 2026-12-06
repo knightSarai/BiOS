@@ -18,6 +18,7 @@
     "./client": "./src/client/index.ts",
     "./data-access": "./src/data-access/index.ts",
     "./db": "./src/db/index.ts",
+    "./db/migrate": "./src/db/migrate.ts",
     "./db/schema": "./src/db/schema.ts",
     "./permissions": "./src/permissions/index.ts",
     "./services": "./src/services/index.ts",

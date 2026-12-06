@@ -12,13 +12,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { notebookTreeQuery } from "@/local-db/notebook-queries"
+import { notebookTreeQuery } from "@/data/notebook-queries"
 import { indexFolders, isSameOrInside } from "../tree"
 import { deletingAtom } from "./atoms"
 import {
   useNotebookActions,
   type NotebookWorkspace,
 } from "./use-notebook-actions"
+import { offlineActionProps, useIsOffline } from "@/data/connection"
 
 function DeleteNotebookItemDialog({
   workspace,
@@ -29,7 +30,8 @@ function DeleteNotebookItemDialog({
   const params = useParams({ strict: false })
   const navigate = useNavigate()
   const actions = useNotebookActions(workspace)
-  const { data } = useQuery(notebookTreeQuery(workspace.id))
+  const offline = useIsOffline()
+  const { data } = useQuery(notebookTreeQuery(workspace.slug))
 
   const confirm = async () => {
     if (!deleting) return
@@ -76,7 +78,11 @@ function DeleteNotebookItemDialog({
           <DialogClose render={<Button variant="outline" />}>
             Cancel
           </DialogClose>
-          <Button variant="destructive" onClick={() => void confirm()}>
+          <Button
+            variant="destructive"
+            {...offlineActionProps(offline)}
+            onClick={() => void confirm()}
+          >
             Delete
           </Button>
         </DialogFooter>

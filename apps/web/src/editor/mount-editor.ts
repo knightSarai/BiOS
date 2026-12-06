@@ -11,7 +11,6 @@ import { gapCursor } from "prosemirror-gapcursor"
 import { keymap } from "prosemirror-keymap"
 import { EditorState, TextSelection, type Transaction } from "prosemirror-state"
 import { EditorView } from "prosemirror-view"
-import { DexieYProvider } from "y-dexie"
 import {
   initProseMirrorDoc,
   ySyncPlugin,
@@ -19,11 +18,17 @@ import {
   yUndoPlugin,
   yUndoPluginKey,
 } from "y-prosemirror"
-import type * as Y from "yjs"
+import * as Y from "yjs"
+import type { ContentOwner } from "@knight-os/data/schema"
 import { blockIdsPlugin } from "./block-ids"
 import { diagramPreviewsOf, pruneDiagramPreviews } from "./diagram-previews"
-import { DOCUMENT_FRAGMENT, seedDocument, titleOf } from "./document-content"
-import { contentOf, type EditorContent } from "./mention-index"
+import { registerActiveProvider } from "./active-providers"
+import { DOCUMENT_FRAGMENT, seedDocument } from "./document-content"
+import {
+  createHttpContentProvider,
+  type HttpContentProvider,
+  type HttpContentProviderOptions,
+} from "./http-content-provider"
 import {
   DRAWING_CREATED_META,
   drawingIdsPlugin,
@@ -44,11 +49,12 @@ import {
 } from "./activity-commands"
 import { trackActivityUndo } from "./activity-undo"
 import { mermaidEditingPlugin } from "./mermaid-view"
+import { applyPreviewTransaction, previewStateOf } from "./newer-version-preview"
 import { createNodeViews } from "./node-views"
 import { schema } from "./schema"
 import { titleAccessoryPlugin } from "./title-accessory"
 
-const CONTENT_SAVE_DELAY_MS = 500
+const PRUNE_DELAY_MS = 500
 const BLOCK_FLASH_MS = 1600
 
 type EditorHeight = "page" | "fit"
@@ -69,19 +75,22 @@ const editorClassName = [
 
 type MountEditorOptions = {
   element: HTMLElement
-  ydoc: Y.Doc
+  workspace: string
+  owner: ContentOwner
   focusBlockId?: string
   slashMenuId: string
   titleAccessory: HTMLElement | null
   onRequestLink: () => void
   activities: ActivityBridge
   mentions?: MentionBridge
-  onOpenDrawing: (drawingId: string) => void
+  onOpenDrawing: (drawingId: string, ydoc: Y.Doc) => void
   onError: (message: string) => void
   onState: (snapshot: { view: EditorView; state: EditorState } | null) => void
-  onContentChange: (content: EditorContent) => void
-  onLoaded: (title: string) => void
+  // The server rewrote what it derives from the body (title, excerpt, mentions).
+  onDerivedChange?: () => void
+  onNewerVersion?: () => void
   height: EditorHeight
+  createProvider?: (options: HttpContentProviderOptions) => HttpContentProvider
 }
 
 const editorAttributes = (
@@ -136,58 +145,120 @@ const isUndoOrRedo = (tr: Transaction) => {
   return meta?.isUndoRedoOperation === true
 }
 
+// Each mounted editor gets its own Y.Doc, loaded from the server and kept in sync with it;
+// edits made offline wait in memory and go out on reconnect.
 const mountEditor = (options: MountEditorOptions) => {
   let view: EditorView | null = null
-  const diagramPreviews = diagramPreviewsOf(options.ydoc)
+  const ydoc = new Y.Doc()
+  const diagramPreviews = diagramPreviewsOf(ydoc)
   let stopUndoTracking = () => {}
+  let stopPreviewRefresh = () => {}
   let disposed = false
-  let pendingContent: EditorContent | null = null
-  let saveTimer: ReturnType<typeof setTimeout> | undefined
+  let pruneTimer: ReturnType<typeof setTimeout> | undefined
 
-  const flushContent = () => {
-    clearTimeout(saveTimer)
-    if (pendingContent === null) return
-    options.onContentChange(pendingContent)
-    pendingContent = null
-    if (view) pruneDiagramPreviews(diagramPreviews, view.state.doc)
+  const openDrawing = (drawingId: string) =>
+    options.onOpenDrawing(drawingId, ydoc)
+
+  const schedulePrune = () => {
+    clearTimeout(pruneTimer)
+    pruneTimer = setTimeout(() => {
+      if (view && !view.isDestroyed && !provider.isNewerVersion()) {
+        pruneDiagramPreviews(diagramPreviews, view.state.doc)
+      }
+    }, PRUNE_DELAY_MS)
   }
 
-  const scheduleContentSave = (content: EditorContent) => {
-    pendingContent = content
-    clearTimeout(saveTimer)
-    saveTimer = setTimeout(flushContent, CONTENT_SAVE_DELAY_MS)
+  const drawingPreviewsOf = (open: (drawingId: string) => void): DrawingPreviews => ({
+    read: (drawingId) => readShapes(drawingOf(ydoc, drawingId)),
+    observe: (drawingId, onChange) => {
+      const drawings = drawingsOf(ydoc)
+      const onEvents = (events: Y.YEvent<Y.AbstractType<unknown>>[]) => {
+        const touched = events.some((event) =>
+          event.target === drawings
+            ? event.changes.keys.has(drawingId)
+            : event.path[0] === drawingId
+        )
+        if (touched) onChange()
+      }
+      drawings.observeDeep(onEvents)
+      return () => drawings.unobserveDeep(onEvents)
+    },
+    open,
+  })
+
+  const releaseView = () => {
+    clearTimeout(pruneTimer)
+    view?.destroy()
+    view = null
+    stopUndoTracking()
+    stopUndoTracking = () => {}
   }
 
-  const onSaveError = () =>
-    options.onError("Changes couldn't be saved on this device.")
-  const onPageHide = () => flushContent()
-  const browserWindow = options.element.ownerDocument.defaultView
-  browserWindow?.addEventListener("pagehide", onPageHide)
+  // A body written by a newer version of the app is shown from a copy, with nothing bound to
+  // the live doc, so it is never rewritten or sent back.
+  const openPreview = () => {
+    if (disposed) return
+    releaseView()
+    const plugins = [
+      editorUiPlugin,
+      ...(options.titleAccessory
+        ? [titleAccessoryPlugin(options.titleAccessory)]
+        : []),
+    ]
+    const editor: EditorView = new EditorView(options.element, {
+      state: previewStateOf(ydoc, plugins),
+      editable: () => false,
+      nodeViews: createNodeViews(
+        options.activities,
+        { diagramPreviews, drawingPreviews: drawingPreviewsOf(() => undefined) },
+        options.mentions
+      ),
+      attributes: (state) =>
+        editorAttributes(state, options.slashMenuId, options.height),
+      dispatchTransaction(tr) {
+        if (disposed) return
+        const next = applyPreviewTransaction(editor.state, tr)
+        if (!next) return
+        editor.updateState(next)
+        options.onState({ view: editor, state: next })
+      },
+    })
+    const refresh = () => {
+      if (editor.isDestroyed) return
+      editor.updateState(previewStateOf(ydoc, plugins))
+      options.onState({ view: editor, state: editor.state })
+    }
+    stopPreviewRefresh()
+    ydoc.on("update", refresh)
+    stopPreviewRefresh = () => ydoc.off("update", refresh)
+    view = editor
+    options.onState({ view: editor, state: editor.state })
+    if (options.focusBlockId) scrollToBlock(editor, options.focusBlockId)
+  }
 
-  const provider = DexieYProvider.load(options.ydoc)
-  provider.on("error", onSaveError)
+  const provider = (options.createProvider ?? createHttpContentProvider)({
+    ydoc,
+    workspace: options.workspace,
+    owner: options.owner,
+    onError: options.onError,
+    onDerivedChange: () => options.onDerivedChange?.(),
+    // Fires before the newer update reaches the doc, so the bound editor lets go of it first.
+    onNewerVersion: () => {
+      if (view) openPreview()
+      options.onNewerVersion?.()
+    },
+  })
+  const unregister = registerActiveProvider(options.owner, provider)
 
   const open = () => {
     if (disposed) return
-    seedDocument(options.ydoc)
-    const fragment = options.ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
-    const drawingPreviews: DrawingPreviews = {
-      read: (drawingId) => readShapes(drawingOf(options.ydoc, drawingId)),
-      observe: (drawingId, onChange) => {
-        const drawings = drawingsOf(options.ydoc)
-        const onEvents = (events: Y.YEvent<Y.AbstractType<unknown>>[]) => {
-          const touched = events.some((event) =>
-            event.target === drawings
-              ? event.changes.keys.has(drawingId)
-              : event.path[0] === drawingId
-          )
-          if (touched) onChange()
-        }
-        drawings.observeDeep(onEvents)
-        return () => drawings.unobserveDeep(onEvents)
-      },
-      open: options.onOpenDrawing,
+    if (provider.isNewerVersion()) {
+      openPreview()
+      return
     }
+    seedDocument(ydoc)
+    const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
+    const drawingPreviews = drawingPreviewsOf(openDrawing)
     const { doc, mapping } = initProseMirrorDoc(fragment, schema)
 
     const state = EditorState.create({
@@ -204,7 +275,7 @@ const mountEditor = (options: MountEditorOptions) => {
           "Mod-Shift-o": createActivitiesCommand(options.activities.create),
           Enter: chainCommands(
             onSelectedActivity(options.activities.open),
-            onSelectedDrawing(options.onOpenDrawing)
+            onSelectedDrawing(openDrawing)
           ),
           "Mod-Enter": onSelectedActivity(options.activities.toggleDone),
         }),
@@ -218,10 +289,10 @@ const mountEditor = (options: MountEditorOptions) => {
         blockIdsPlugin,
         mermaidEditingPlugin,
         drawingIdsPlugin({
-          has: (drawingId) => drawingOf(options.ydoc, drawingId) !== undefined,
-          copy: (fromId, toId) => copyDrawing(options.ydoc, fromId, toId),
+          has: (drawingId) => drawingOf(ydoc, drawingId) !== undefined,
+          copy: (fromId, toId) => copyDrawing(ydoc, fromId, toId),
           restore: (drawingId, snapshot) =>
-            restoreDrawing(options.ydoc, drawingId, snapshot),
+            restoreDrawing(ydoc, drawingId, snapshot),
         }),
         ...(options.titleAccessory
           ? [titleAccessoryPlugin(options.titleAccessory)]
@@ -243,7 +314,7 @@ const mountEditor = (options: MountEditorOptions) => {
         editorAttributes(state, options.slashMenuId, options.height),
       transformCopied: (slice) =>
         withDrawingSnapshots(slice, (drawingId) =>
-          JSON.stringify(readShapes(drawingOf(options.ydoc, drawingId)))
+          JSON.stringify(readShapes(drawingOf(ydoc, drawingId)))
         ),
       dispatchTransaction(tr) {
         if (disposed) return
@@ -261,19 +332,15 @@ const mountEditor = (options: MountEditorOptions) => {
           options.activities.restore(reversed.activityIds)
         }
         options.onState({ view: editor, state: next })
-        if (tr.docChanged) scheduleContentSave(contentOf(next.doc))
+        if (tr.docChanged) schedulePrune()
         const createdDrawing: unknown = tr.getMeta(DRAWING_CREATED_META)
-        if (typeof createdDrawing === "string") {
-          options.onOpenDrawing(createdDrawing)
-        }
+        if (typeof createdDrawing === "string") openDrawing(createdDrawing)
       },
     })
 
     view = editor
     pruneDiagramPreviews(diagramPreviews, editor.state.doc)
     options.onState({ view: editor, state: editor.state })
-
-    options.onLoaded(titleOf(editor.state.doc))
 
     const scrolled = options.focusBlockId
       ? scrollToBlock(editor, options.focusBlockId)
@@ -286,19 +353,17 @@ const mountEditor = (options: MountEditorOptions) => {
     }
   }
 
-  void provider.whenLoaded.then(open, () => {
-    if (!disposed) options.onError("This document couldn't be opened.")
-  })
+  // The provider reports a failed load itself.
+  void provider.whenLoaded.then(open, () => undefined)
 
   return () => {
     disposed = true
-    flushContent()
-    browserWindow?.removeEventListener("pagehide", onPageHide)
-    provider.off("error", onSaveError)
-    view?.destroy()
-    stopUndoTracking()
+    stopPreviewRefresh()
+    releaseView()
     options.onState(null)
-    DexieYProvider.release(options.ydoc)
+    unregister()
+    provider.destroy()
+    ydoc.destroy()
   }
 }
 

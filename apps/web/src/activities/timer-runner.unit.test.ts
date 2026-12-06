@@ -1,8 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
+  calibrateServerClock,
+  rawClientSeconds,
+  serverNowSeconds,
+} from "@/data/server-clock"
+import {
+  armGenerationFor,
   armRoutine,
   disarmPending,
   disarmRoutine,
+  hasArmed,
   isArmed,
   unlockAudio,
 } from "./timer-runner"
@@ -62,6 +69,18 @@ describe("armRoutine", () => {
     vi.advanceTimersByTime(10_000)
     expect(handOver).not.toHaveBeenCalled()
     expect(isArmed(WS, "release")).toBe(false)
+  })
+
+  it("moves the generation on every arm and disarm, but not for a result it ignores", () => {
+    const before = armGenerationFor(WS)
+    arm(1000, ["release"], 1005)
+    expect(armGenerationFor(WS)).toBe(before + 1)
+    arm(990, ["release"], 995)
+    expect(armGenerationFor(WS)).toBe(before + 1)
+    disarmRoutine(WS)
+    expect(armGenerationFor(WS)).toBe(before + 2)
+    disarmRoutine(WS)
+    expect(armGenerationFor(WS)).toBe(before + 2)
   })
 
   it("an idle routine elsewhere never disarms the one running", () => {
@@ -237,6 +256,7 @@ describe("the finish cue", () => {
     armAt(0, true)
     const finish = context.oscillators.filter((o) => o.startsAt === 210)
     expect(finish.length).toBeGreaterThan(0)
+    expect(hasArmed(WS)).toBe(true)
     const disconnected = () =>
       finish.filter((o) => vi.mocked(o.disconnect).mock.calls.length > 0)
 
@@ -244,6 +264,7 @@ describe("the finish cue", () => {
     armAt(10, false)
     expect(disconnected()).toEqual([])
     expect(isArmed(WS, "standup")).toBe(true)
+    expect(hasArmed(WS)).toBe(false)
 
     armAt(11, false, true)
     expect(disconnected()).toHaveLength(finish.length)
@@ -355,5 +376,52 @@ describe("routines in two workspaces", () => {
     expect(isArmed("ws-2", "practice")).toBe(false)
     vi.advanceTimersByTime(10_000)
     expect(work).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("a browser clock ahead of the server's", () => {
+  it("waits before asking again for a hand-over the server hasn't reached yet", () => {
+    const rearm = () =>
+      armRoutine({
+        workspaceId: WS,
+        asOf: base + 1000,
+        running: true,
+        routineId: "drills",
+        ids: ["drills"],
+        sound: "none",
+        cues: [{ at: base + 1003, cue: "work" }],
+        clock: () => base + 1005,
+        onHandOver,
+      })
+    const onHandOver = vi.fn(rearm)
+    rearm()
+
+    vi.advanceTimersByTime(999)
+    expect(onHandOver).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(4001)
+    expect(onHandOver).toHaveBeenCalledTimes(5)
+  })
+
+  it("schedules the hand-over on the server's clock once calibrated", () => {
+    vi.setSystemTime((base + 1005) * 1000)
+    calibrateServerClock(base + 1000, rawClientSeconds())
+    expect(serverNowSeconds()).toBeCloseTo(base + 1000, 3)
+    const onHandOver = vi.fn()
+    armRoutine({
+      workspaceId: WS,
+      asOf: base + 1000,
+      running: true,
+      routineId: "scales",
+      ids: ["scales"],
+      sound: "none",
+      cues: [{ at: base + 1010, cue: "work" }],
+      clock: serverNowSeconds,
+      onHandOver,
+    })
+
+    vi.advanceTimersByTime(9_900)
+    expect(onHandOver).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(200)
+    expect(onHandOver).toHaveBeenCalledTimes(1)
   })
 })

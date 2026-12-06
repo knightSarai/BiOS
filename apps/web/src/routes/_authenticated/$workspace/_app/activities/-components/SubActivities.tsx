@@ -40,21 +40,20 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Skeleton } from "@/components/ui/skeleton"
-import type { ActivitiesRepository } from "@/local-db/activities"
-import { useToggleActivityDone } from "@/local-db/activity-mutations"
+import type { DataOutputs } from "@/data/types"
+import { useToggleActivityDone } from "@/data/activity-mutations"
 import {
   activitySummaryQuery,
   routineQuery,
   subActivitiesQuery,
-} from "@/local-db/activity-queries"
-import type { ActivityRow } from "@/local-db/db"
+} from "@/data/activity-queries"
+import type { ActivityRow } from "@knight-os/data/schema"
 import { cn } from "@/lib/utils"
+import { useIsOffline } from "@/data/connection"
 
-type Workspace = { id: string; slug: string }
+type Workspace = { slug: string }
 
-type SubActivity = Awaited<
-  ReturnType<ActivitiesRepository["subActivities"]>
->[number]
+type SubActivity = DataOutputs["activities"]["subActivities"][number]
 
 type FormParent = {
   id: string
@@ -78,7 +77,7 @@ function TimeColumn({
   const note = timeNote(result)
   if (result.actual === 0) {
     return open && node.children.length === 0 ? (
-      <TimerField workspaceId={timer.workspaceId} node={node} />
+      <TimerField workspaceSlug={timer.workspaceSlug} node={node} />
     ) : (
       <>{result.planned ? clock(result.planned) : "stopwatch"}</>
     )
@@ -172,7 +171,7 @@ function SubActivityRows({
   timer: Routine | null
   form: (parent: FormParent) => React.ReactNode
 }) {
-  const toggleDone = useToggleActivityDone(workspace.id)
+  const toggleDone = useToggleActivityDone(workspace.slug)
   const setFormFor = useSetAtom(subActivityFormAtom)
   const session = timer?.session ?? null
 
@@ -337,7 +336,7 @@ function SubActivityList({
   timer: Routine | null
 }) {
   const { data: all = [] } = useQuery(
-    subActivitiesQuery(workspace.id, activity.id)
+    subActivitiesQuery(workspace.slug, activity.id)
   )
   const [formFor, setFormFor] = useAtom(subActivityFormAtom)
   const formOpen = formFor === activity.id
@@ -370,6 +369,7 @@ function SubActivityList({
       </div>
     ) : null
 
+  const offline = useIsOffline()
   // One outer shape for both states, so the form keeps focus when the first one is added
   // and the live region is already there to announce it.
   return (
@@ -377,61 +377,68 @@ function SubActivityList({
       aria-label="Sub-activities"
       className={cn("flex flex-col gap-1", className)}
     >
-      <p aria-live="polite" className="sr-only">
-        {all.length === 0
-          ? ""
-          : `${progress.done} of ${progress.total} sub-activities done`}
-      </p>
-      {all.length === 0 ? (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="self-start text-muted-foreground max-md:h-11"
-          aria-expanded={formOpen}
-          onClick={openForm}
-        >
-          <Plus data-icon="inline-start" />
-          Add sub-activities
-        </Button>
-      ) : (
-        <>
-          <div className="flex items-center justify-between gap-2 px-2">
-            <div className="flex items-center gap-3">
-              <h2 className="text-sm text-muted-foreground">Sub-activities</h2>
-              <SubActivityProgress
-                done={progress.done}
-                total={progress.total}
-              />
+      <fieldset
+        disabled={offline}
+        className="contents [&_button:disabled]:opacity-60"
+      >
+        <p aria-live="polite" className="sr-only">
+          {all.length === 0
+            ? ""
+            : `${progress.done} of ${progress.total} sub-activities done`}
+        </p>
+        {all.length === 0 ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="self-start text-muted-foreground max-md:h-11"
+            aria-expanded={formOpen}
+            onClick={openForm}
+          >
+            <Plus data-icon="inline-start" />
+            Add sub-activities
+          </Button>
+        ) : (
+          <>
+            <div className="flex items-center justify-between gap-2 px-2">
+              <div className="flex items-center gap-3">
+                <h2 className="text-sm text-muted-foreground">
+                  Sub-activities
+                </h2>
+                <SubActivityProgress
+                  done={progress.done}
+                  total={progress.total}
+                />
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="max-md:size-11"
+                aria-label="Add sub-activity"
+                title="Add sub-activity"
+                aria-expanded={formOpen}
+                onClick={openForm}
+              >
+                <Plus />
+              </Button>
             </div>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              className="max-md:size-11"
-              aria-label="Add sub-activity"
-              title="Add sub-activity"
-              aria-expanded={formOpen}
-              onClick={openForm}
-            >
-              <Plus />
-            </Button>
-          </div>
-          <SubActivityRows
-            nodes={tree}
-            descendantsOf={descendantIndex(all)}
-            workspace={workspace}
-            nested={false}
-            timer={timer}
-            form={form}
-          />
-        </>
-      )}
-      {form({
-        id: activity.id,
-        key: activityKey,
-        typeId: tree.at(-1)?.item.typeId ?? null,
-      })}
+            <SubActivityRows
+              nodes={tree}
+              descendantsOf={descendantIndex(all)}
+              workspace={workspace}
+              nested={false}
+              timer={timer}
+              form={form}
+            />
+          </>
+        )}
+        {form({
+          id: activity.id,
+          key: activityKey,
+          typeId: tree.at(-1)?.item.typeId ?? null,
+        })}
+      </fieldset>
     </section>
   )
 }
@@ -442,7 +449,7 @@ function TimedSubActivities({
 }: Omit<Parameters<typeof SubActivityList>[0], "timer"> & {
   global: Session
 }) {
-  const timer = useRoutine(props.workspace.id, global, props.activity.id)
+  const timer = useRoutine(props.workspace.slug, global, props.activity.id)
   return <SubActivityList {...props} timer={timer} />
 }
 
@@ -450,7 +457,7 @@ function SubActivities(
   props: Omit<Parameters<typeof SubActivityList>[0], "timer">
 ) {
   const { data: state } = useQuery(
-    routineQuery(props.workspace.id, props.activity.id)
+    routineQuery(props.workspace.slug, props.activity.id)
   )
   const global = useRoutineSession(state)
   return global ? (
@@ -468,10 +475,10 @@ function ParentHeader({
   workspace: Workspace
 }) {
   const { data: parent } = useQuery(
-    activitySummaryQuery(workspace.id, parentId)
+    activitySummaryQuery(workspace.slug, parentId)
   )
   const { data: family = [] } = useQuery(
-    subActivitiesQuery(workspace.id, parentId)
+    subActivitiesQuery(workspace.slug, parentId)
   )
   if (!parent) return null
   const progress = subActivityProgress(family.map((child) => child.status))

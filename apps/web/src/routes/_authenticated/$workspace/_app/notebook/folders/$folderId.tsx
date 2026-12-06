@@ -1,6 +1,6 @@
 import { createFileRoute, notFound } from "@tanstack/react-router"
 import { NotFound } from "@/components/common/NotFound"
-import { folderQuery, notebookTreeQuery } from "@/local-db/notebook-queries"
+import { folderQuery, notebookTreeQuery } from "@/data/notebook-queries"
 import { FolderPage } from "@/notebook/components/FolderPage"
 import { FolderCrumb } from "../-components/FolderCrumb"
 
@@ -11,10 +11,10 @@ export const Route = createFileRoute(
   loader: async ({ context, params }) => {
     const [found] = await Promise.all([
       context.queryClient.ensureQueryData(
-        folderQuery(context.workspace.id, params.folderId)
+        folderQuery(context.workspace.slug, params.folderId)
       ),
       context.queryClient.ensureQueryData(
-        notebookTreeQuery(context.workspace.id)
+        notebookTreeQuery(context.workspace.slug)
       ),
     ])
     if (!found) throw notFound()
@@ -30,7 +30,6 @@ function NotebookFolderPage() {
     <FolderPage
       key={folderId}
       workspace={{
-        id: workspace.id,
         slug: workspace.slug,
         timezone: workspace.settings.timezone,
       }}

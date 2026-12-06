@@ -11,7 +11,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { useDeleteField } from "@/local-db/activity-type-mutations"
+import { useDeleteField } from "@/data/activity-type-mutations"
+import { offlineActionProps, useIsOffline } from "@/data/connection"
 
 const deleteFieldOpenAtom = atom(false)
 
@@ -27,11 +28,12 @@ function DeleteFieldDialog({
   field: { id: string; name: string }
   typeCount: number
   valueCount: number
-  workspace: { id: string; slug: string }
+  workspace: { slug: string }
 }) {
   const [open, setOpen] = useAtom(deleteFieldOpenAtom)
   const navigate = useNavigate()
-  const deleteField = useDeleteField(workspace.id)
+  const deleteField = useDeleteField(workspace.slug)
+  const offline = useIsOffline()
 
   const confirm = async () => {
     setOpen(false)
@@ -70,7 +72,11 @@ function DeleteFieldDialog({
           <DialogClose render={<Button variant="outline" />}>
             Cancel
           </DialogClose>
-          <Button variant="destructive" onClick={() => void confirm()}>
+          <Button
+            variant="destructive"
+            {...offlineActionProps(offline)}
+            onClick={() => void confirm()}
+          >
             Delete field
           </Button>
         </DialogFooter>

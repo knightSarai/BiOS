@@ -1,25 +1,27 @@
+import { uuidV7 } from "@knight-os/data/domain"
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { FilePlus2, Folder, Paperclip } from "lucide-react"
-import { formatActivityTimestamp, now, parseUtc } from "@knight-os/server/core"
+import { formatActivityTimestamp, now, parseUtc } from "@knight-os/core"
 import { Button } from "@/components/ui/button"
-import type { ActivityRow } from "@/local-db/db"
+import type { ActivityRow } from "@knight-os/data/schema"
 import {
   useCreateDocumentFor,
   useDetachDocument,
-} from "@/local-db/notebook-mutations"
-import { entityDocumentsQuery } from "@/local-db/notebook-queries"
+} from "@/data/notebook-mutations"
+import { entityDocumentsQuery } from "@/data/notebook-queries"
 import { cn } from "@/lib/utils"
 import { AttachDocumentPopover } from "./EntityDocuments"
 import { DocumentIcon } from "./ItemIcon"
 import { ownerKeyOf, type Owner } from "@/notebook/owners"
-import type { DocumentSummary } from "@/notebook/use-cases"
+import type { DocumentSummary } from "@/data/types"
+import { OFFLINE_ACTION_MESSAGE, useIsOffline } from "@/data/connection"
 
 type OwnerDocumentsProps = {
   owner: Owner
   // The whole workspace: an activity made from a document can be filed in any area.
   activities: ActivityRow[]
-  workspace: { id: string; slug: string; timezone: string }
+  workspace: { slug: string; timezone: string }
 }
 
 type ListedDocument = DocumentSummary & {
@@ -56,10 +58,11 @@ const metaOf = (document: ListedDocument, made: number, edited: string) =>
 const toolbarButtonClassName = "max-md:h-11 max-md:px-3"
 
 function OwnerDocuments({ owner, activities, workspace }: OwnerDocumentsProps) {
-  const { data } = useQuery(entityDocumentsQuery(workspace.id, owner))
+  const { data } = useQuery(entityDocumentsQuery(workspace.slug, owner))
   const navigate = useNavigate()
-  const create = useCreateDocumentFor(workspace.id)
-  const detach = useDetachDocument(workspace.id)
+  const create = useCreateDocumentFor(workspace.slug)
+  const detach = useDetachDocument(workspace.slug)
+  const offline = useIsOffline()
   const current = parseUtc(now())
   const madeFrom = activitiesMadeFrom(activities)
   const folderDepth = data?.folderPath.length ?? 0
@@ -78,7 +81,8 @@ function OwnerDocuments({ owner, activities, workspace }: OwnerDocumentsProps) {
   ].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 
   const newDocument = async () => {
-    const documentId = await create.mutateAsync(owner)
+    const documentId = uuidV7()
+    await create.mutateAsync({ owner, documentId })
     await navigate({
       to: "/$workspace/documents/$documentId",
       params: { workspace: workspace.slug, documentId },
@@ -91,7 +95,8 @@ function OwnerDocuments({ owner, activities, workspace }: OwnerDocumentsProps) {
         <Button
           variant="outline"
           onClick={() => void newDocument()}
-          disabled={create.isPending}
+          disabled={create.isPending || offline}
+          title={offline ? OFFLINE_ACTION_MESSAGE : undefined}
           className={toolbarButtonClassName}
         >
           <FilePlus2 data-icon="inline-start" />
@@ -99,7 +104,7 @@ function OwnerDocuments({ owner, activities, workspace }: OwnerDocumentsProps) {
         </Button>
         <AttachDocumentPopover
           owner={owner}
-          workspaceId={workspace.id}
+          workspaceSlug={workspace.slug}
           trigger={
             <Button variant="outline" className={toolbarButtonClassName} />
           }

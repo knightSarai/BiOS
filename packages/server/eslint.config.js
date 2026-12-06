@@ -5,7 +5,7 @@ const driverMessage =
   "Only src/db opens the app database. Use the db handle from #db, reached through a procedure's ctx."
 
 const dayjsTzMessage =
-  "On a .tz() value, dayjs startOf/endOf and unit comparisons take the offset from the host timezone and are wrong on daylight saving days. Use startOfDayUtc, endOfDayUtc or toLocalDate from core/datetime."
+  "On a .tz() value, dayjs startOf/endOf and unit comparisons take the offset from the host timezone and are wrong on daylight saving days. Use startOfDayUtc, endOfDayUtc or toLocalDate from @knight-os/core/datetime."
 
 export default defineConfig(
   { ignores: ["**/dist/**", "**/coverage/**", "src/db/migrations/**"] },
@@ -23,6 +23,8 @@ export default defineConfig(
           paths: [
             { name: "better-sqlite3", message: driverMessage },
             { name: "drizzle-orm/better-sqlite3", message: driverMessage },
+            { name: "@tursodatabase/database", message: driverMessage },
+            { name: "drizzle-orm/tursodatabase/database", message: driverMessage },
           ],
         },
       ],

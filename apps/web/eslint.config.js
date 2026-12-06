@@ -13,6 +13,8 @@ const restrictedImportsRule = [
     paths: [
       { name: "better-sqlite3", message: driverMessage },
       { name: "drizzle-orm/better-sqlite3", message: driverMessage },
+      { name: "@tursodatabase/database", message: driverMessage },
+      { name: "drizzle-orm/tursodatabase/database", message: driverMessage },
       { name: "@knight-os/auth/sqlite", message: driverMessage },
       {
         name: "@knight-os/auth",

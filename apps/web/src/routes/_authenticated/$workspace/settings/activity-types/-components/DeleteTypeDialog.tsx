@@ -11,7 +11,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { useDeleteActivityType } from "@/local-db/activity-type-mutations"
+import { useDeleteActivityType } from "@/data/activity-type-mutations"
+import { OFFLINE_ACTION_MESSAGE, useIsOffline } from "@/data/connection"
 
 const deleteTypeOpenAtom = atom(false)
 
@@ -24,11 +25,12 @@ function DeleteTypeDialog({
   type: { id: string; name: string }
   subtypes: { name: string }[]
   activityCount: number
-  workspace: { id: string; slug: string }
+  workspace: { slug: string }
 }) {
   const [open, setOpen] = useAtom(deleteTypeOpenAtom)
   const navigate = useNavigate()
-  const deleteType = useDeleteActivityType(workspace.id)
+  const deleteType = useDeleteActivityType(workspace.slug)
+  const offline = useIsOffline()
 
   const confirm = async () => {
     setOpen(false)
@@ -73,7 +75,8 @@ function DeleteTypeDialog({
           </DialogClose>
           <Button
             variant="destructive"
-            disabled={subtypes.length > 0}
+            disabled={subtypes.length > 0 || offline}
+            title={offline ? OFFLINE_ACTION_MESSAGE : undefined}
             onClick={() => void confirm()}
           >
             Delete type

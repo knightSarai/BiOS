@@ -1,5 +1,6 @@
+import type { DataRouter } from "@knight-os/data/router"
 import type { AppRouter } from "@knight-os/server/trpc"
-import { THEME, type Theme } from "@knight-os/server/core"
+import { THEME, type Theme } from "@knight-os/core"
 import type { AuthContext } from "@knight-os/auth"
 import { getSession } from "@knight-os/auth/services"
 import { queryOptions, type QueryClient } from "@tanstack/react-query"
@@ -23,6 +24,7 @@ import appCss from "../styles.css?url"
 export type RouterAppContext = {
   queryClient: QueryClient
   trpc: TRPCOptionsProxy<AppRouter>
+  data: TRPCOptionsProxy<DataRouter>
   auth: AuthContext
   resolvedTheme: Theme
 }

@@ -21,6 +21,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuShortcut,
 } from "@/components/ui/dropdown-menu"
+import { useIsOffline } from "@/data/connection"
 
 type RowAction = {
   key: string
@@ -29,6 +30,8 @@ type RowAction = {
   shortcut?: string
   destructive?: boolean
   separatorBefore?: boolean
+  // Works without a connection; every other action writes.
+  offlineSafe?: boolean
   onSelect: () => void
 }
 
@@ -70,7 +73,13 @@ const folderActions = (
   ...(options.movable
     ? [{ key: "move", label: "Move to", icon: FolderInput, onSelect: on.move }]
     : []),
-  { key: "copy-link", label: "Copy link", icon: Link2, onSelect: on.copyLink },
+  {
+    key: "copy-link",
+    label: "Copy link",
+    icon: Link2,
+    offlineSafe: true,
+    onSelect: on.copyLink,
+  },
   {
     key: "delete",
     label: "Delete",
@@ -101,6 +110,7 @@ const documentActions = (on: RowActionHandlers): RowAction[] => [
     label: "Copy link",
     icon: Copy,
     separatorBefore: true,
+    offlineSafe: true,
     onSelect: on.copyLink,
   },
   {
@@ -122,12 +132,14 @@ const documentActions = (on: RowActionHandlers): RowAction[] => [
 const itemClassName = "min-h-8 max-md:min-h-11"
 
 function DropdownRowActions({ actions }: { actions: RowAction[] }) {
+  const offline = useIsOffline()
   return actions.map((action) => (
     <Fragment key={action.key}>
       {action.separatorBefore ? <DropdownMenuSeparator /> : null}
       <DropdownMenuItem
         className={itemClassName}
         variant={action.destructive ? "destructive" : "default"}
+        disabled={offline && !action.offlineSafe}
         onClick={action.onSelect}
       >
         <action.icon
@@ -143,12 +155,14 @@ function DropdownRowActions({ actions }: { actions: RowAction[] }) {
 }
 
 function ContextRowActions({ actions }: { actions: RowAction[] }) {
+  const offline = useIsOffline()
   return actions.map((action) => (
     <Fragment key={action.key}>
       {action.separatorBefore ? <ContextMenuSeparator /> : null}
       <ContextMenuItem
         className={itemClassName}
         variant={action.destructive ? "destructive" : "default"}
+        disabled={offline && !action.offlineSafe}
         onClick={action.onSelect}
       >
         <action.icon

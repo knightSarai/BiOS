@@ -2,8 +2,9 @@ import { useQuery } from "@tanstack/react-query"
 import { atom, useAtom } from "jotai"
 import { Folder, Link2, Search } from "lucide-react"
 import { Popover, PopoverContent } from "@/components/ui/popover"
-import { ROOT_FOLDER_ID, type FolderRow } from "@/local-db/db"
-import { notebookTreeQuery } from "@/local-db/notebook-queries"
+import { ROOT_FOLDER_ID } from "@knight-os/data/domain"
+import type { FolderRow } from "@knight-os/data/schema"
+import { notebookTreeQuery } from "@/data/notebook-queries"
 import { cn } from "@/lib/utils"
 import {
   canMoveFolder,
@@ -34,7 +35,7 @@ const matches = (destination: Destination, query: string) =>
 function MovePopover({ workspace }: { workspace: NotebookWorkspace }) {
   const [moving, setMoving] = useAtom(movingAtom)
   const [query, setQuery] = useAtom(moveQueryAtom)
-  const { data } = useQuery(notebookTreeQuery(workspace.id))
+  const { data } = useQuery(notebookTreeQuery(workspace.slug))
   const actions = useNotebookActions(workspace)
   const close = () => {
     setMoving(null)

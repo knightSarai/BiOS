@@ -1,17 +1,15 @@
 import { useAtom, useSetAtom } from "jotai"
 import { GoalIcon } from "@/goals/components/GoalIcon"
 import { newGoalAtom } from "@/goals/ui-state"
-import {
-  useSaveGoalTitle,
-  useSetGoalDescription,
-} from "@/local-db/goal-mutations"
-import type { GoalRow } from "@/local-db/db"
+import { useSaveGoalTitle, useSetGoalDescription } from "@/data/goal-mutations"
+import type { GoalRow } from "@knight-os/data/schema"
 import { cn } from "@/lib/utils"
 import { iconPickerAtom } from "@/notebook/components/atoms"
+import { offlineActionProps, useIsOffline } from "@/data/connection"
 
 type GoalHeadingProps = {
   goal: GoalRow
-  workspaceId: string
+  workspaceSlug: string
 }
 
 const fieldClassName =
@@ -54,11 +52,12 @@ const onKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
   }
 }
 
-function GoalHeading({ goal, workspaceId }: GoalHeadingProps) {
-  const saveTitle = useSaveGoalTitle(workspaceId, goal.id)
-  const setDescription = useSetGoalDescription(workspaceId, goal.id)
+function GoalHeading({ goal, workspaceSlug }: GoalHeadingProps) {
+  const saveTitle = useSaveGoalTitle(workspaceSlug, goal.id)
+  const setDescription = useSetGoalDescription(workspaceSlug, goal.id)
   const setIconPicker = useSetAtom(iconPickerAtom)
   const [newGoal, setNewGoal] = useAtom(newGoalAtom)
+  const offline = useIsOffline()
   const saveDescription = (value: string) =>
     setDescription.mutate(value === "" ? null : value)
   const trim = (value: string) => value.trim()
@@ -69,6 +68,7 @@ function GoalHeading({ goal, workspaceId }: GoalHeadingProps) {
         <button
           type="button"
           aria-label="Change icon"
+          {...offlineActionProps(offline)}
           onClick={(event) =>
             setIconPicker({
               target: { kind: "goal", id: goal.id },
@@ -84,6 +84,7 @@ function GoalHeading({ goal, workspaceId }: GoalHeadingProps) {
           key={`title:${goal.title}`}
           ref={savedOnUnmount(singleLine, saveTitle.mutate)}
           aria-label="Goal title"
+          readOnly={offline}
           rows={1}
           dir="auto"
           autoFocus={newGoal === goal.id}
@@ -104,6 +105,7 @@ function GoalHeading({ goal, workspaceId }: GoalHeadingProps) {
         key={`description:${goal.description ?? ""}`}
         ref={savedOnUnmount(trim, saveDescription)}
         aria-label="Description"
+        readOnly={offline}
         rows={1}
         dir="auto"
         defaultValue={goal.description ?? ""}

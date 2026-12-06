@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { Navigate, useMatch } from "@tanstack/react-router"
 import { useAtomValue } from "jotai"
-import { activeRoutineQuery, routineQuery } from "@/local-db/activity-queries"
+import { activeRoutineQuery, routineQuery } from "@/data/activity-queries"
 import type { Session } from "../routine"
 import { dockOn, fullScreenOf, shownRoutine } from "../routine-view"
 import {
@@ -21,7 +21,7 @@ const dropFullScreen = (
   <Navigate to="." search={(prev) => ({ ...prev, full: undefined })} replace />
 )
 
-type ChromeWorkspace = { id: string; slug: string }
+type ChromeWorkspace = { slug: string }
 
 function DockFor({
   workspace,
@@ -34,7 +34,7 @@ function DockFor({
   pageId: string | null
   onOwnPage: boolean
 }) {
-  const timer = useRoutine(workspace.id, global, pageId)
+  const timer = useRoutine(workspace.slug, global, pageId)
   if (dockOn({ session: global, pageId, onOwnPage }) === "nowhere") return null
   return (
     <div className="shrink-0">
@@ -52,12 +52,12 @@ function FullScreenFor({
   global: Session
   pageId: string | null
 }) {
-  const timer = useRoutine(workspace.id, global, pageId)
+  const timer = useRoutine(workspace.slug, global, pageId)
   return <RunMode timer={timer} workspaceSlug={workspace.slug} />
 }
 
 function RoutineChrome({ workspace }: { workspace: ChromeWorkspace }) {
-  useResumeRoutine(workspace.id)
+  useResumeRoutine(workspace.slug)
   const fullScreen = useFullScreen()
   const fullScreenId = useAtomValue(fullScreenRoutineAtom)
   const pageId =
@@ -66,14 +66,14 @@ function RoutineChrome({ workspace }: { workspace: ChromeWorkspace }) {
       shouldThrow: false,
       select: (match) => match.params.activityId,
     }) ?? null
-  const activeQuery = useQuery(activeRoutineQuery(workspace.id))
+  const activeQuery = useQuery(activeRoutineQuery(workspace.slug))
   const ownQuery = useQuery({
-    ...routineQuery(workspace.id, pageId ?? ""),
+    ...routineQuery(workspace.slug, pageId ?? ""),
     enabled: pageId !== null,
   })
   const keep = fullScreen.open && fullScreenId !== null
   const keptQuery = useQuery({
-    ...routineQuery(workspace.id, fullScreenId ?? ""),
+    ...routineQuery(workspace.slug, fullScreenId ?? ""),
     enabled: keep,
   })
   const active = activeQuery.data

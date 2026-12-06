@@ -1,0 +1,28 @@
+{
+  "name": "@knight-os/core",
+  "private": true,
+  "type": "module",
+  "description": "Datetime, errors and schemas shared by server, web and mobile",
+  "exports": {
+    ".": "./src/index.ts",
+    "./datetime": "./src/datetime.ts",
+    "./errors": "./src/errors.ts",
+    "./schemas": "./src/schemas.ts"
+  },
+  "scripts": {
+    "lint": "eslint . --quiet",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "dayjs": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@typescript/native": "catalog:",
+    "eslint": "catalog:",
+    "typescript": "catalog:",
+    "typescript-eslint": "catalog:",
+    "vitest": "catalog:"
+  }
+}

@@ -7,12 +7,13 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { ROOT_FOLDER_ID } from "@/local-db/db"
+import { ROOT_FOLDER_ID } from "@knight-os/data/domain"
 import { NotebookTree } from "./NotebookTree"
 import {
   useNotebookActions,
   type NotebookWorkspace,
 } from "./use-notebook-actions"
+import { useIsOffline } from "@/data/connection"
 
 type NotebookNavProps = {
   workspace: NotebookWorkspace
@@ -21,6 +22,7 @@ type NotebookNavProps = {
 
 function NotebookNav({ workspace, onNavigate }: NotebookNavProps) {
   const actions = useNotebookActions(workspace)
+  const offline = useIsOffline()
 
   return (
     <div className="flex flex-col gap-0.5">
@@ -48,6 +50,7 @@ function NotebookNav({ workspace, onNavigate }: NotebookNavProps) {
           <DropdownMenuContent align="end" className="w-60">
             <DropdownMenuItem
               className="min-h-8 max-md:min-h-11"
+              disabled={offline}
               onClick={() => {
                 onNavigate?.()
                 void actions.newDocument(ROOT_FOLDER_ID)
@@ -58,6 +61,7 @@ function NotebookNav({ workspace, onNavigate }: NotebookNavProps) {
             </DropdownMenuItem>
             <DropdownMenuItem
               className="min-h-8 max-md:min-h-11"
+              disabled={offline}
               onClick={() => void actions.newFolder(ROOT_FOLDER_ID)}
             >
               <FolderPlus className="text-muted-foreground" />

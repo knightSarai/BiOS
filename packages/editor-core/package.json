@@ -1,0 +1,26 @@
+{
+  "name": "@knight-os/editor-core",
+  "private": true,
+  "type": "module",
+  "description": "DOM-free editor schema, content seeding and content derivation shared by web, server and mobile",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "lint": "eslint . --quiet",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "prosemirror-model": "catalog:",
+    "y-prosemirror": "catalog:",
+    "yjs": "catalog:"
+  },
+  "devDependencies": {
+    "@typescript/native": "catalog:",
+    "eslint": "catalog:",
+    "typescript": "catalog:",
+    "typescript-eslint": "catalog:",
+    "vitest": "catalog:"
+  }
+}

@@ -3,6 +3,7 @@ import { useParams, useRouteContext } from "@tanstack/react-router"
 import { atom, useAtom, useSetAtom } from "jotai"
 import { Trash } from "lucide-react"
 import { toast } from "sonner"
+import { isDefaultArea, type AreaColor } from "@knight-os/data/domain"
 import { colorName } from "@/activities/areas"
 import { ColorDot } from "@/activities/components/ColorDot"
 import { ColorPicker } from "@/activities/components/ColorPicker"
@@ -12,13 +13,14 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover"
-import { useUpdateArea } from "@/local-db/activity-mutations"
-import { areasQuery } from "@/local-db/activity-queries"
-import { defaultAreaIdFor, type AreaChanges } from "@/local-db/areas"
+import { useUpdateArea } from "@/data/activity-mutations"
+import { areasQuery } from "@/data/activity-queries"
+import { getUserFacingErrorMessage } from "@/lib/errors"
 import { InlineName } from "@/notebook/components/InlineName"
 import { crumbMenuItemClassName as itemClassName } from "@layout/core/copy-to-clipboard"
 import { PageCrumb } from "@layout/core/PageCrumb"
 import { DeleteAreaDialog, deleteAreaDialogOpenAtom } from "./DeleteAreaDialog"
+import { useIsOffline } from "@/data/connection"
 
 const ROUTE_ID = "/_authenticated/$workspace/_app/areas/$areaId"
 
@@ -31,16 +33,16 @@ function AreaCrumb(): React.JSX.Element {
   const { workspace } = useRouteContext({ from: ROUTE_ID })
   const { data: areas } = useQuery(areasQuery(workspace))
   const openDelete = useSetAtom(deleteAreaDialogOpenAtom)
+  const offline = useIsOffline()
   const [renaming, setRenaming] = useAtom(renamingAreaAtom)
-  const update = useUpdateArea(workspace.id)
+  const update = useUpdateArea(workspace.slug, (error) =>
+    toast.error(getUserFacingErrorMessage(error))
+  )
   const area = areas?.find((candidate) => candidate.id === areaId)
   if (!areas || !area) return <PageCrumb>Area</PageCrumb>
-  const deletable = area.id !== defaultAreaIdFor(workspace.id)
-  const change = (changes: AreaChanges) =>
-    update.mutate(
-      { id: area.id, changes },
-      { onError: (error) => toast.error(error.message) }
-    )
+  const deletable = !isDefaultArea(area.id)
+  const change = (changes: { name?: string; color?: AreaColor }) =>
+    update.mutate({ id: area.id, changes })
 
   return (
     <>
@@ -68,6 +70,7 @@ function AreaCrumb(): React.JSX.Element {
             <DropdownMenuItem
               className={itemClassName}
               variant="destructive"
+              disabled={offline}
               onClick={() => openDelete(area.id)}
             >
               <Trash />
@@ -102,7 +105,7 @@ function AreaCrumb(): React.JSX.Element {
         <DeleteAreaDialog
           area={area}
           areas={areas}
-          workspace={{ id: workspace.id, slug: workspace.slug }}
+          workspace={{ slug: workspace.slug }}
         />
       ) : null}
     </>

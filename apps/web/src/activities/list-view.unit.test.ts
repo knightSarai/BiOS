@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { parseUtc } from "@knight-os/server/core"
+import { parseUtc } from "@knight-os/core"
 import { dateGroupOf, isListed, listDay, listOrder } from "./list-view"
 
 const today = "2026-11-08"

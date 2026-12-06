@@ -1,5 +1,5 @@
 import { atom } from "jotai"
-import { now, parseUtc } from "@knight-os/server/core"
+import { now, parseUtc } from "@knight-os/core"
 
 const TICK_MS = 250
 

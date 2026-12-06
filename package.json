@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "pnpm --filter @knight-os/web dev",
     "build": "pnpm --filter @knight-os/web build",
-    "db:generate": "pnpm --filter @knight-os/auth --filter @knight-os/server db:generate",
+    "db:generate": "pnpm --filter @knight-os/auth --filter @knight-os/server --filter @knight-os/data db:generate",
     "db:migrate": "pnpm --filter @knight-os/auth --filter @knight-os/server db:migrate",
     "lint": "pnpm -r lint",
     "test": "pnpm -r test",

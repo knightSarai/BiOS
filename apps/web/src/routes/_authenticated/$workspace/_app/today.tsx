@@ -1,10 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router"
 import { CalendarDays } from "lucide-react"
-import { now, toLocalDate } from "@knight-os/server/core"
-import { documentQuery } from "@/local-db/document-queries"
-import { notebookContext, notebookTreeQuery } from "@/local-db/notebook-queries"
+import { now, toLocalDate } from "@knight-os/core"
+import { uuidV7 } from "@knight-os/data/domain"
+import { dataKeys } from "@/data/keys"
+import { documentQuery, notebookTreeQuery } from "@/data/notebook-queries"
 import { DocumentView } from "@/notebook/components/DocumentView"
-import { ensureDailyNote } from "@/notebook/use-cases"
+import { dataClient } from "@/trpc/data-client"
 
 export const Route = createFileRoute("/_authenticated/$workspace/_app/today")({
   ssr: false,
@@ -12,20 +13,24 @@ export const Route = createFileRoute("/_authenticated/$workspace/_app/today")({
   loader: async ({ context }) => {
     const workspace = context.workspace
     const today = toLocalDate(now(), workspace.settings.timezone)
-    const documentId = await ensureDailyNote(
-      notebookContext(workspace.id),
-      today,
-      workspace.settings
+    const note = await dataClient.notebook.ensureDailyNote.mutate({
+      workspace: workspace.slug,
+      date: today,
+      format: {
+        dateOrder: workspace.settings.dateOrder,
+        dateSeparator: workspace.settings.dateSeparator,
+      },
+      documentId: uuidV7(),
+    })
+    const documentId = note.id
+    context.queryClient.setQueryData(
+      documentQuery(workspace.slug, documentId).queryKey,
+      note
     )
-    await Promise.all([
-      context.queryClient.ensureQueryData(
-        documentQuery(workspace.id, documentId)
-      ),
-      context.queryClient.invalidateQueries({
-        queryKey: ["local-db", workspace.id, "notebook"],
-      }),
-    ])
-    await context.queryClient.ensureQueryData(notebookTreeQuery(workspace.id))
+    await context.queryClient.invalidateQueries({
+      queryKey: dataKeys.notebook(workspace.slug),
+    })
+    await context.queryClient.ensureQueryData(notebookTreeQuery(workspace.slug))
     return { documentId }
   },
   component: TodayPage,
@@ -39,7 +44,6 @@ function TodayPage() {
     <DocumentView
       key={documentId}
       workspace={{
-        id: workspace.id,
         name: workspace.name,
         slug: workspace.slug,
         timezone: workspace.settings.timezone,

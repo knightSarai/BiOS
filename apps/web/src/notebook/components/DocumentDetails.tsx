@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { formatActivityTimestamp, now, parseUtc } from "@knight-os/server/core"
-import { documentDetailsQuery } from "@/local-db/notebook-queries"
+import { formatActivityTimestamp, now, parseUtc } from "@knight-os/core"
+import { documentDetailsQuery } from "@/data/notebook-queries"
 import { cn } from "@/lib/utils"
 import { DocumentIcon } from "./ItemIcon"
 import { OwnerIcon, ownerSubtitle, ownerTitle } from "./OwnerBadge"
@@ -9,7 +9,7 @@ import { OwnerLink } from "./OwnerLink"
 
 type DocumentDetailsProps = {
   documentId: string
-  workspace: { id: string; slug: string; timezone: string }
+  workspace: { slug: string; timezone: string }
   compact?: boolean
 }
 
@@ -24,7 +24,7 @@ function DocumentDetails({
   workspace,
   compact,
 }: DocumentDetailsProps) {
-  const { data } = useQuery(documentDetailsQuery(workspace.id, documentId))
+  const { data } = useQuery(documentDetailsQuery(workspace.slug, documentId))
   if (!data) return null
   const current = parseUtc(now())
 

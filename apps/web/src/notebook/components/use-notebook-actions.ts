@@ -1,8 +1,12 @@
+import { useQueryClient } from "@tanstack/react-query"
 import { useNavigate, useRouter } from "@tanstack/react-router"
 import { useSetAtom } from "jotai"
 import { toast } from "sonner"
 import { copyToClipboard } from "@layout/core/copy-to-clipboard"
+import { uuidV7 } from "@knight-os/data/domain"
+import { dataKeys } from "@/data/keys"
 import {
+  folderSubtree,
   useCreateFolder,
   useCreateNotebookDocument,
   useDeleteDocument,
@@ -15,37 +19,39 @@ import {
   useRestoreDeleted,
   useUndoDocumentMove,
   useUndoFolderMove,
-} from "@/local-db/notebook-mutations"
-import { SystemFolderMoveError } from "../use-cases"
+} from "@/data/notebook-mutations"
+import type { NotebookTree } from "@/data/types"
+import { getUserFacingErrorMessage } from "@/lib/errors"
 import { expandedFoldersAtom, renamingAtom } from "./atoms"
 
-type NotebookWorkspace = { id: string; slug: string }
+type NotebookWorkspace = { slug: string }
 
 const useNotebookActions = (workspace: NotebookWorkspace) => {
+  const queryClient = useQueryClient()
   const navigate = useNavigate()
   const router = useRouter()
   const setExpanded = useSetAtom(expandedFoldersAtom)
   const setRenaming = useSetAtom(renamingAtom)
-  const createDocument = useCreateNotebookDocument(workspace.id)
-  const createFolder = useCreateFolder(workspace.id)
-  const renameFolder = useRenameFolder(workspace.id)
-  const renameDocument = useRenameDocument(workspace.id)
-  const moveDocument = useMoveDocument(workspace.id)
-  const undoDocumentMove = useUndoDocumentMove(workspace.id)
-  const moveFolder = useMoveFolder(workspace.id)
-  const undoFolderMove = useUndoFolderMove(workspace.id)
-  const deleteDocument = useDeleteDocument(workspace.id)
-  const deleteFolder = useDeleteFolder(workspace.id)
-  const restore = useRestoreDeleted(workspace.id)
-  const duplicate = useDuplicateDocument(workspace.id)
+  const createDocument = useCreateNotebookDocument(workspace.slug)
+  const createFolder = useCreateFolder(workspace.slug)
+  const renameFolder = useRenameFolder(workspace.slug)
+  const renameDocument = useRenameDocument(workspace.slug)
+  const moveDocument = useMoveDocument(workspace.slug)
+  const undoDocumentMove = useUndoDocumentMove(workspace.slug)
+  const moveFolder = useMoveFolder(workspace.slug)
+  const undoFolderMove = useUndoFolderMove(workspace.slug)
+  const deleteDocument = useDeleteDocument(workspace.slug)
+  const deleteFolder = useDeleteFolder(workspace.slug)
+  const restore = useRestoreDeleted(workspace.slug)
+  const duplicate = useDuplicateDocument(workspace.slug)
 
   const expandAll = (folderIds: string[]) =>
     setExpanded((current) => {
-      const open = current[workspace.id] ?? []
+      const open = current[workspace.slug] ?? []
       const added = folderIds.filter((id) => !open.includes(id))
       return added.length === 0
         ? current
-        : { ...current, [workspace.id]: [...open, ...added] }
+        : { ...current, [workspace.slug]: [...open, ...added] }
     })
 
   const expand = (folderId: string) => expandAll([folderId])
@@ -53,7 +59,7 @@ const useNotebookActions = (workspace: NotebookWorkspace) => {
   const collapse = (folderId: string) =>
     setExpanded((current) => ({
       ...current,
-      [workspace.id]: (current[workspace.id] ?? []).filter(
+      [workspace.slug]: (current[workspace.slug] ?? []).filter(
         (id) => id !== folderId
       ),
     }))
@@ -65,18 +71,18 @@ const useNotebookActions = (workspace: NotebookWorkspace) => {
     })
 
   const newDocument = async (folderId: string) => {
-    const documentId = await createDocument.mutateAsync(folderId)
+    const documentId = uuidV7()
     expand(folderId)
+    await createDocument.mutateAsync({ id: documentId, folderId })
+    await openDocument(documentId)
     await openDocument(documentId)
   }
 
   const newFolder = async (parentId: string) => {
-    const folder = await createFolder.mutateAsync({
-      parentId,
-      name: "Untitled folder",
-    })
+    const id = uuidV7()
     expand(parentId)
-    setRenaming({ kind: "folder", id: folder.id })
+    setRenaming({ kind: "folder", id })
+    await createFolder.mutateAsync({ id, parentId, name: "Untitled folder" })
   }
 
   const rename = (kind: "folder" | "document", id: string, name: string) =>
@@ -127,12 +133,16 @@ const useNotebookActions = (workspace: NotebookWorkspace) => {
         },
       })
     } catch (error) {
-      toast.error(
-        error instanceof SystemFolderMoveError
-          ? "Areas, Goals and Activities folders stay where they are."
-          : "A folder can't go inside itself."
-      )
+      toast.error(getUserFacingErrorMessage(error))
     }
+  }
+
+  // Counted from the tree on screen before it goes, since the server answers with the id only.
+  const documentsUnder = (folderId: string) => {
+    const tree = queryClient.getQueryData<NotebookTree>(
+      dataKeys.notebookTree(workspace.slug)
+    )
+    return tree ? folderSubtree(tree, folderId).documentIds.size : 0
   }
 
   const remove = async (
@@ -140,23 +150,29 @@ const useNotebookActions = (workspace: NotebookWorkspace) => {
     id: string,
     title: string
   ) => {
-    const snapshot =
+    const count = kind === "folder" ? documentsUnder(id) : 0
+    const deleted =
       kind === "folder"
         ? await deleteFolder.mutateAsync(id)
         : await deleteDocument.mutateAsync(id)
-    if (!snapshot) return
-    const count = snapshot.documents.length
+    if (!deleted) return
     toast.success(
-      kind === "folder"
+      count > 0
         ? `Deleted ${title} and ${count} ${count === 1 ? "document" : "documents"}`
         : `Deleted ${title}`,
-      { action: { label: "Undo", onClick: () => restore.mutate(snapshot) } }
+      {
+        action: {
+          label: "Undo",
+          onClick: () => restore.mutate({ kind, id: deleted.id }),
+        },
+      }
     )
   }
 
   const duplicateDocument = async (documentId: string) => {
-    const copyId = await duplicate.mutateAsync(documentId)
-    if (copyId) await openDocument(copyId)
+    const copyId = uuidV7()
+    const copy = await duplicate.mutateAsync({ id: documentId, copyId })
+    if (copy) await openDocument(copy.id)
   }
 
   const linkTo = (kind: "folder" | "document", id: string) => {

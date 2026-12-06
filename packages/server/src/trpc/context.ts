@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto"
 import type { AuthSession, AuthUser } from "@knight-os/auth"
+import {
+  workspaceRegistry,
+  type WorkspaceRegistry,
+} from "#db/workspace-registry"
 import { logger } from "#services"
 
 export const createTRPCContext = (opts: {
@@ -7,6 +11,7 @@ export const createTRPCContext = (opts: {
   session: AuthSession | null
   user: AuthUser | null
   requestId?: string
+  workspaceRegistry?: WorkspaceRegistry
 }) => {
   const requestId = opts.requestId ?? randomUUID()
 
@@ -15,6 +20,7 @@ export const createTRPCContext = (opts: {
     user: opts.user,
     session: opts.session,
     requestId,
+    workspaceRegistry: opts.workspaceRegistry ?? workspaceRegistry,
     logger: logger.child({
       requestId,
       ...(opts.user && { userId: opts.user.id }),

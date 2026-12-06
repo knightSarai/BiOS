@@ -4,8 +4,6 @@
   "type": "module",
   "description": "Server-side package for Knight OS",
   "imports": {
-    "#core": "./src/core/index.ts",
-    "#core/*": "./src/core/*.ts",
     "#data-access": "./src/data-access/index.ts",
     "#data-access/*": "./src/data-access/*.ts",
     "#db": "./src/db/index.ts",
@@ -17,7 +15,6 @@
     "#use-cases/*": "./src/use-cases/*.ts"
   },
   "exports": {
-    "./core": "./src/core/index.ts",
     "./data-access": "./src/data-access/index.ts",
     "./db": "./src/db/index.ts",
     "./db/schema": "./src/db/schema.ts",
@@ -34,10 +31,11 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
+    "@tursodatabase/sync": "catalog:",
     "@types/better-sqlite3": "catalog:",
     "@types/node": "catalog:",
     "@typescript/native": "catalog:",
-    "drizzle-kit": "catalog:",
+    "drizzle-kit": "catalog:drizzleRc",
     "eslint": "catalog:",
     "typescript": "catalog:",
     "typescript-eslint": "catalog:",
@@ -45,9 +43,13 @@
   },
   "dependencies": {
     "@knight-os/auth": "workspace:*",
+    "@knight-os/core": "workspace:*",
+    "@knight-os/data": "workspace:*",
     "@trpc/server": "catalog:",
-    "dayjs": "catalog:",
-    "drizzle-orm": "catalog:",
+    "@tursodatabase/database": "catalog:",
+    "@tursodatabase/serverless": "catalog:",
+    "better-sqlite3": "catalog:",
+    "drizzle-orm": "catalog:drizzleRc",
     "pino": "catalog:",
     "pino-pretty": "catalog:",
     "superjson": "catalog:",

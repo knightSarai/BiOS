@@ -1,7 +1,12 @@
-import { Schema, type DOMOutputSpec, type Node } from "prosemirror-model"
+import { coreMarkSpecs, coreNodeSpecs } from "@knight-os/editor-core"
+import {
+  Schema,
+  type DOMOutputSpec,
+  type MarkSpec,
+  type Node,
+  type NodeSpec,
+} from "prosemirror-model"
 import { isSafeHref } from "./links"
-
-const blockId = { id: { default: null as string | null } }
 
 const idFromDom = (dom: HTMLElement | string) =>
   typeof dom === "string" ? {} : { id: dom.getAttribute("data-block-id") }
@@ -17,11 +22,9 @@ const isMermaidPre = (dom: HTMLElement) =>
 
 const schema = new Schema({
   nodes: {
-    doc: { content: "title block+" },
+    doc: coreNodeSpecs.doc,
     title: {
-      content: "text*",
-      marks: "",
-      defining: true,
+      ...coreNodeSpecs.title,
       parseDOM: [{ tag: "h1[data-title]" }],
       toDOM: () => [
         "h1",
@@ -34,9 +37,7 @@ const schema = new Schema({
       ],
     },
     paragraph: {
-      group: "block",
-      content: "inline*",
-      attrs: blockId,
+      ...coreNodeSpecs.paragraph,
       parseDOM: [{ tag: "p", getAttrs: idFromDom }],
       toDOM: (node) => [
         "p",
@@ -45,10 +46,7 @@ const schema = new Schema({
       ],
     },
     heading: {
-      group: "block",
-      content: "inline*",
-      defining: true,
-      attrs: { ...blockId, level: { default: 1 } },
+      ...coreNodeSpecs.heading,
       parseDOM: [1, 2, 3].map((level) => ({
         tag: `h${level}`,
         getAttrs: (dom: HTMLElement | string) => ({ ...idFromDom(dom), level }),
@@ -64,10 +62,7 @@ const schema = new Schema({
       ],
     },
     blockquote: {
-      group: "block",
-      content: "paragraph+",
-      defining: true,
-      attrs: blockId,
+      ...coreNodeSpecs.blockquote,
       parseDOM: [{ tag: "blockquote", getAttrs: idFromDom }],
       toDOM: (node) => [
         "blockquote",
@@ -79,12 +74,7 @@ const schema = new Schema({
       ],
     },
     code_block: {
-      group: "block",
-      content: "text*",
-      marks: "",
-      code: true,
-      defining: true,
-      attrs: { ...blockId, language: { default: "" } },
+      ...coreNodeSpecs.code_block,
       parseDOM: [
         { tag: "pre", preserveWhitespace: "full", getAttrs: idFromDom },
       ],
@@ -100,12 +90,7 @@ const schema = new Schema({
       ],
     },
     mermaid: {
-      group: "block",
-      content: "text*",
-      marks: "",
-      code: true,
-      defining: true,
-      attrs: blockId,
+      ...coreNodeSpecs.mermaid,
       parseDOM: [
         {
           tag: "pre",
@@ -130,8 +115,7 @@ const schema = new Schema({
       ],
     },
     horizontal_rule: {
-      group: "block",
-      attrs: blockId,
+      ...coreNodeSpecs.horizontal_rule,
       parseDOM: [{ tag: "hr", getAttrs: idFromDom }],
       toDOM: (node) => [
         "div",
@@ -140,16 +124,7 @@ const schema = new Schema({
       ],
     },
     drawing: {
-      group: "block",
-      atom: true,
-      selectable: true,
-      attrs: {
-        ...blockId,
-        drawingId: { default: null as string | null },
-        // Shapes travel with a copied block, so pasting into another
-        // document (its own Y.Doc) still has the drawing.
-        snapshot: { default: null as string | null },
-      },
+      ...coreNodeSpecs.drawing,
       parseDOM: [
         {
           tag: "div[data-drawing-id]",
@@ -174,9 +149,7 @@ const schema = new Schema({
       ],
     },
     bullet_list: {
-      group: "block",
-      content: "list_item+",
-      attrs: blockId,
+      ...coreNodeSpecs.bullet_list,
       parseDOM: [{ tag: "ul:not([data-checklist])", getAttrs: idFromDom }],
       toDOM: (node) => [
         "ul",
@@ -188,9 +161,7 @@ const schema = new Schema({
       ],
     },
     ordered_list: {
-      group: "block",
-      content: "list_item+",
-      attrs: { ...blockId, order: { default: 1 } },
+      ...coreNodeSpecs.ordered_list,
       parseDOM: [
         {
           tag: "ol",
@@ -214,9 +185,7 @@ const schema = new Schema({
       ],
     },
     list_item: {
-      content: "paragraph block*",
-      defining: true,
-      attrs: blockId,
+      ...coreNodeSpecs.list_item,
       parseDOM: [
         { tag: "ul:not([data-checklist]) > li, ol > li", getAttrs: idFromDom },
       ],
@@ -227,9 +196,7 @@ const schema = new Schema({
       ],
     },
     task_list: {
-      group: "block",
-      content: "task_item+",
-      attrs: blockId,
+      ...coreNodeSpecs.task_list,
       parseDOM: [{ tag: "ul[data-checklist]", getAttrs: idFromDom }],
       toDOM: (node) => [
         "ul",
@@ -242,9 +209,7 @@ const schema = new Schema({
       ],
     },
     task_item: {
-      content: "paragraph block*",
-      defining: true,
-      attrs: { ...blockId, checked: { default: false } },
+      ...coreNodeSpecs.task_item,
       parseDOM: [
         {
           tag: "ul[data-checklist] > li",
@@ -265,10 +230,7 @@ const schema = new Schema({
       ],
     },
     collapsible: {
-      group: "block",
-      content: "paragraph block*",
-      defining: true,
-      attrs: { ...blockId, open: { default: true } },
+      ...coreNodeSpecs.collapsible,
       parseDOM: [
         {
           tag: "div[data-collapsible]",
@@ -288,14 +250,9 @@ const schema = new Schema({
         0,
       ],
     },
-    text: { group: "inline" },
+    text: coreNodeSpecs.text,
     activity: {
-      group: "inline",
-      inline: true,
-      atom: true,
-      selectable: true,
-      attrs: { activityId: {} },
-      leafText: () => "",
+      ...coreNodeSpecs.activity,
       parseDOM: [
         {
           tag: "span[data-activity-id]",
@@ -314,12 +271,7 @@ const schema = new Schema({
       ],
     },
     mention: {
-      group: "inline",
-      inline: true,
-      atom: true,
-      selectable: true,
-      attrs: { targetKind: { default: "document" }, targetId: {} },
-      leafText: () => "",
+      ...coreNodeSpecs.mention,
       parseDOM: [
         {
           tag: "span[data-mention-id]",
@@ -341,17 +293,14 @@ const schema = new Schema({
       ],
     },
     hard_break: {
-      inline: true,
-      group: "inline",
-      selectable: false,
+      ...coreNodeSpecs.hard_break,
       parseDOM: [{ tag: "br" }],
       toDOM: () => ["br"],
     },
-  },
+  } satisfies Record<keyof typeof coreNodeSpecs, NodeSpec>,
   marks: {
     link: {
-      attrs: { href: {} },
-      inclusive: false,
+      ...coreMarkSpecs.link,
       parseDOM: [
         {
           tag: "a[href]",
@@ -375,6 +324,7 @@ const schema = new Schema({
       ],
     },
     strong: {
+      ...coreMarkSpecs.strong,
       parseDOM: [
         { tag: "strong" },
         { tag: "b" },
@@ -383,15 +333,17 @@ const schema = new Schema({
       toDOM: () => ["strong", { class: "font-semibold" }, 0],
     },
     em: {
+      ...coreMarkSpecs.em,
       parseDOM: [{ tag: "em" }, { tag: "i" }, { style: "font-style=italic" }],
       toDOM: () => ["em", 0],
     },
     strike: {
+      ...coreMarkSpecs.strike,
       parseDOM: [{ tag: "s" }, { tag: "del" }],
       toDOM: () => ["s", 0],
     },
     code: {
-      excludes: "_",
+      ...coreMarkSpecs.code,
       parseDOM: [{ tag: "code" }],
       toDOM: () => [
         "code",
@@ -402,7 +354,7 @@ const schema = new Schema({
         0,
       ],
     },
-  },
+  } satisfies Record<keyof typeof coreMarkSpecs, MarkSpec>,
 })
 
 function headingClass(node: Node) {

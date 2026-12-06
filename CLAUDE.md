@@ -56,7 +56,7 @@ Purpose: These rules define my personal coding style and architectural preferenc
 
 ## Database Safety
 
-- Two SQLite files: `auth.db` (better-auth, owned by `packages/auth`) and `app.db` (app data, owned by `packages/server`). Never join across them in SQL; resolve auth rows through `@knight-os/auth/data-access`.
+- Three SQLite database roles: `auth.db` (better-auth, owned by `packages/auth`), `app.db` (workspaces and user/workspace settings, owned by `packages/server`), and one Turso/SQLite database per workspace `ws-<workspaceId>` (workspace data, owned by `packages/data`). Never join across databases in SQL; resolve auth rows through `@knight-os/auth/data-access`.
 - Every app table carries `workspace_id`. Workspace procedures resolve the workspace from the `workspace` input; never take a workspace id from the client.
 - Never hand-edit generated drizzle migrations — delete the stale migration and regenerate with `pnpm db:generate`.
 

@@ -23,7 +23,7 @@ type TypeOption = {
 type TypeMenuProps = {
   types: TypeOption[]
   value: string | null
-  workspaceId: string
+  workspaceSlug: string
   trigger: React.ReactElement
   onChange: (typeId: string | null) => void
   label?: string
@@ -39,7 +39,7 @@ const rowClassName =
 function TypeMenu({
   types,
   value,
-  workspaceId,
+  workspaceSlug,
   trigger,
   onChange,
   label = "Type",
@@ -75,7 +75,7 @@ function TypeMenu({
         {creating ? (
           <div className="p-2">
             <NewTypeForm
-              workspaceId={workspaceId}
+              workspaceSlug={workspaceSlug}
               onCancel={() => setMenu({ open: true, creating: false })}
               onCreated={(type) => pick(type.id)}
             />

@@ -40,18 +40,12 @@ function RouteComponent() {
           <Outlet />
         </div>
         <ClientOnly>
-          <RoutineChrome
-            workspace={{
-              id: workspace.id,
-              slug: workspace.slug,
-            }}
-          />
+          <RoutineChrome workspace={{ slug: workspace.slug }} />
         </ClientOnly>
       </div>
-      <NewAreaDialog workspaceId={workspace.id} />
+      <NewAreaDialog workspaceSlug={workspace.slug} />
       <NewActivityDialog
         workspace={{
-          id: workspace.id,
           name: workspace.name,
           slug: workspace.slug,
           timezone: workspace.settings.timezone,

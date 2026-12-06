@@ -4,33 +4,36 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { drizzle } from "drizzle-orm/better-sqlite3"
 import { migrate } from "drizzle-orm/better-sqlite3/migrator"
+import { migrateAuthDb } from "@knight-os/auth/db/migrate"
 import { openSqlite } from "@knight-os/auth/sqlite"
 
 const dataDir = mkdtempSync(join(tmpdir(), "knight-os-test-"))
 
-const databases = [
-  {
-    env: "AUTH_DATABASE_PATH",
-    migrations: "../../../auth/src/db/migrations",
-  },
-  {
-    env: "APP_DATABASE_PATH",
-    migrations: "./migrations",
-  },
-] as const
+const authPath = join(dataDir, "auth.db")
+process.env.AUTH_DATABASE_PATH = authPath
+migrateAuthDb(authPath)
 
-for (const database of databases) {
-  const path = join(dataDir, `${database.env.toLowerCase()}.db`)
-  process.env[database.env] = path
+const appPath = join(dataDir, "app.db")
+process.env.APP_DATABASE_PATH = appPath
+const appSqlite = openSqlite(appPath)
+migrate(drizzle({ client: appSqlite }), {
+  migrationsFolder: fileURLToPath(new URL("./migrations", import.meta.url)),
+})
+appSqlite.close()
 
-  const sqlite = openSqlite(path)
-  migrate(drizzle({ client: sqlite }), {
-    migrationsFolder: fileURLToPath(
-      new URL(database.migrations, import.meta.url)
-    ),
-  })
-  sqlite.close()
-}
-
+process.env.WORKSPACE_DATABASES_DIR = join(dataDir, "workspaces")
 process.env.BETTER_AUTH_URL = "http://localhost:3000"
 process.env.BETTER_AUTH_SECRET = "test-secret-at-least-32-characters-long"
+
+// The default registry would provision a real Cloud database for every test workspace.
+// Only the Cloud suite opts in, reading the credentials kept under TEST_TURSO_*.
+for (const key of [
+  "TURSO_ORGANIZATION",
+  "TURSO_API_TOKEN",
+  "TURSO_GROUP",
+  "TURSO_USE_TURSODB",
+]) {
+  const value = process.env[key]
+  if (value !== undefined) process.env[`TEST_${key}`] = value
+  delete process.env[key]
+}

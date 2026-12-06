@@ -1,7 +1,7 @@
 import { ColorDot } from "@/activities/components/ColorDot"
 import { StatusIcon } from "@/activities/components/StatusIcon"
 import { GoalIcon } from "@/goals/components/GoalIcon"
-import type { OwnerSummary } from "../use-cases"
+import type { OwnerSummary } from "@/data/types"
 
 const ownerTitle = (owner: OwnerSummary) =>
   owner.title || (owner.kind === "goal" ? "Untitled goal" : "Untitled")

@@ -1,6 +1,6 @@
 import { createRouter as createTanStackRouter } from "@tanstack/react-router"
 import { setupRouterSsrQueryIntegration } from "@tanstack/react-router-ssr-query"
-import { THEME } from "@knight-os/server/core"
+import { THEME } from "@knight-os/core"
 import { routeTree } from "./routeTree.gen"
 import { getContext, Provider } from "./trpc/client"
 import { registerRouter } from "./lib/app-router"

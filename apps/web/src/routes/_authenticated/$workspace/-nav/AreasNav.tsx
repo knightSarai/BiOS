@@ -3,12 +3,12 @@ import { ClientOnly, Link } from "@tanstack/react-router"
 import { useSetAtom } from "jotai"
 import { Plus } from "lucide-react"
 import { ColorDot } from "@/activities/components/ColorDot"
-import { areasQuery } from "@/local-db/activity-queries"
+import { areasQuery } from "@/data/activity-queries"
 import { navRowClassName } from "@layout/core/AppShell"
 import { newAreaDialogOpenAtom } from "./atoms"
 
 type AreasNavProps = {
-  workspace: { id: string; name: string; slug: string }
+  workspace: { name: string; slug: string }
   onNavigate?: () => void
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { TRPCClientError } from "@trpc/client"
-import { GENERIC_ERROR_MESSAGE } from "@knight-os/server/core"
+import { GENERIC_ERROR_MESSAGE } from "@knight-os/core"
 import { getUserFacingErrorMessage, isUnauthorizedError } from "./errors"
 
 const clientError = (message: string, code: string, httpStatus: number) =>

@@ -1,20 +1,20 @@
 import type { StatusNames } from "@/activities/activity-types"
 import { StatusIcon } from "@/activities/components/StatusIcon"
 import { ACTIVITY_STATUSES, statusLabels } from "@/activities/status"
-import { useRenameTypeStatus } from "@/local-db/activity-type-mutations"
+import { useRenameTypeStatus } from "@/data/activity-type-mutations"
 import { SettingsCard } from "../../-components/SettingsPage"
 import { CommitInput } from "./CommitInput"
 
 function StatusNamesEditor({
   typeId,
   statusNames,
-  workspaceId,
+  workspaceSlug,
 }: {
   typeId: string
   statusNames: StatusNames
-  workspaceId: string
+  workspaceSlug: string
 }) {
-  const renameStatus = useRenameTypeStatus(workspaceId)
+  const renameStatus = useRenameTypeStatus(workspaceSlug)
 
   return (
     <SettingsCard>

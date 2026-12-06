@@ -7,7 +7,11 @@ import {
   TextCursorInput,
 } from "lucide-react"
 import type { NavSection } from "@layout/nav-types"
-import { AppShell, MobileNavButton } from "@layout/core/AppShell"
+import {
+  AppShell,
+  MobileNavButton,
+  OfflineIndicator,
+} from "@layout/core/AppShell"
 import { resolveNav } from "@layout/resolve-nav"
 
 const nav: NavSection[] = [
@@ -67,6 +71,7 @@ function SettingsLayout() {
       header={
         <header className="flex min-h-[46px] shrink-0 items-center border-b px-4 md:hidden">
           <MobileNavButton />
+          <OfflineIndicator />
         </header>
       }
     >

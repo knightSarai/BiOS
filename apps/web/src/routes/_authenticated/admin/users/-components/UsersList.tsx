@@ -21,7 +21,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { DataTable } from "@/components/tables"
-import { formatDate, parseUtc } from "@knight-os/server/core"
+import { formatDate, parseUtc } from "@knight-os/core"
 import type { AppTableFeatures } from "@/components/tables/table-features"
 import { EmptyState } from "@/components/common/EmptyState"
 

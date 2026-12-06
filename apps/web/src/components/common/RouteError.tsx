@@ -1,4 +1,4 @@
-import { GENERIC_ERROR_MESSAGE } from "@knight-os/server/core"
+import { GENERIC_ERROR_MESSAGE } from "@knight-os/core"
 import { Button } from "@/components/ui/button"
 import { useRouter } from "@tanstack/react-router"
 import { isTRPCClientError, type TRPCErrorCode } from "@/lib/errors"

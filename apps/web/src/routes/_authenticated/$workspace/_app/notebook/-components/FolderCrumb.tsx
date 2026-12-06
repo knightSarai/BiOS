@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { Link, useParams, useRouteContext } from "@tanstack/react-router"
 import { ChevronRight, Folder } from "lucide-react"
-import { folderQuery } from "@/local-db/notebook-queries"
+import { folderQuery } from "@/data/notebook-queries"
 import { PageCrumb } from "@layout/core/PageCrumb"
 
 const ROUTE_ID = "/_authenticated/$workspace/_app/notebook/folders/$folderId"
@@ -9,7 +9,7 @@ const ROUTE_ID = "/_authenticated/$workspace/_app/notebook/folders/$folderId"
 function FolderCrumb() {
   const { folderId } = useParams({ from: ROUTE_ID })
   const { workspace } = useRouteContext({ from: ROUTE_ID })
-  const { data } = useQuery(folderQuery(workspace.id, folderId))
+  const { data } = useQuery(folderQuery(workspace.slug, folderId))
   if (!data) return <PageCrumb>Folder</PageCrumb>
   const parents = data.path.slice(0, -1)
 

@@ -15,7 +15,13 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 import { z } from "zod"
-import { formatDayLabel, now, parseUtc } from "@knight-os/server/core"
+import { formatDayLabel, now, parseUtc } from "@knight-os/core"
+import {
+  fieldValueSchema,
+  logProblem,
+  uuidV7,
+  type LoggedSession,
+} from "@knight-os/data/domain"
 import { Form } from "@/components/forms/Form"
 import { Button } from "@/components/ui/button"
 import {
@@ -34,14 +40,12 @@ import { Separator } from "@/components/ui/separator"
 import { Switch } from "@/components/ui/switch"
 import { GoalIcon } from "@/goals/components/GoalIcon"
 import { useAppForm } from "@/hooks/form"
-import type { NewActivity } from "@/local-db/activities"
-import {
-  useAddSeries,
-  useCreateActivities,
-} from "@/local-db/activity-mutations"
-import { activityTypesQuery, areasQuery } from "@/local-db/activity-queries"
-import { goalListQuery } from "@/local-db/goal-queries"
-import { logProblem, type LoggedSession } from "@/local-db/time-entries"
+import { OFFLINE_ACTION_MESSAGE, useIsOffline } from "@/data/connection"
+import type { NewActivity } from "@/data/types"
+import { useAddSeries, useCreateActivities } from "@/data/activity-mutations"
+import { activityTypesQuery, areasQuery } from "@/data/activity-queries"
+import { goalListQuery } from "@/data/goal-queries"
+import { getUserFacingErrorMessage } from "@/lib/errors"
 import { cn } from "@/lib/utils"
 import { EMPTY, secondsToValue, valueToSeconds } from "../duration"
 import { backToBack, endOf } from "../log-time"
@@ -71,7 +75,6 @@ import { TypeIcon } from "./TypeIcon"
 import { TypeMenu } from "./TypeMenu"
 
 type NewActivityWorkspace = {
-  id: string
   name: string
   slug: string
   timezone: string
@@ -85,7 +88,7 @@ const newActivitySchema = z.object({
   goalId: z.string().nullable(),
   dueDate: z.string().nullable(),
   typeId: z.string().nullable(),
-  fields: z.record(z.string(), z.unknown()),
+  fields: z.record(z.string(), fieldValueSchema.nullable()),
   // MM:SS as typed; null keeps the type's own timer.
   duration: z.string().nullable(),
   // Kept as typed, so the field can be cleared and retyped; read through `repeatCount`.
@@ -108,7 +111,7 @@ type TypeOption = {
 
 const fieldsOpenAtom = atom(true)
 
-const noFieldValues: Record<string, unknown> = {}
+const noFieldValues: Record<string, FieldValue | null> = {}
 
 const chipClassName =
   "h-[30px] gap-1.5 rounded-md px-2.5 text-[13px] font-normal max-md:h-11"
@@ -134,12 +137,12 @@ type RepeatDraft = {
 function RepeatChip({
   draft,
   types,
-  workspaceId,
+  workspaceSlug,
   onChange,
 }: {
   draft: RepeatDraft
   types: TypeOption[]
-  workspaceId: string
+  workspaceSlug: string
   onChange: (patch: Partial<RepeatDraft>) => void
 }) {
   const repeat = repeatCount(draft.repeatText)
@@ -225,7 +228,7 @@ function RepeatChip({
           <TypeMenu
             types={types}
             value={draft.gapTypeId}
-            workspaceId={workspaceId}
+            workspaceSlug={workspaceSlug}
             onChange={(gapTypeId) => onChange({ gapTypeId })}
             trigger={
               <Button
@@ -270,11 +273,12 @@ function NewActivityForm({
   const navigate = useNavigate()
   const [createMore, setCreateMore] = useAtom(createMoreAtom)
   const { data: areas } = useSuspenseQuery(areasQuery(workspace))
-  const { data: goals } = useQuery(goalListQuery(workspace.id))
-  const { data: types } = useQuery(activityTypesQuery(workspace.id))
+  const { data: goals } = useQuery(goalListQuery(workspace.slug))
+  const { data: types } = useQuery(activityTypesQuery(workspace.slug))
   const [fieldsOpen, setFieldsOpen] = useAtom(fieldsOpenAtom)
-  const createActivities = useCreateActivities(workspace.id)
-  const addSeries = useAddSeries(workspace.id)
+  const createActivities = useCreateActivities(workspace.slug)
+  const addSeries = useAddSeries(workspace.slug)
+  const offline = useIsOffline()
   const titleRef = useRef<HTMLInputElement>(null)
 
   const announceCreated = (created: { id: string; key: string }) =>
@@ -341,12 +345,7 @@ function NewActivityForm({
           const created = await create(typed, sessions)
           if (created && !inline) announceCreated(created)
         } catch (error) {
-          return {
-            form:
-              error instanceof Error
-                ? error.message
-                : "Couldn't create the activity.",
-          }
+          return { form: getUserFacingErrorMessage(error) }
         }
         return null
       },
@@ -418,7 +417,7 @@ function NewActivityForm({
       fields: value.fields,
     }
     if (steps.length === 1) {
-      const id = crypto.randomUUID()
+      const id = uuidV7()
       const [created] = await createActivities.mutateAsync({
         activities: [
           { ...own, id, parentId: request.parent?.id ?? null, timer },
@@ -430,7 +429,7 @@ function NewActivityForm({
     const repeats = steps.map((step): NewActivity => {
       const gap = step.generated === "gap"
       return {
-        id: crypto.randomUUID(),
+        id: uuidV7(),
         origin: null,
         areaId: value.areaId,
         goalId: value.goalId,
@@ -447,7 +446,7 @@ function NewActivityForm({
     // The holder is the routine's top, which carries its one sound.
     const holder = {
       ...own,
-      id: crypto.randomUUID(),
+      id: uuidV7(),
       timer: { mode: "up" as const, sound },
     }
     if (request.parent) {
@@ -621,7 +620,7 @@ function NewActivityForm({
                 <TypeMenu
                   types={types ?? []}
                   value={field.state.value}
-                  workspaceId={workspace.id}
+                  workspaceSlug={workspace.slug}
                   onChange={(typeId) => {
                     field.handleChange(typeId)
                     const kept = new Set(
@@ -771,13 +770,18 @@ function NewActivityForm({
           </form.Field>
           <form.Subscribe
             selector={(state) =>
-              [state.values.typeId, state.values.duration] as const
+              [
+                state.values.typeId,
+                state.values.duration,
+                repeatCount(state.values.repeatText),
+              ] as const
             }
           >
-            {([typeId, duration]) => {
+            {([typeId, duration, repeat]) => {
               const typeTimer =
                 types?.find((candidate) => candidate.id === typeId)?.timer ??
                 null
+              // Repeated, the countdown is each repeat's; the activity holding them counts up.
               return (
                 <DurationChip
                   value={
@@ -786,9 +790,9 @@ function NewActivityForm({
                       ? secondsToValue(typeTimer.seconds)
                       : EMPTY)
                   }
-                  label="Timer duration"
+                  label={repeat > 1 ? "Duration per repeat" : "Timer duration"}
                   zeroLabel="stopwatch"
-                  downLabel="countdown"
+                  downLabel={repeat > 1 ? "each" : "countdown"}
                   onChange={(next) => form.setFieldValue("duration", next)}
                 />
               )
@@ -806,7 +810,7 @@ function NewActivityForm({
               <RepeatChip
                 draft={draft}
                 types={types ?? []}
-                workspaceId={workspace.id}
+                workspaceSlug={workspace.slug}
                 onChange={(patch) => {
                   if (patch.repeatText !== undefined) {
                     form.setFieldValue("repeatText", patch.repeatText)
@@ -966,7 +970,8 @@ function NewActivityForm({
                 <Button
                   type="submit"
                   variant="secondary"
-                  disabled={isSubmitting}
+                  disabled={isSubmitting || offline}
+                  title={offline ? OFFLINE_ACTION_MESSAGE : undefined}
                   className="max-md:h-11"
                 >
                   {repeat > 1 ? `Create ${repeat}` : "Create"}
@@ -1005,7 +1010,8 @@ function NewActivityForm({
                 {(isSubmitting) => (
                   <Button
                     type="submit"
-                    disabled={isSubmitting}
+                    disabled={isSubmitting || offline}
+                    title={offline ? OFFLINE_ACTION_MESSAGE : undefined}
                     className="max-md:h-12 max-md:flex-1"
                   >
                     Create activity

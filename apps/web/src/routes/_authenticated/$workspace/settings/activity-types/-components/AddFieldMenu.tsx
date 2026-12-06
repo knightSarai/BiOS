@@ -16,8 +16,10 @@ import { Separator } from "@/components/ui/separator"
 import {
   useAddTypeField,
   useLinkTypeField,
-} from "@/local-db/activity-type-mutations"
+} from "@/data/activity-type-mutations"
 import { cn } from "@/lib/utils"
+import { uuidV7 } from "@knight-os/data/domain"
+import { getUserFacingErrorMessage } from "@/lib/errors"
 
 type LibraryField = {
   id: string
@@ -45,17 +47,17 @@ function AddFieldMenu({
   onType,
   library,
   typeNames,
-  workspaceId,
+  workspaceSlug,
 }: {
   typeId: string
   onType: Set<string>
   library: LibraryField[]
   typeNames: Map<string, string>
-  workspaceId: string
+  workspaceSlug: string
 }) {
   const [menu, setMenu] = useAtom(addFieldMenuAtom)
-  const linkField = useLinkTypeField(workspaceId)
-  const addField = useAddTypeField(workspaceId)
+  const linkField = useLinkTypeField(workspaceSlug)
+  const addField = useAddTypeField(workspaceSlug)
   const search = menu.search.trim()
   const matches = library.filter(
     (field) =>
@@ -173,15 +175,11 @@ function AddFieldMenu({
                 onClick={() => {
                   const name = menu.creating ?? ""
                   addField.mutate(
-                    { typeId, name, kind },
+                    { id: uuidV7(), typeId, name, kind },
                     {
                       onSuccess: close,
                       onError: (error) =>
-                        toast.error(
-                          error instanceof Error
-                            ? error.message
-                            : "Couldn't create the field."
-                        ),
+                        toast.error(getUserFacingErrorMessage(error)),
                     }
                   )
                 }}

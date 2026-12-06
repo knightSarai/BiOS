@@ -1,7 +1,9 @@
+import { existsSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 import { auth } from "@knight-os/auth"
 import { getWorkspaceMembership } from "@knight-os/auth/data-access"
 import { db } from "#db"
+import { workspaceRegistry } from "#db/workspace-registry"
 import { createTestUser, sessionHeaders } from "#db/test-users"
 import { makeRepos } from "#data-access/make-repos"
 import { createLogger } from "#services"
@@ -19,6 +21,7 @@ const adminContext = async () => {
   return {
     user: admin,
     db,
+    workspaceRegistry,
     headers: new Headers(),
     logger: createLogger({ enabled: false }),
   }
@@ -50,6 +53,7 @@ describe("createWorkspace", () => {
       created.id
     )
     expect(settings?.general.timezone).toBe("Australia/Brisbane")
+    expect(existsSync(workspaceRegistry.pathFor(created.id))).toBe(true)
   })
 
   it("rejects an owner email that has no account", async () => {

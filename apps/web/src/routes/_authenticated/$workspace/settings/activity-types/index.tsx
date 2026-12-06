@@ -10,7 +10,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover"
-import { activityTypesQuery } from "@/local-db/activity-queries"
+import { activityTypesQuery } from "@/data/activity-queries"
 import { cn } from "@/lib/utils"
 import {
   SettingsCard,
@@ -27,7 +27,7 @@ export const Route = createFileRoute(
 )({
   loader: ({ context }) =>
     context.queryClient.ensureQueryData(
-      activityTypesQuery(context.workspace.id)
+      activityTypesQuery(context.workspace.slug)
     ),
   component: ActivityTypesPage,
 })
@@ -35,7 +35,7 @@ export const Route = createFileRoute(
 function ActivityTypesPage() {
   const { workspace } = Route.useRouteContext()
   const navigate = useNavigate()
-  const { data: types } = useSuspenseQuery(activityTypesQuery(workspace.id))
+  const { data: types } = useSuspenseQuery(activityTypesQuery(workspace.slug))
   const [newTypeOpen, setNewTypeOpen] = useAtom(newTypeOpenAtom)
 
   return (
@@ -52,7 +52,7 @@ function ActivityTypesPage() {
             </PopoverTrigger>
             <PopoverContent align="start" className="w-80">
               <NewTypeForm
-                workspaceId={workspace.id}
+                workspaceSlug={workspace.slug}
                 onCancel={() => setNewTypeOpen(false)}
                 onCreated={(type) => {
                   setNewTypeOpen(false)

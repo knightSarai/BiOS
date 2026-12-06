@@ -6,14 +6,14 @@ import {
   type QueryClient,
 } from "@tanstack/react-query"
 import { useRouter } from "@tanstack/react-router"
-import { formatActivityTimestamp, now, parseUtc } from "@knight-os/server/core"
+import { formatActivityTimestamp, now, parseUtc } from "@knight-os/core"
 import type { MentionBridge, MentionCandidate } from "@/editor/mention-bridge"
-import { notebookTreeQuery, ownersQuery } from "@/local-db/notebook-queries"
+import { notebookTreeQuery, ownersQuery } from "@/data/notebook-queries"
 import { indexFolders, pathTo } from "../tree"
 
 const RESULT_LIMIT = 8
 
-type MentionWorkspace = { id: string; slug: string; timezone: string }
+type MentionWorkspace = { slug: string; timezone: string }
 
 const createMentionBridge = (
   queryClient: QueryClient,
@@ -21,9 +21,9 @@ const createMentionBridge = (
   open: (documentId: string) => void
 ): MentionBridge => {
   const tree = () =>
-    queryClient.getQueryData(notebookTreeQuery(workspace.id).queryKey)
+    queryClient.getQueryData(notebookTreeQuery(workspace.slug).queryKey)
   const owners = () =>
-    queryClient.getQueryData(ownersQuery(workspace.id).queryKey) ?? []
+    queryClient.getQueryData(ownersQuery(workspace.slug).queryKey) ?? []
 
   const pathOf = (folderId: string) => {
     const data = tree()
@@ -69,7 +69,7 @@ const createMentionBridge = (
     observe: (documentId, onChange) => {
       const observer = new QueryObserver(
         queryClient,
-        notebookTreeQuery(workspace.id)
+        notebookTreeQuery(workspace.slug)
       )
       const emit = () => {
         const data = observer.getCurrentResult().data
@@ -114,20 +114,20 @@ const createMentionBridge = (
 const useMentionBridge = (workspace: MentionWorkspace) => {
   const queryClient = useQueryClient()
   const router = useRouter()
-  const { id, slug, timezone } = workspace
-  useQuery(notebookTreeQuery(id))
-  useQuery(ownersQuery(id))
+  const { slug, timezone } = workspace
+  useQuery(notebookTreeQuery(slug))
+  useQuery(ownersQuery(slug))
 
   // The editor mounts once per bridge, so a new bridge each render would remount it.
   return useMemo(
     () =>
-      createMentionBridge(queryClient, { id, slug, timezone }, (documentId) => {
+      createMentionBridge(queryClient, { slug, timezone }, (documentId) => {
         void router.navigate({
           to: "/$workspace/documents/$documentId",
           params: { workspace: slug, documentId },
         })
       }),
-    [queryClient, router, id, slug, timezone]
+    [queryClient, router, slug, timezone]
   )
 }
 

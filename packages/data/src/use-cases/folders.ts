@@ -1,0 +1,168 @@
+import { now, parseUtc } from "@knight-os/core/datetime"
+import { NotFoundError } from "@knight-os/core/errors"
+import type { OwnerKey } from "../domain/owners"
+import { keyBetween } from "../domain/sort-keys"
+import {
+  canMoveFolder,
+  indexFolders,
+  isMovableFolder,
+  ownerOfFolder,
+  pathTo,
+  ROOT_FOLDER_ID,
+  subtreeFolderIds,
+} from "../domain/tree"
+import type { Repos } from "../repositories"
+import { deletionKey, uuidV7 } from "../schema/helpers"
+import type { UseCaseContext } from "./context"
+import { folderLabelInTx } from "./documents"
+import { FolderLoopError, IdTakenError, SystemFolderMoveError } from "./errors"
+
+export type FolderMove = {
+  folderId: string
+  previous: { parentId: string; sortKey: string; followsOwner: boolean }
+  attachedOwner: OwnerKey | null
+  attachedDocumentIds: string[]
+}
+
+const nextSortKeyIn = async (repos: Repos, parentId: string) =>
+  keyBetween(await repos.folders.lastSortKey(parentId), null)
+
+const requireParent = async (repos: Repos, parentId: string) => {
+  if (parentId === ROOT_FOLDER_ID) return
+  if (!(await repos.folders.byId(parentId))) {
+    throw new NotFoundError("That folder no longer exists.")
+  }
+}
+
+export const listFolders = (ctx: UseCaseContext) => ctx.repos.folders.list()
+
+export const getFolder = async (ctx: UseCaseContext, input: { id: string }) => {
+  const folders = await ctx.repos.folders.list()
+  const folder = folders.find((row) => row.id === input.id)
+  if (!folder) return null
+  return { folder, path: pathTo(input.id, indexFolders(folders)) }
+}
+
+export const createFolder = (
+  ctx: UseCaseContext,
+  input: { id?: string; parentId?: string; name: string }
+) => {
+  const id = input.id ?? uuidV7()
+  const parentId = input.parentId ?? ROOT_FOLDER_ID
+  return ctx.withTransaction(async (repos) => {
+    if (await repos.folders.existsIncludingDeleted(id)) throw new IdTakenError(id)
+    await requireParent(repos, parentId)
+    const timestamp = parseUtc(now())
+    return repos.folders.insert({
+      id,
+      parentId,
+      name: input.name.trim() || "Untitled folder",
+      sortKey: await nextSortKeyIn(repos, parentId),
+      role: "plain",
+      ownerKey: null,
+      followsOwner: false,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    })
+  })
+}
+
+// A name the user gives stops the folder following its entity's name.
+export const renameFolder = (ctx: UseCaseContext, input: { id: string; name: string }) => {
+  const name = input.name.trim()
+  if (name === "") return ctx.repos.folders.byId(input.id)
+  return ctx.repos.folders.update(input.id, {
+    name,
+    followsOwner: false,
+    updatedAt: parseUtc(now()),
+  })
+}
+
+// Leaving an entity's folder keeps that entity attached to every document that goes with it.
+export const moveFolder = (
+  ctx: UseCaseContext,
+  input: { folderId: string; parentId: string; sortKey?: string }
+) =>
+  ctx.withTransaction(async (repos) => {
+    const folder = await repos.folders.byId(input.folderId)
+    if (!folder) return null
+    if (!isMovableFolder(folder)) throw new SystemFolderMoveError()
+    await requireParent(repos, input.parentId)
+    const folders = await repos.folders.list()
+    const byId = indexFolders(folders)
+    if (!canMoveFolder(input.folderId, input.parentId, byId)) throw new FolderLoopError()
+    const fromOwner = folder.ownerKey ? null : ownerOfFolder(folder.parentId, byId)
+    const toOwner = ownerOfFolder(input.parentId, byId)
+    const timestamp = parseUtc(now())
+    await repos.folders.update(input.folderId, {
+      parentId: input.parentId,
+      sortKey: input.sortKey ?? (await nextSortKeyIn(repos, input.parentId)),
+      ...(folder.parentId === input.parentId ? {} : { followsOwner: false }),
+      updatedAt: timestamp,
+    })
+    const attachedDocumentIds: string[] = []
+    if (fromOwner && fromOwner !== toOwner) {
+      const documents = await repos.documents.inFolders(
+        subtreeFolderIds(input.folderId, folders, { stopAtOtherOwners: true })
+      )
+      for (const document of documents) {
+        if (await repos.attachments.attach(document.id, fromOwner, timestamp)) {
+          attachedDocumentIds.push(document.id)
+        }
+      }
+    }
+    const move: FolderMove = {
+      folderId: input.folderId,
+      previous: {
+        parentId: folder.parentId,
+        sortKey: folder.sortKey,
+        followsOwner: folder.followsOwner,
+      },
+      attachedOwner: attachedDocumentIds.length > 0 ? fromOwner : null,
+      attachedDocumentIds,
+    }
+    return { move, targetLabel: await folderLabelInTx(repos, input.parentId) }
+  })
+
+export const undoFolderMove = (ctx: UseCaseContext, input: { move: FolderMove }) =>
+  ctx.withTransaction(async (repos) => {
+    const { move } = input
+    await repos.folders.update(move.folderId, { ...move.previous, updatedAt: parseUtc(now()) })
+    const owner = move.attachedOwner
+    if (!owner) return
+    for (const documentId of move.attachedDocumentIds) {
+      await repos.attachments.detach(documentId, owner)
+    }
+  })
+
+export const reorderFolder = (ctx: UseCaseContext, input: { id: string; sortKey: string }) =>
+  ctx.repos.folders.update(input.id, { sortKey: input.sortKey, updatedAt: parseUtc(now()) })
+
+// One marker hides the folder, everything under it and the links of what it holds.
+export const deleteFolder = (ctx: UseCaseContext, input: { id: string }) =>
+  ctx.withTransaction(async (repos) => {
+    if (!(await repos.folders.byId(input.id))) return null
+    await repos.deletions.mark(deletionKey("folder", input.id), parseUtc(now()))
+    return { id: input.id }
+  })
+
+export const restoreFolder = (ctx: UseCaseContext, input: { id: string }) =>
+  ctx.withTransaction(async (repos) => {
+    const folder = await repos.folders.byIdIncludingDeleted(input.id)
+    if (!folder || !(await repos.deletions.has(deletionKey("folder", input.id)))) return false
+    await repos.deletions.unmark(deletionKey("folder", input.id))
+    const siblings = (await repos.folders.children(folder.parentId)).filter(
+      (row) => row.id !== input.id
+    )
+    if (siblings.some((row) => row.sortKey === folder.sortKey)) {
+      const last = siblings.reduce<string | null>(
+        (max, row) => (max === null || row.sortKey > max ? row.sortKey : max),
+        null
+      )
+      await repos.folders.update(input.id, {
+        sortKey: keyBetween(last, null),
+        updatedAt: parseUtc(now()),
+      })
+    }
+    return true
+  })

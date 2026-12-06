@@ -1,10 +1,10 @@
 import { integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core"
-import { now } from "#core/datetime"
+import { now } from "@knight-os/core/datetime"
 import {
   DEFAULT_PREFERENCES,
   type Preferences,
   type WorkspaceGeneralSettings,
-} from "#core/schemas"
+} from "@knight-os/core/schemas"
 
 const timestamps = {
   createdAt: integer("created_at", { mode: "timestamp_ms" })
@@ -41,12 +41,16 @@ export const workspaceSettings = sqliteTable(
   (t) => [uniqueIndex("workspace_settings_workspace_uidx").on(t.workspaceId)]
 )
 
-export const userSettings = sqliteTable("user_settings", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  userId: text("user_id").notNull().unique(),
-  preferences: text("preferences", { mode: "json" })
-    .$type<Preferences>()
-    .notNull()
-    .$defaultFn(() => DEFAULT_PREFERENCES),
-  ...timestamps,
-})
+export const userSettings = sqliteTable(
+  "user_settings",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    userId: text("user_id").notNull(),
+    preferences: text("preferences", { mode: "json" })
+      .$type<Preferences>()
+      .notNull()
+      .$defaultFn(() => DEFAULT_PREFERENCES),
+    ...timestamps,
+  },
+  (t) => [uniqueIndex("user_settings_user_id_unique").on(t.userId)]
+)

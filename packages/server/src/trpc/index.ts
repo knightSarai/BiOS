@@ -2,6 +2,7 @@ export { appRouter } from "./router"
 export type { AppRouter } from "./router"
 
 export { createTRPCContext } from "./context"
+export { createDataContext } from "./data-context"
 export type { TRPCContext } from "./context"
 
 export { createTRPCRouter, createCallerFactory } from "./init"

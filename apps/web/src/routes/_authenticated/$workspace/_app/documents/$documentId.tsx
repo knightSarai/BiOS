@@ -1,7 +1,7 @@
 import { createFileRoute, notFound } from "@tanstack/react-router"
 import { NotFound } from "@/components/common/NotFound"
-import { documentQuery } from "@/local-db/document-queries"
-import { notebookTreeQuery } from "@/local-db/notebook-queries"
+import { documentQuery } from "@/data/notebook-queries"
+import { notebookTreeQuery } from "@/data/notebook-queries"
 import { DocumentView } from "@/notebook/components/DocumentView"
 import { DocumentCrumb } from "./-components/DocumentCrumb"
 
@@ -10,11 +10,11 @@ export const Route = createFileRoute(
 )({
   staticData: { crumb: { label: "Document", Title: DocumentCrumb } },
   loader: async ({ context, params }) => {
-    const query = documentQuery(context.workspace.id, params.documentId)
+    const query = documentQuery(context.workspace.slug, params.documentId)
     const [document] = await Promise.all([
       context.queryClient.ensureQueryData(query),
       context.queryClient.ensureQueryData(
-        notebookTreeQuery(context.workspace.id)
+        notebookTreeQuery(context.workspace.slug)
       ),
     ])
     if (!document) {
@@ -32,7 +32,6 @@ function DocumentPage() {
   return (
     <DocumentView
       workspace={{
-        id: workspace.id,
         name: workspace.name,
         slug: workspace.slug,
         timezone: workspace.settings.timezone,

@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   Link as RouterLink,
   useParams,
@@ -27,11 +27,8 @@ import {
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
 } from "@/components/ui/dropdown-menu"
-import { useDuplicateActivity } from "@/local-db/activity-mutations"
-import {
-  activityQuery,
-  activitySummaryQuery,
-} from "@/local-db/activity-queries"
+import { copyIdsFor, useDuplicateActivity } from "@/data/activity-mutations"
+import { activityQuery, activitySummaryQuery } from "@/data/activity-queries"
 import {
   copyToClipboard,
   crumbMenuItemClassName as itemClassName,
@@ -42,6 +39,7 @@ import {
   deleteActivityDialogOpenAtom,
 } from "./DeleteActivityDialog"
 import { openParentDialogAtom } from "./ParentDialog"
+import { useIsOffline } from "@/data/connection"
 
 const ROUTE_ID = "/_authenticated/$workspace/_app/activities/$activityId"
 
@@ -52,12 +50,16 @@ function ActivityCrumb(): React.JSX.Element {
   const { workspace } = useRouteContext({ from: ROUTE_ID })
   const router = useRouter()
   const openDelete = useSetAtom(deleteActivityDialogOpenAtom)
-  const { data: found } = useQuery(activityQuery(workspace.id, activityId))
-  const duplicate = useDuplicateActivity(workspace.id)
+  const { data: found } = useQuery(activityQuery(workspace.slug, activityId))
+  const queryClient = useQueryClient()
+  const duplicate = useDuplicateActivity(workspace.slug, () =>
+    toast.error("Couldn't duplicate the activity.")
+  )
   const openParentDialog = useSetAtom(openParentDialogAtom)
+  const offline = useIsOffline()
   const parentId = found?.activity.parentId ?? null
   const { data: parent } = useQuery({
-    ...activitySummaryQuery(workspace.id, parentId ?? ""),
+    ...activitySummaryQuery(workspace.slug, parentId ?? ""),
     enabled: parentId !== null,
   })
 
@@ -75,17 +77,22 @@ function ActivityCrumb(): React.JSX.Element {
   }
 
   const duplicateActivity = () =>
-    duplicate.mutate(activityId, {
-      onSuccess: (copy) => {
-        if (!copy) return
-        toast.success(`Created ${copy.key} from ${key}`)
-        void router.navigate({
-          to: "/$workspace/activities/$activityId",
-          params: { workspace: workspace.slug, activityId: copy.id },
-        })
+    duplicate.mutate(
+      {
+        id: activityId,
+        copyIds: copyIdsFor(queryClient, workspace.slug, activityId),
       },
-      onError: () => toast.error(`Couldn't duplicate ${key}.`),
-    })
+      {
+        onSuccess: (copy) => {
+          if (!copy) return
+          toast.success(`Created ${copy.key} from ${key}`)
+          void router.navigate({
+            to: "/$workspace/activities/$activityId",
+            params: { workspace: workspace.slug, activityId: copy.id },
+          })
+        },
+      }
+    )
 
   return (
     <>
@@ -142,7 +149,7 @@ function ActivityCrumb(): React.JSX.Element {
             </DropdownMenuSub>
             <DropdownMenuItem
               className={itemClassName}
-              disabled={duplicate.isPending}
+              disabled={duplicate.isPending || offline}
               onClick={duplicateActivity}
             >
               <CopyPlus className="text-muted-foreground" />
@@ -150,6 +157,7 @@ function ActivityCrumb(): React.JSX.Element {
             </DropdownMenuItem>
             <DropdownMenuItem
               className={itemClassName}
+              disabled={offline}
               onClick={() =>
                 openParentDialog({
                   activityId,
@@ -165,6 +173,7 @@ function ActivityCrumb(): React.JSX.Element {
             <DropdownMenuItem
               className={itemClassName}
               variant="destructive"
+              disabled={offline}
               onClick={() => openDelete(activityId)}
             >
               <Trash />
@@ -183,7 +192,7 @@ function ActivityCrumb(): React.JSX.Element {
       <DeleteActivityDialog
         activityId={activityId}
         activityKey={key}
-        workspace={{ id: workspace.id, slug: workspace.slug }}
+        workspace={{ slug: workspace.slug }}
       />
     </>
   )

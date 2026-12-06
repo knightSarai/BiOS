@@ -1,0 +1,218 @@
+import type { QueryClient } from "@tanstack/react-query"
+import { toast } from "sonner"
+import { now, parseUtc } from "@knight-os/core/datetime"
+import {
+  act,
+  cuesAhead,
+  nodesOf,
+  runningEntry,
+  toSeconds,
+  uuidV7,
+  withLaps,
+  type Action,
+} from "@knight-os/data/domain"
+import {
+  armRoutine,
+  disarmPending,
+  disarmRoutine,
+  isArmed,
+} from "@/activities/timer-runner"
+import { isTRPCClientError } from "@/lib/errors"
+import { dataClient } from "@/trpc/data-client"
+import { isNetworkError } from "./connection"
+import { dataKeys } from "./keys"
+import { invalidateAll, patch, type Patch } from "./optimistic"
+import type { RoutineSession, RoutineState } from "./types"
+
+type RoutineRequest = {
+  activityId: string
+  action: Action | { kind: "sync" }
+  within?: string | null
+  reopen?: string | null
+}
+
+const currentSeconds = () => toSeconds(parseUtc(now()))
+
+// Every routine action can tick activities, add laps and move time.
+const routineAffectedKeys = (workspace: string) => [
+  dataKeys.activities(workspace),
+  dataKeys.routines(workspace),
+  dataKeys.areas(workspace),
+  dataKeys.notebook(workspace),
+]
+
+const invalidateRoutineData = (queryClient: QueryClient, workspace: string) =>
+  invalidateAll(queryClient, routineAffectedKeys(workspace))
+
+// Stopping the timer by hand silences it at once; a routine that finishes by itself lets
+// its last cue ring out.
+const silences = (action: RoutineRequest["action"]) =>
+  action.kind === "pause" ||
+  action.kind === "startOver" ||
+  action.kind === "jumpTo"
+
+const isMissingRoutine = (error: unknown) =>
+  isTRPCClientError(error) && error.data?.code === "NOT_FOUND"
+
+// The state every cached view of this routine shows, keyed by any activity inside it.
+const routineStatePatches = (
+  workspace: string,
+  routineId: string,
+  next: NonNullable<RoutineState>
+): Patch[] => [
+  patch<RoutineState>(dataKeys.routineStates(workspace), (state) =>
+    state && state.root.id === routineId ? next : state
+  ),
+  patch<RoutineState>(dataKeys.activeRoutine(workspace), (state) => {
+    if (runningEntry(next.run)) return next
+    return state && state.root.id === routineId ? next : state
+  }),
+]
+
+const cachedRoutineState = (
+  queryClient: QueryClient,
+  workspace: string,
+  activityId: string
+): NonNullable<RoutineState> | null => {
+  const direct = queryClient.getQueryData<RoutineState>(
+    dataKeys.routineState(workspace, activityId)
+  )
+  if (direct) return direct
+  const active = queryClient.getQueryData<RoutineState>(
+    dataKeys.activeRoutine(workspace)
+  )
+  if (active && active.root.id === activityId) return active
+  for (const [, state] of queryClient.getQueriesData<RoutineState>({
+    queryKey: dataKeys.routineStates(workspace),
+  })) {
+    if (state && state.root.id === activityId) return state
+  }
+  return null
+}
+
+// The same engine the server runs, applied to what's cached, so a tap shows at once. Laps get
+// ids of their own here; the server's answer replaces them.
+const routineActionPatches = (
+  queryClient: QueryClient,
+  workspace: string,
+  { activityId, action, within = null }: RoutineRequest
+): Patch[] => {
+  if (action.kind === "sync") return []
+  const state = cachedRoutineState(queryClient, workspace, activityId)
+  if (!state) return []
+  const outcome = act(
+    state.root,
+    state.run,
+    action,
+    currentSeconds(),
+    uuidV7,
+    within
+  )
+  const next = { root: withLaps(state.root, outcome.laps), run: outcome.run }
+  return routineStatePatches(workspace, state.root.id, next)
+}
+
+const settleRoutineSession = (
+  queryClient: QueryClient,
+  workspace: string,
+  session: RoutineSession
+) => {
+  const next = { root: session.root, run: session.run }
+  for (const change of routineStatePatches(workspace, session.root.id, next)) {
+    change.apply(queryClient)
+  }
+}
+
+// Armed from the committed result rather than from a component's callback, so a click that a
+// hand-over sync overtakes, or a page that unmounts, still leaves the right schedule.
+const applyRoutine = async (
+  queryClient: QueryClient,
+  workspace: string,
+  { activityId, action, within = null, reopen = null }: RoutineRequest
+) => {
+  const session = await dataClient.routines.act.mutate({
+    workspace,
+    activityId,
+    action,
+    within,
+    reopen,
+  })
+  settleRoutineSession(queryClient, workspace, session)
+  armRoutine({
+    workspaceId: workspace,
+    asOf: session.now,
+    running: session.phase === "running",
+    silence: silences(action),
+    routineId: session.root.id,
+    ids: nodesOf(session.root).map((node) => node.id),
+    sound: session.root.timer.sound,
+    cues: cuesAhead(session),
+    clock: currentSeconds,
+    onHandOver: () =>
+      void syncRoutine(queryClient, workspace, session.root.id).catch(
+        (error: unknown) => {
+          if (isNetworkError(error)) return
+          toast.error(
+            `Couldn't move ${session.root.title || "the timer"} on. Reload to catch up.`
+          )
+        }
+      ),
+  })
+  return session
+}
+
+// A routine deleted while a hand-over was waiting has nothing left to sync.
+const syncRoutine = (
+  queryClient: QueryClient,
+  workspace: string,
+  activityId: string
+) =>
+  applyRoutine(queryClient, workspace, {
+    activityId,
+    action: { kind: "sync" },
+  })
+    .catch((error: unknown) => {
+      if (!isMissingRoutine(error)) throw error
+      disarmRoutine(workspace, activityId)
+      return null
+    })
+    .finally(() => invalidateRoutineData(queryClient, workspace))
+
+// Writes the hand-overs the running routine missed and arms the ones ahead. `force` re-arms
+// one already armed, after its timers or its tree changed; with nothing running, no
+// hand-over stays scheduled.
+const resyncRunningRoutine = async (
+  queryClient: QueryClient,
+  workspace: string,
+  force: boolean
+) => {
+  const playing = await dataClient.routines.playingRoutineId.mutate({
+    workspace,
+  })
+  if (playing === null) {
+    disarmPending(workspace)
+    return
+  }
+  if (!force && isArmed(workspace, playing)) return
+  await syncRoutine(queryClient, workspace, playing)
+}
+
+// After a change to a routine's tree; offline, reconnecting catches it up instead.
+const rearmQuietly = (queryClient: QueryClient, workspace: string) =>
+  resyncRunningRoutine(queryClient, workspace, true).catch((error: unknown) => {
+    if (isNetworkError(error)) return
+    toast.error("Couldn't catch the timer up. Reload to try again.")
+  })
+
+export {
+  applyRoutine,
+  cachedRoutineState,
+  invalidateRoutineData,
+  rearmQuietly,
+  resyncRunningRoutine,
+  routineActionPatches,
+  routineAffectedKeys,
+  settleRoutineSession,
+  syncRoutine,
+}
+export type { RoutineRequest }

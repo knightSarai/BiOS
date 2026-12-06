@@ -1,6 +1,6 @@
 import { useId } from "react"
 import { CalendarDays, Star } from "lucide-react"
-import { formatDayLabel } from "@knight-os/server/core"
+import { formatDayLabel } from "@knight-os/core"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Field, FieldLabel } from "@/components/ui/field"
@@ -22,7 +22,7 @@ type FieldInputProps = {
   layout: FieldLayout
   // Saved fields commit on blur so typing doesn't write on every key; the new-activity form commits on change.
   commitOnBlur?: boolean
-  onChange: (value: unknown) => void
+  onChange: (value: FieldValue | null) => void
 }
 
 const RATINGS = [1, 2, 3, 4, 5] as const

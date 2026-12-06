@@ -6,7 +6,7 @@ import {
   parseCivilDate,
   toCivilDate,
   toLocalDate,
-} from "@knight-os/server/core"
+} from "@knight-os/core"
 import { calendarBounds } from "@/components/forms/calendar-bounds"
 import { Button } from "@/components/ui/button"
 import { Calendar } from "@/components/ui/calendar"

@@ -18,8 +18,10 @@ import {
 } from "@/components/ui/dialog"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { useAppForm } from "@/hooks/form"
-import { useCreateArea } from "@/local-db/activity-mutations"
+import { useCreateArea } from "@/data/activity-mutations"
 import { newAreaDialogOpenAtom } from "./atoms"
+import { uuidV7 } from "@knight-os/data/domain"
+import { getUserFacingErrorMessage } from "@/lib/errors"
 
 const newAreaSchema = z.object({
   name: z.string().trim().min(1, "Give the area a name."),
@@ -32,12 +34,12 @@ const newAreaSchema = z.object({
 })
 
 type NewAreaDialogProps = {
-  workspaceId: string
+  workspaceSlug: string
 }
 
-function NewAreaDialog({ workspaceId }: NewAreaDialogProps) {
+function NewAreaDialog({ workspaceSlug }: NewAreaDialogProps) {
   const [open, setOpen] = useAtom(newAreaDialogOpenAtom)
-  const createArea = useCreateArea(workspaceId)
+  const createArea = useCreateArea(workspaceSlug)
 
   const form = useAppForm({
     defaultValues: {
@@ -49,14 +51,12 @@ function NewAreaDialog({ workspaceId }: NewAreaDialogProps) {
       onChange: newAreaSchema,
       onSubmitAsync: async ({ value }) => {
         try {
-          await createArea.mutateAsync(newAreaSchema.parse(value))
+          await createArea.mutateAsync({
+            id: uuidV7(),
+            ...newAreaSchema.parse(value),
+          })
         } catch (error) {
-          return {
-            form:
-              error instanceof Error
-                ? error.message
-                : "Couldn't create the area.",
-          }
+          return { form: getUserFacingErrorMessage(error) }
         }
         return null
       },

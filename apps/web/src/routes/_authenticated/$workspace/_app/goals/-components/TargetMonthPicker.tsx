@@ -2,7 +2,7 @@ import { useRef } from "react"
 import { Popover as PopoverPrimitive } from "@base-ui/react/popover"
 import { atom, useAtom } from "jotai"
 import { CalendarDays, ChevronLeft, ChevronRight } from "lucide-react"
-import { now, toLocalDate } from "@knight-os/server/core"
+import { now, toLocalDate } from "@knight-os/core"
 import { Button } from "@/components/ui/button"
 import {
   Popover,

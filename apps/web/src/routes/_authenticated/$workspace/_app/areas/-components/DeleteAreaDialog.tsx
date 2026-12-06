@@ -20,11 +20,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { useDeleteArea } from "@/local-db/activity-mutations"
-import { activityListQuery } from "@/local-db/activity-queries"
-import { defaultAreaIdFor } from "@/local-db/areas"
-import type { AreaRow } from "@/local-db/db"
-import { entityDocumentsQuery } from "@/local-db/notebook-queries"
+import { useDeleteArea } from "@/data/activity-mutations"
+import { activityListQuery } from "@/data/activity-queries"
+import { DEFAULT_AREA_ID } from "@knight-os/data/domain"
+import { getUserFacingErrorMessage } from "@/lib/errors"
+import type { AreaRow } from "@knight-os/data/schema"
+import { entityDocumentsQuery } from "@/data/notebook-queries"
+import { OFFLINE_ACTION_MESSAGE, useIsOffline } from "@/data/connection"
 
 const deleteAreaDialogOpenAtom = atom<string | null>(null)
 const moveIntoAtom = atom<string | null>(null)
@@ -32,7 +34,7 @@ const moveIntoAtom = atom<string | null>(null)
 type DeleteAreaDialogProps = {
   area: AreaRow
   areas: AreaRow[]
-  workspace: { id: string; slug: string }
+  workspace: { slug: string }
 }
 
 const plural = (count: number, one: string, many: string) =>
@@ -47,24 +49,29 @@ function DeleteAreaDialog({ area, areas, workspace }: DeleteAreaDialogProps) {
     if (!next) setChosen(null)
   }
   const navigate = useNavigate()
-  const remove = useDeleteArea(workspace.id)
+  const remove = useDeleteArea(workspace.slug)
+  const offline = useIsOffline()
   const { data: activities } = useQuery({
-    ...activityListQuery(workspace.id),
+    ...activityListQuery(workspace.slug),
     enabled: open,
   })
   const { data: documents } = useQuery({
-    ...entityDocumentsQuery(workspace.id, { kind: "area", id: area.id }),
+    ...entityDocumentsQuery(workspace.slug, { kind: "area", id: area.id }),
     enabled: open,
   })
 
   const others = areas.filter((other) => other.id !== area.id)
   const fallback =
-    others.find((other) => other.id === defaultAreaIdFor(workspace.id)) ??
-    others[0]
+    others.find((other) => other.id === DEFAULT_AREA_ID) ?? others[0]
   const into = others.find((other) => other.id === chosen) ?? fallback
   const moving = (activities ?? []).filter(
     (activity) => activity.areaId === area.id
   ).length
+  // Moved activities are numbered on from the highest number the target area has used.
+  const nextNumber =
+    (activities ?? [])
+      .filter((activity) => activity.areaId === into?.id)
+      .reduce((max, activity) => Math.max(max, activity.number), 0) + 1
   const ownDocuments = documents?.inFolder.length ?? 0
   const attachedDocuments = documents?.attached.length ?? 0
   const items = others.map((other) => ({ value: other.id, label: other.name }))
@@ -87,9 +94,7 @@ function DeleteAreaDialog({ area, areas, workspace }: DeleteAreaDialogProps) {
           : `Deleted ${area.name}`
       )
     } catch (error) {
-      toast.error(
-        error instanceof Error ? error.message : `Couldn't delete ${area.name}.`
-      )
+      toast.error(getUserFacingErrorMessage(error))
     }
   }
 
@@ -134,9 +139,9 @@ function DeleteAreaDialog({ area, areas, workspace }: DeleteAreaDialogProps) {
             <dd className="min-h-8 content-center tabular-nums">
               {moving === 0
                 ? "None"
-                : `${moving} · become ${activityKey(into.key, into.nextNumber)}${
+                : `${moving} · become ${activityKey(into.key, nextNumber)}${
                     moving > 1
-                      ? ` to ${activityKey(into.key, into.nextNumber + moving - 1)}`
+                      ? ` to ${activityKey(into.key, nextNumber + moving - 1)}`
                       : ""
                   }`}
             </dd>
@@ -161,7 +166,8 @@ function DeleteAreaDialog({ area, areas, workspace }: DeleteAreaDialogProps) {
           </DialogClose>
           <Button
             variant="destructive"
-            disabled={!into || remove.isPending}
+            disabled={!into || remove.isPending || offline}
+            title={offline ? OFFLINE_ACTION_MESSAGE : undefined}
             onClick={() => void confirm()}
           >
             {moving > 0 ? `Move ${moving} and delete` : "Delete"}

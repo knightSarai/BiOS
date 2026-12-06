@@ -1,20 +1,4 @@
-const ACTIVITY_STATUSES = [
-  "backlog",
-  "todo",
-  "progress",
-  "done",
-  "canceled",
-] as const
-
-type ActivityStatus = (typeof ACTIVITY_STATUSES)[number]
-
-const statusLabels: Record<ActivityStatus, string> = {
-  backlog: "Backlog",
-  todo: "To do",
-  progress: "In progress",
-  done: "Done",
-  canceled: "Canceled",
-}
+import type { ActivityStatus } from "@knight-os/data/domain"
 
 const statusIcons: Record<
   ActivityStatus,
@@ -57,8 +41,11 @@ const statusIcons: Record<
   },
 }
 
-const isOpenStatus = (status: ActivityStatus) =>
-  status !== "done" && status !== "canceled"
-
-export { ACTIVITY_STATUSES, isOpenStatus, statusIcons, statusLabels }
-export type { ActivityStatus }
+export {
+  ACTIVITY_STATUSES,
+  activityStatusSchema,
+  isOpenStatus,
+  statusLabels,
+} from "@knight-os/data/domain"
+export { statusIcons }
+export type { ActivityStatus } from "@knight-os/data/domain"

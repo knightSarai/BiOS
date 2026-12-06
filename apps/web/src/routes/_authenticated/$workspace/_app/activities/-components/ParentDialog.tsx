@@ -17,9 +17,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import type { ActivitiesRepository } from "@/local-db/activities"
-import { useSetActivityParent } from "@/local-db/activity-mutations"
-import { parentCandidatesQuery } from "@/local-db/activity-queries"
+import { useSetActivityParent } from "@/data/activity-mutations"
+import { parentCandidatesQuery } from "@/data/activity-queries"
+import type { DataOutputs } from "@/data/types"
+import { getUserFacingErrorMessage } from "@/lib/errors"
 
 type ParentRequest = {
   activityId: string
@@ -36,32 +37,28 @@ const openParentDialogAtom = atom(null, (_get, set, request: ParentRequest) =>
   set(parentDialogAtom, { open: true, request })
 )
 
-type Candidate = Awaited<
-  ReturnType<ActivitiesRepository["parentCandidates"]>
->[number]
+type Candidate = DataOutputs["activities"]["parentCandidates"][number]
 
 function ParentPicker({
   request,
-  workspaceId,
+  workspaceSlug,
   onDone,
 }: {
   request: ParentRequest
-  workspaceId: string
+  workspaceSlug: string
   onDone: () => void
 }) {
   const { data: candidates = [] } = useQuery(
-    parentCandidatesQuery(workspaceId, request.activityId)
+    parentCandidatesQuery(workspaceSlug, request.activityId)
   )
-  const setParent = useSetActivityParent(workspaceId)
+  const setParent = useSetActivityParent(workspaceSlug, (error) =>
+    toast.error(getUserFacingErrorMessage(error))
+  )
   const save = (parentId: string | null, message: string) =>
     setParent.mutate(
       { id: request.activityId, parentId },
       {
         onSuccess: () => toast.success(message),
-        onError: (error) =>
-          toast.error(
-            error instanceof Error ? error.message : "Couldn't set the parent."
-          ),
       }
     )
 
@@ -119,7 +116,7 @@ function ParentPicker({
   )
 }
 
-function ParentDialog({ workspaceId }: { workspaceId: string }) {
+function ParentDialog({ workspaceSlug }: { workspaceSlug: string }) {
   const [{ open, request }, setDialog] = useAtom(parentDialogAtom)
 
   return (
@@ -141,7 +138,7 @@ function ParentDialog({ workspaceId }: { workspaceId: string }) {
         {request ? (
           <ParentPicker
             request={request}
-            workspaceId={workspaceId}
+            workspaceSlug={workspaceSlug}
             onDone={() => setDialog({ open: false, request })}
           />
         ) : null}

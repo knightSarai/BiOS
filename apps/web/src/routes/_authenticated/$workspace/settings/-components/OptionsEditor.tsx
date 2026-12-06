@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { atom, useAtom, useSetAtom } from "jotai"
 import { X } from "lucide-react"
+import { uuidV7 } from "@knight-os/data/domain"
 import type { FieldOption } from "@/activities/fields"
 import { Button } from "@/components/ui/button"
 import {
@@ -12,8 +13,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { useChangeFieldOption } from "@/local-db/activity-type-mutations"
-import { optionValueCountQuery } from "@/local-db/activity-queries"
+import { useChangeFieldOption } from "@/data/activity-type-mutations"
+import { optionValueCountQuery } from "@/data/activity-queries"
 import { CommitInput } from "../activity-types/-components/CommitInput"
 
 type OptionsField = { id: string; name: string; options: FieldOption[] }
@@ -31,13 +32,13 @@ const pendingRemovalAtom = atom<PendingRemoval | null>(null)
 function OptionsEditor({
   field,
   hasValues,
-  workspaceId,
+  workspaceSlug,
 }: {
   field: OptionsField
   hasValues: boolean
-  workspaceId: string
+  workspaceSlug: string
 }) {
-  const changeOption = useChangeFieldOption(workspaceId)
+  const changeOption = useChangeFieldOption(workspaceSlug)
   const setPending = useSetAtom(pendingRemovalAtom)
 
   return (
@@ -92,7 +93,12 @@ function OptionsEditor({
           event.preventDefault()
           const label = event.currentTarget.value.trim()
           if (!label) return
-          changeOption.mutate({ action: "add", fieldId: field.id, label })
+          changeOption.mutate({
+            action: "add",
+            fieldId: field.id,
+            optionId: uuidV7(),
+            label,
+          })
           event.currentTarget.value = ""
         }}
         className="h-8 w-32 rounded-md bg-transparent px-2 text-sm outline-none placeholder:text-muted-foreground hover:bg-accent focus:bg-background focus:ring-2 focus:ring-ring/30 max-md:h-11"
@@ -101,12 +107,12 @@ function OptionsEditor({
   )
 }
 
-function RemoveOptionDialog({ workspaceId }: { workspaceId: string }) {
+function RemoveOptionDialog({ workspaceSlug }: { workspaceSlug: string }) {
   const [pending, setPending] = useAtom(pendingRemovalAtom)
-  const changeOption = useChangeFieldOption(workspaceId)
+  const changeOption = useChangeFieldOption(workspaceSlug)
   const { data: count, isFetching } = useQuery({
     ...optionValueCountQuery(
-      workspaceId,
+      workspaceSlug,
       pending?.field.id ?? "",
       pending?.option.id ?? ""
     ),

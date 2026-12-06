@@ -8,7 +8,7 @@ import {
   DATE_SEPARATORS,
   workspaceGeneralSettingsSchema,
   type WorkspaceGeneralSettings,
-} from "@knight-os/server/core"
+} from "@knight-os/core"
 import { Button } from "@/components/ui/button"
 import { Form } from "@/components/forms/Form"
 import { useAppForm } from "@/hooks/form"

@@ -3,11 +3,11 @@ import {
   isWorkspaceSlugTaken,
 } from "@knight-os/auth/data-access"
 import { createWorkspaceForOwner } from "@knight-os/auth/services"
-import { ConflictError, NotFoundError } from "#core/errors"
+import { ConflictError, NotFoundError } from "@knight-os/core/errors"
 import {
   DEFAULT_WORKSPACE_GENERAL_SETTINGS,
   type WorkspaceGeneralSettings,
-} from "#core/schemas"
+} from "@knight-os/core/schemas"
 import { makeRepos } from "#data-access/make-repos"
 import type { UserContext } from "./context"
 
@@ -49,6 +49,8 @@ export const createWorkspace = async (
     ...DEFAULT_WORKSPACE_GENERAL_SETTINGS,
     ...input.general,
   })
+
+  await ctx.workspaceRegistry.ensure(workspace.id)
 
   ctx.logger.info(
     { workspaceId: workspace.id, ownerId: owner.id },

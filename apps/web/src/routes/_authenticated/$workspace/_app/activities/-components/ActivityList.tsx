@@ -1,7 +1,7 @@
 import { Link } from "@tanstack/react-router"
 import { useAtom, useAtomValue } from "jotai"
 import { ChevronRight } from "lucide-react"
-import { toLocalDate } from "@knight-os/server/core"
+import { toLocalDate } from "@knight-os/core"
 import { activityKey } from "@/activities/areas"
 import { ColorDot } from "@/activities/components/ColorDot"
 import { SubActivityProgress } from "@/activities/components/ProgressRing"
@@ -43,8 +43,9 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { useSetActivityStatus } from "@/local-db/activity-mutations"
-import type { ActivityRow, AreaRow } from "@/local-db/db"
+import { useSetActivityStatus } from "@/data/activity-mutations"
+import { offlineActionProps, useIsOffline } from "@/data/connection"
+import type { ActivityRow, AreaRow } from "@knight-os/data/schema"
 import { cn } from "@/lib/utils"
 
 // Which activities the list is for; the rest only appear as dimmed parents.
@@ -65,7 +66,6 @@ type ActivityListProps = {
   // Steps a routine made for itself; their parent's progress already counts them.
   showGenerated: boolean
   areas: AreaRow[]
-  workspaceId: string
   workspaceSlug: string
   timezone: string
 }
@@ -127,7 +127,6 @@ function ActivityRows({
   descendantsOf,
   areaId,
   areasById,
-  workspaceId,
   workspaceSlug,
   by,
   timezone,
@@ -137,13 +136,13 @@ function ActivityRows({
   descendantsOf: (id: string) => ActivityRow[]
   areaId: string | null
   areasById: Map<string, AreaRow>
-  workspaceId: string
   workspaceSlug: string
   by: ListDate
   timezone: string
   nested: boolean
 }) {
-  const setStatus = useSetActivityStatus(workspaceId)
+  const setStatus = useSetActivityStatus(workspaceSlug)
+  const offline = useIsOffline()
 
   return (
     <ul className={cn(nested && "ml-[38px] max-md:ml-[46px]")}>
@@ -174,8 +173,9 @@ function ActivityRows({
                   <button
                     type="button"
                     aria-label={`Change status of ${key}, now ${statusLabels[activity.status]}`}
+                    {...offlineActionProps(offline)}
                     className={cn(
-                      "flex size-7 shrink-0 items-center justify-center rounded-md hover:bg-muted max-md:size-11",
+                      "flex size-7 shrink-0 items-center justify-center rounded-md hover:bg-muted disabled:opacity-60 max-md:size-11",
                       context && "opacity-60"
                     )}
                   >
@@ -239,7 +239,6 @@ function ActivityRows({
                 descendantsOf={descendantsOf}
                 areaId={areaId}
                 areasById={areasById}
-                workspaceId={workspaceId}
                 workspaceSlug={workspaceSlug}
                 by={by}
                 timezone={timezone}
@@ -260,7 +259,6 @@ function ActivityList({
   scope,
   showGenerated,
   areas,
-  workspaceId,
   workspaceSlug,
   timezone,
 }: ActivityListProps) {
@@ -347,7 +345,6 @@ function ActivityList({
                   descendantsOf={descendantsOf}
                   areaId={scope.kind === "area" ? scope.areaId : null}
                   areasById={areasById}
-                  workspaceId={workspaceId}
                   workspaceSlug={workspaceSlug}
                   by={by}
                   timezone={timezone}

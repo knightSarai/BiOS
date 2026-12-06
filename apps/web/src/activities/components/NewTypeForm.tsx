@@ -3,11 +3,14 @@ import { Form } from "@/components/forms/Form"
 import { Button } from "@/components/ui/button"
 import { FieldGroup } from "@/components/ui/field"
 import { useAppForm } from "@/hooks/form"
-import { useCreateActivityType } from "@/local-db/activity-type-mutations"
-import type { ActivityTypeRow } from "@/local-db/db"
+import { useCreateActivityType } from "@/data/activity-type-mutations"
+import type { ActivityTypeRow } from "@knight-os/data/schema"
 import type { TypeColor } from "../activity-types"
 import { colorSchema } from "../areas"
 import { ColorPicker } from "./ColorPicker"
+import { uuidV7 } from "@knight-os/data/domain"
+import { getUserFacingErrorMessage } from "@/lib/errors"
+import { OFFLINE_ACTION_MESSAGE, useIsOffline } from "@/data/connection"
 
 const newTypeSchema = z.object({
   name: z.string().trim().min(1, "Give the type a name."),
@@ -15,17 +18,18 @@ const newTypeSchema = z.object({
 })
 
 function NewTypeForm({
-  workspaceId,
+  workspaceSlug,
   parent,
   onCreated,
   onCancel,
 }: {
-  workspaceId: string
+  workspaceSlug: string
   parent?: { id: string; color: TypeColor; icon: string | null }
   onCreated: (type: ActivityTypeRow) => void
   onCancel: () => void
 }) {
-  const createType = useCreateActivityType(workspaceId)
+  const createType = useCreateActivityType(workspaceSlug)
+  const offline = useIsOffline()
   const form = useAppForm({
     defaultValues: {
       name: "",
@@ -37,18 +41,14 @@ function NewTypeForm({
         try {
           onCreated(
             await createType.mutateAsync({
+              id: uuidV7(),
               ...newTypeSchema.parse(value),
               parentId: parent?.id ?? null,
               icon: parent?.icon ?? null,
             })
           )
         } catch (error) {
-          return {
-            form:
-              error instanceof Error
-                ? error.message
-                : "Couldn't create the type.",
-          }
+          return { form: getUserFacingErrorMessage(error) }
         }
         return null
       },
@@ -88,7 +88,11 @@ function NewTypeForm({
           </Button>
           <form.Subscribe selector={(state) => state.isSubmitting}>
             {(isSubmitting) => (
-              <Button type="submit" disabled={isSubmitting}>
+              <Button
+                type="submit"
+                disabled={isSubmitting || offline}
+                title={offline ? OFFLINE_ACTION_MESSAGE : undefined}
+              >
                 Create type
               </Button>
             )}

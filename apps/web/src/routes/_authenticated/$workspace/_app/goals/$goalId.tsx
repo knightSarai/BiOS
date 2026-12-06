@@ -8,9 +8,9 @@ import { NotFound } from "@/components/common/NotFound"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { goalProgress } from "@/goals/progress"
-import { activityListQuery, areasQuery } from "@/local-db/activity-queries"
-import { goalQuery } from "@/local-db/goal-queries"
-import { entityDocumentsQuery } from "@/local-db/notebook-queries"
+import { activityListQuery, areasQuery } from "@/data/activity-queries"
+import { goalQuery } from "@/data/goal-queries"
+import { entityDocumentsQuery } from "@/data/notebook-queries"
 import { OwnerDocuments } from "@/notebook/components/OwnerDocuments"
 import type { Owner } from "@/notebook/owners"
 import { Page } from "@layout/content/Page"
@@ -33,12 +33,12 @@ export const Route = createFileRoute(
   validateSearch: (search: Record<string, unknown>): GoalSearch =>
     search.tab === "documents" ? { tab: "documents" } : {},
   loader: async ({ context, params }) => {
-    const query = goalQuery(context.workspace.id, params.goalId)
+    const query = goalQuery(context.workspace.slug, params.goalId)
     const [goal] = await Promise.all([
       context.queryClient.ensureQueryData(query),
       context.queryClient.ensureQueryData(areasQuery(context.workspace)),
       context.queryClient.ensureQueryData(
-        activityListQuery(context.workspace.id)
+        activityListQuery(context.workspace.slug)
       ),
     ])
     if (!goal) {
@@ -59,12 +59,14 @@ function GoalPage() {
   const { tab = "activities" } = Route.useSearch()
   const navigate = Route.useNavigate()
   const owner: Owner = { kind: "goal", id: goalId }
-  const { data: goal } = useSuspenseQuery(goalQuery(workspace.id, goalId))
+  const { data: goal } = useSuspenseQuery(goalQuery(workspace.slug, goalId))
   const { data: areas } = useSuspenseQuery(areasQuery(workspace))
   // The whole workspace, so a sub-activity's parent outside the goal still shows.
-  const { data: activities } = useSuspenseQuery(activityListQuery(workspace.id))
+  const { data: activities } = useSuspenseQuery(
+    activityListQuery(workspace.slug)
+  )
   const { data: documents } = useQuery(
-    entityDocumentsQuery(workspace.id, owner)
+    entityDocumentsQuery(workspace.slug, owner)
   )
   const openNewActivity = useSetAtom(openNewActivityAtom)
   if (!goal) return <GoalNotFound />
@@ -84,7 +86,7 @@ function GoalPage() {
     goal,
     progress,
     areas: goalAreas,
-    workspaceId: workspace.id,
+    workspaceSlug: workspace.slug,
     timezone,
   }
 
@@ -93,7 +95,7 @@ function GoalPage() {
       <Page.ScrollArea>
         <div className="mx-auto flex w-full max-w-5xl gap-10 px-4 pt-6 md:px-8 md:pt-10">
           <div className="flex min-w-0 flex-1 flex-col gap-6 pb-16">
-            <GoalHeading goal={goal} workspaceId={workspace.id} />
+            <GoalHeading goal={goal} workspaceSlug={workspace.slug} />
             <div className="lg:hidden">
               <GoalProperties {...properties} layout="rows" />
             </div>
@@ -138,7 +140,6 @@ function GoalPage() {
                       scope={{ kind: "goal", goalId }}
                       showGenerated={false}
                       areas={areas}
-                      workspaceId={workspace.id}
                       workspaceSlug={workspace.slug}
                       timezone={timezone}
                     />
@@ -157,7 +158,6 @@ function GoalPage() {
                   owner={owner}
                   activities={activities}
                   workspace={{
-                    id: workspace.id,
                     slug: workspace.slug,
                     timezone,
                   }}

@@ -6,7 +6,7 @@ import { openNewActivityAtom } from "@/activities/new-activity"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { EmptyState } from "@/components/common/EmptyState"
-import { activityListQuery, areasQuery } from "@/local-db/activity-queries"
+import { activityListQuery, areasQuery } from "@/data/activity-queries"
 import { Page } from "@layout/content/Page"
 import { ActivityList, ActivityListControls } from "./-components/ActivityList"
 
@@ -18,7 +18,7 @@ export const Route = createFileRoute(
     Promise.all([
       context.queryClient.ensureQueryData(areasQuery(context.workspace)),
       context.queryClient.ensureQueryData(
-        activityListQuery(context.workspace.id)
+        activityListQuery(context.workspace.slug)
       ),
     ]),
   component: ActivitiesPage,
@@ -27,7 +27,9 @@ export const Route = createFileRoute(
 function ActivitiesPage() {
   const { workspace } = Route.useRouteContext()
   const { data: areas } = useSuspenseQuery(areasQuery(workspace))
-  const { data: activities } = useSuspenseQuery(activityListQuery(workspace.id))
+  const { data: activities } = useSuspenseQuery(
+    activityListQuery(workspace.slug)
+  )
   const openNewActivity = useSetAtom(openNewActivityAtom)
 
   return (
@@ -75,7 +77,6 @@ function ActivitiesPage() {
                 scope={{ kind: "workspace" }}
                 showGenerated
                 areas={areas}
-                workspaceId={workspace.id}
                 workspaceSlug={workspace.slug}
                 timezone={workspace.settings.timezone}
               />

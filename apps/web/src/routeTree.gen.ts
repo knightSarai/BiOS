@@ -25,6 +25,7 @@ import { Route as AuthenticatedAdminSplatRouteImport } from './routes/_authentic
 import { Route as AuthenticatedAdminUsersRouteRouteImport } from './routes/_authenticated/admin/users/route'
 import { Route as AuthenticatedAdminWorkspacesRouteRouteImport } from './routes/_authenticated/admin/workspaces/route'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth.$'
+import { Route as ApiDataSplatRouteImport } from './routes/api/data.$'
 import { Route as ApiTrpcSplatRouteImport } from './routes/api/trpc.$'
 import { Route as AuthenticatedWorkspaceAppIndexRouteImport } from './routes/_authenticated/$workspace/_app/index'
 import { Route as AuthenticatedWorkspaceAppSplatRouteImport } from './routes/_authenticated/$workspace/_app/$'
@@ -138,6 +139,11 @@ const AuthenticatedAdminWorkspacesRouteRoute =
 const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   id: '/api/auth/$',
   path: '/api/auth/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiDataSplatRoute = ApiDataSplatRouteImport.update({
+  id: '/api/data/$',
+  path: '/api/data/$',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiTrpcSplatRoute = ApiTrpcSplatRouteImport.update({
@@ -334,6 +340,7 @@ export interface FileRoutesByFullPath {
   '/admin/workspaces': typeof AuthenticatedAdminWorkspacesRouteRouteWithChildren
   '/admin/$': typeof AuthenticatedAdminSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/data/$': typeof ApiDataSplatRoute
   '/api/trpc/$': typeof ApiTrpcSplatRoute
   '/admin/': typeof AuthenticatedAdminIndexRoute
   '/$workspace/activities': typeof AuthenticatedWorkspaceAppActivitiesRouteRouteWithChildren
@@ -376,6 +383,7 @@ export interface FileRoutesByTo {
   '/api/health': typeof ApiHealthRoute
   '/admin/$': typeof AuthenticatedAdminSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/data/$': typeof ApiDataSplatRoute
   '/api/trpc/$': typeof ApiTrpcSplatRoute
   '/admin': typeof AuthenticatedAdminIndexRoute
   '/$workspace/$': typeof AuthenticatedWorkspaceAppSplatRoute
@@ -418,6 +426,7 @@ export interface FileRoutesById {
   '/_authenticated/admin/workspaces': typeof AuthenticatedAdminWorkspacesRouteRouteWithChildren
   '/_authenticated/admin/$': typeof AuthenticatedAdminSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/data/$': typeof ApiDataSplatRoute
   '/api/trpc/$': typeof ApiTrpcSplatRoute
   '/_authenticated/admin/': typeof AuthenticatedAdminIndexRoute
   '/_authenticated/$workspace/_app/activities': typeof AuthenticatedWorkspaceAppActivitiesRouteRouteWithChildren
@@ -466,6 +475,7 @@ export interface FileRouteTypes {
     | '/admin/workspaces'
     | '/admin/$'
     | '/api/auth/$'
+    | '/api/data/$'
     | '/api/trpc/$'
     | '/admin/'
     | '/$workspace/activities'
@@ -508,6 +518,7 @@ export interface FileRouteTypes {
     | '/api/health'
     | '/admin/$'
     | '/api/auth/$'
+    | '/api/data/$'
     | '/api/trpc/$'
     | '/admin'
     | '/$workspace/$'
@@ -549,6 +560,7 @@ export interface FileRouteTypes {
     | '/_authenticated/admin/workspaces'
     | '/_authenticated/admin/$'
     | '/api/auth/$'
+    | '/api/data/$'
     | '/api/trpc/$'
     | '/_authenticated/admin/'
     | '/_authenticated/$workspace/_app/activities'
@@ -590,6 +602,7 @@ export interface RootRouteChildren {
   SignInRoute: typeof SignInRoute
   ApiHealthRoute: typeof ApiHealthRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
+  ApiDataSplatRoute: typeof ApiDataSplatRoute
   ApiTrpcSplatRoute: typeof ApiTrpcSplatRoute
 }
 
@@ -705,6 +718,13 @@ declare module '@tanstack/react-router' {
       path: '/api/auth/$'
       fullPath: '/api/auth/$'
       preLoaderRoute: typeof ApiAuthSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/data/$': {
+      id: '/api/data/$'
+      path: '/api/data/$'
+      fullPath: '/api/data/$'
+      preLoaderRoute: typeof ApiDataSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/trpc/$': {
@@ -1186,6 +1206,7 @@ const rootRouteChildren: RootRouteChildren = {
   SignInRoute: SignInRoute,
   ApiHealthRoute: ApiHealthRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
+  ApiDataSplatRoute: ApiDataSplatRoute,
   ApiTrpcSplatRoute: ApiTrpcSplatRoute,
 }
 export const routeTree = rootRouteImport

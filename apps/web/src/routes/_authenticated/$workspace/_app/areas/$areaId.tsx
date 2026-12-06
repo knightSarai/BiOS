@@ -7,8 +7,8 @@ import { EmptyState } from "@/components/common/EmptyState"
 import { NotFound } from "@/components/common/NotFound"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { activityListQuery, areasQuery } from "@/local-db/activity-queries"
-import { entityDocumentsQuery } from "@/local-db/notebook-queries"
+import { activityListQuery, areasQuery } from "@/data/activity-queries"
+import { entityDocumentsQuery } from "@/data/notebook-queries"
 import { OwnerDocuments } from "@/notebook/components/OwnerDocuments"
 import { Page } from "@layout/content/Page"
 import {
@@ -30,7 +30,7 @@ export const Route = createFileRoute(
     const [areas] = await Promise.all([
       context.queryClient.ensureQueryData(areasQuery(context.workspace)),
       context.queryClient.ensureQueryData(
-        activityListQuery(context.workspace.id)
+        activityListQuery(context.workspace.slug)
       ),
     ])
     if (!areas.some((area) => area.id === params.areaId)) throw notFound()
@@ -49,9 +49,11 @@ function AreaPage() {
   const navigate = Route.useNavigate()
   const { data: areas } = useSuspenseQuery(areasQuery(workspace))
   // The whole workspace, so a sub-activity filed in another area still counts.
-  const { data: activities } = useSuspenseQuery(activityListQuery(workspace.id))
+  const { data: activities } = useSuspenseQuery(
+    activityListQuery(workspace.slug)
+  )
   const { data: documents } = useQuery(
-    entityDocumentsQuery(workspace.id, { kind: "area", id: areaId })
+    entityDocumentsQuery(workspace.slug, { kind: "area", id: areaId })
   )
   const openNewActivity = useSetAtom(openNewActivityAtom)
   const area = areas.find((candidate) => candidate.id === areaId)
@@ -107,7 +109,6 @@ function AreaPage() {
                       scope={{ kind: "area", areaId }}
                       showGenerated={false}
                       areas={areas}
-                      workspaceId={workspace.id}
                       workspaceSlug={workspace.slug}
                       timezone={timezone}
                     />
@@ -119,7 +120,6 @@ function AreaPage() {
                   owner={{ kind: "area", id: areaId }}
                   activities={activities}
                   workspace={{
-                    id: workspace.id,
                     slug: workspace.slug,
                     timezone,
                   }}

@@ -1,4 +1,4 @@
-import type { GoalRow } from "@/local-db/db"
+import type { GoalRow } from "@knight-os/data/schema"
 import { GOAL_STATUSES } from "./status"
 
 type OrderedGoal = Pick<GoalRow, "status" | "targetMonth" | "title">

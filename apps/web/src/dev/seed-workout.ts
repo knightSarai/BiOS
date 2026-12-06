@@ -2,8 +2,7 @@ import {
   prosemirrorToYXmlFragment,
   yXmlFragmentToProseMirrorRootNode,
 } from "y-prosemirror"
-import type * as Y from "yjs"
-import { DexieYProvider } from "y-dexie"
+import * as Y from "yjs"
 import {
   restoreDrawing,
   type DrawingColor,
@@ -12,25 +11,29 @@ import {
 import {
   addSeconds,
   now,
-  toLocalDate,
   parseUtc,
   startOfDayUtc,
-  type UtcDatetime,
-} from "@knight-os/server/core"
+  toLocalDate,
+} from "@knight-os/core"
+import { base64ToBytes, bytesToBase64 } from "@knight-os/data/content"
+import { uuidV7 } from "@knight-os/data/domain"
+import type { ContentOwner } from "@knight-os/data/schema"
+import {
+  DOCUMENT_FRAGMENT,
+  SCHEMA_VERSION,
+  stampSchemaVersion,
+} from "@knight-os/editor-core"
 import type { ActivityStatus } from "@/activities/status"
 import type { TimerConfig } from "@/activities/timer"
-import { DOCUMENT_FRAGMENT } from "@/editor/document-content"
+import { invalidateDerived } from "@/data/content"
+import { dataKeys } from "@/data/keys"
+import type { DataInputs, NewActivity } from "@/data/types"
+import { pullActiveContent } from "@/editor/active-providers"
 import { schema } from "@/editor/schema"
-import { ActivitiesRepository, type NewActivity } from "@/local-db/activities"
-import { ActivityTypesRepository } from "@/local-db/activity-types"
-import { AreasRepository } from "@/local-db/areas"
-import { getLocalDb, type TimeEntryRow } from "@/local-db/db"
-import { GoalsRepository } from "@/local-db/goals"
-import type { DailyNoteFormat } from "@/journal/daily-note"
-import { notebookContext } from "@/local-db/notebook-queries"
+import { getAppRouter } from "@/lib/app-router"
 import { iconValue } from "@/notebook/stored-icon"
-import { contentWritesSettled } from "@/local-db/y-content"
-import { createDocumentFor, ensureDailyNote } from "@/notebook/use-cases"
+import { dataClient } from "@/trpc/data-client"
+
 
 // Dev only: run from the browser console to see a realistic training block.
 // await (await import("/src/dev/seed-workout.ts")).seedWorkout()
@@ -328,42 +331,74 @@ const roadmap = () => {
   return s.shapes
 }
 
-const writeBody = async (
-  table: "activities" | "documents",
-  content: Y.Doc,
-  title: string,
-  blocks: Block[]
+type OpenWorkspace = {
+  slug: string
+  settings: { timezone: string } & DataInputs["notebook"]["ensureDailyNote"]["format"]
+}
+
+// Loads the stored body, lets `edit` change it, and appends only what changed, so a
+// rewrite merges with the server copy instead of duplicating it.
+const editBody = async (
+  workspace: string,
+  owner: ContentOwner,
+  edit: (ydoc: Y.Doc) => void
 ) => {
-  const drawings = blocks.flatMap((block) => {
+  const ydoc = new Y.Doc()
+  try {
+    const loaded = await dataClient.content.load.query({ workspace, owner })
+    if (!loaded.unchanged) Y.applyUpdateV2(ydoc, base64ToBytes(loaded.update))
+    const before = Y.encodeStateVector(ydoc)
+    ydoc.transact(() => {
+      edit(ydoc)
+      stampSchemaVersion(ydoc, SCHEMA_VERSION)
+    })
+    await dataClient.content.append.mutate({
+      workspace,
+      id: uuidV7(),
+      owner,
+      update: bytesToBase64(Y.encodeStateAsUpdateV2(ydoc, before)),
+    })
+  } finally {
+    ydoc.destroy()
+  }
+}
+
+const drawingsOf = (blocks: Block[]) =>
+  blocks.flatMap((block) => {
     const attrs = block.attrs as
       { drawingId?: string; snapshot?: string } | undefined
     return block.type === "drawing" && attrs?.drawingId && attrs.snapshot
       ? [{ drawingId: attrs.drawingId, snapshot: attrs.snapshot }]
       : []
   })
-  const doc = schema.nodeFromJSON({
-    type: "doc",
-    content: [
-      { type: "title", content: [text(title)] },
-      ...blocks.map((block) =>
-        block.type === "drawing"
-          ? { ...block, attrs: { ...(block.attrs as object), snapshot: null } }
-          : block
-      ),
-    ],
-  })
-  const provider = DexieYProvider.load(content)
-  try {
-    await provider.whenLoaded
-    for (const { drawingId, snapshot } of drawings) {
-      restoreDrawing(content, drawingId, snapshot)
+
+// The shapes live in the drawing's own map, so the block keeps only its id.
+const withoutSnapshots = (blocks: Block[]) =>
+  blocks.map((block) =>
+    block.type === "drawing"
+      ? { ...block, attrs: { ...(block.attrs as object), snapshot: null } }
+      : block
+  )
+
+const writeBody = (
+  workspace: string,
+  owner: ContentOwner,
+  title: string,
+  blocks: Block[]
+) =>
+  editBody(workspace, owner, (ydoc) => {
+    for (const { drawingId, snapshot } of drawingsOf(blocks)) {
+      restoreDrawing(ydoc, drawingId, snapshot)
     }
-    prosemirrorToYXmlFragment(doc, content.getXmlFragment(DOCUMENT_FRAGMENT))
-    await contentWritesSettled(getLocalDb(), table)
-  } finally {
-    DexieYProvider.release(content)
-  }
-}
+    const doc = schema.nodeFromJSON({
+      type: "doc",
+      content: [
+        { type: "title", content: [text(title)] },
+        ...withoutSnapshots(blocks),
+      ],
+    })
+    prosemirrorToYXmlFragment(doc, ydoc.getXmlFragment(DOCUMENT_FRAGMENT))
+  })
 
 type Session = {
   title: string
@@ -719,42 +754,43 @@ xychart-beta
   ),
 ]
 
-type OpenWorkspace = {
-  id: string
-  settings: { timezone: string } & DailyNoteFormat
-}
-
 // The workspace open in this tab, read from the router so the seed lands where you're looking.
-const openWorkspace = () => {
-  const router = (
-    globalThis as {
-      __TSR_ROUTER__?: {
-        state: { matches: { context?: { workspace?: OpenWorkspace } }[] }
-      }
-    }
-  ).__TSR_ROUTER__
-  const workspace = router?.state.matches
-    .map((match) => match.context?.workspace)
+const openWorkspace = (): OpenWorkspace => {
+  const workspace = getAppRouter()
+    ?.state.matches.map(
+      (match) => (match.context as { workspace?: OpenWorkspace }).workspace
+    )
     .find((candidate) => candidate !== undefined)
   if (!workspace)
     throw new Error("Open a workspace page first, then run the seed.")
   return workspace
 }
 
+// Seeded rows arrive outside the app's mutations, so cached lists and open editors refetch.
+const refresh = async (workspace: string, owners: ContentOwner[]) => {
+  const queryClient = getAppRouter()?.options.context.queryClient
+  if (queryClient) {
+    await queryClient.invalidateQueries({
+      queryKey: dataKeys.workspace(workspace),
+    })
+    await Promise.all(
+      owners.map((owner) => invalidateDerived(queryClient, workspace, owner))
+    )
+  }
+  await Promise.all(owners.map((owner) => pullActiveContent(owner)))
+}
+
 const seedWorkout = async () => {
-  const db = getLocalDb()
   const open = openWorkspace()
-  const workspace = open.id
+  const workspace = open.slug
   const timezone = open.settings.timezone
-  const ctx = { workspaceId: workspace }
-  const areas = new AreasRepository(db, ctx)
-  const types = new ActivityTypesRepository(db, ctx)
-  const activities = new ActivitiesRepository(db, ctx)
-  const goals = new GoalsRepository(db, ctx)
 
   const area =
-    (await db.areas.where("workspaceId").equals(workspace).first()) ??
-    (await areas.ensureDefault("Training"))
+    (await dataClient.areas.list.query({ workspace }))[0] ??
+    (await dataClient.areas.ensureDefault.mutate({
+      workspace,
+      workspaceName: "Training",
+    }))
 
   type MadeType = {
     id: string
@@ -776,18 +812,41 @@ const seedWorkout = async () => {
     }[],
     parent?: MadeType
   ): Promise<MadeType> => {
-    const type = await types.create({ name, color, parentId: parent?.id })
-    await types.update(type.id, { timer, icon })
+    const type = await dataClient.activityTypes.create.mutate({
+      workspace,
+      name,
+      color,
+      parentId: parent?.id,
+      icon,
+    })
+    await dataClient.activityTypes.update.mutate({
+      workspace,
+      id: type.id,
+      timer,
+    })
     const ids: Record<string, string> = { ...parent?.ids }
     const options: Record<string, Record<string, string>> = {
       ...parent?.options,
     }
     for (const field of fields) {
-      const existing = (await types.library()).find(
-        (candidate) => candidate.name === field.name
-      )
-      if (existing) await types.linkField(type.id, existing.id)
-      const row = existing ?? (await types.addField(type.id, field))
+      const existing = (
+        await dataClient.activityFields.list.query({ workspace })
+      ).find((candidate) => candidate.name === field.name)
+      if (existing)
+        await dataClient.activityFields.linkToType.mutate({
+          workspace,
+          typeId: type.id,
+          fieldId: existing.id,
+        })
+      const row =
+        existing ??
+        (await dataClient.activityFields.addToType.mutate({
+          workspace,
+          typeId: type.id,
+          name: field.name,
+          kind: field.kind,
+          options: field.options?.map((label) => ({ label })),
+        }))
       ids[field.key] = row.id
       options[field.key] = Object.fromEntries(
         row.options.map((option) => [option.label, option.id])
@@ -873,16 +932,29 @@ const seedWorkout = async () => {
     ),
   }
 
-  const goalId = await goals.create("Fight-ready comeback")
-  await goals.setStatus(goalId, "active")
-  await goals.setDescription(goalId, GOAL_DESCRIPTION)
-  const planId = await createDocumentFor(notebookContext(workspace), {
-    kind: "goal",
-    id: goalId,
+
+  const goal = await dataClient.goals.create.mutate({
+    workspace,
+    title: "Fight-ready comeback",
   })
-  await db.documents.update(planId, { title: GOAL_PLAN_TITLE })
-  const plan = await db.documents.get(planId)
-  if (plan) await writeBody("documents", plan.content, plan.title, goalBody)
+  await dataClient.goals.setStatus.mutate({
+    workspace,
+    id: goal.id,
+    status: "active",
+  })
+  await dataClient.goals.setDescription.mutate({
+    workspace,
+    id: goal.id,
+    description: GOAL_DESCRIPTION,
+  })
+  const plan = await dataClient.notebook.createDocumentFor.mutate({
+    workspace,
+    owner: { kind: "goal", id: goal.id },
+    documentId: uuidV7(),
+  })
+  const planOwner: ContentOwner = { kind: "document", id: plan.id }
+  await writeBody(workspace, planOwner, GOAL_PLAN_TITLE, goalBody)
+  const written: ContentOwner[] = [planOwner]
 
   const at = (day: string, time = "12:00") => {
     const [hours = 0, minutes = 0] = time.split(":").map(Number)
@@ -892,6 +964,8 @@ const seedWorkout = async () => {
     )
   }
 
+
+  // Creation and completion times are the server's own; logged time backdates completion.
   const insert = async (session: Session, parentId: string | null) => {
     const type = typeIds[session.type]
     const fields = Object.fromEntries(
@@ -901,12 +975,12 @@ const seedWorkout = async () => {
           ? type.options[key][value]
           : value,
       ])
-    )
-    const id = crypto.randomUUID()
+    ) as NewActivity["fields"]
+    const id = uuidV7()
     const activity: NewActivity = {
       id,
       areaId: area.id,
-      goalId: parentId === null ? goalId : null,
+      goalId: parentId === null ? goal.id : null,
       parentId,
       typeId: type.id,
       fields,
@@ -915,38 +989,32 @@ const seedWorkout = async () => {
       status: session.status,
       origin: null,
     }
-    await activities.createMany([activity])
-    const stamp: UtcDatetime = at(session.day, session.start)
-    const finished =
-      session.seconds === undefined ? stamp : addSeconds(stamp, session.seconds)
-    await db.activities.update(id, {
-      createdAt: session.status === "done" ? stamp : at("2026-11-07", "20:00"),
-      updatedAt:
-        session.status === "done" ? finished : at("2026-11-07", "20:00"),
-      completedAt: session.status === "done" ? finished : null,
+    const stamp = at(session.day, session.start)
+    await dataClient.activities.createMany.mutate({
+      workspace,
+      activities: [activity],
+      logged:
+        session.seconds === undefined
+          ? undefined
+          : [
+              {
+                activityId: id,
+                startedAt: stamp,
+                endedAt: addSeconds(stamp, session.seconds),
+              },
+            ],
     })
-    if (session.seconds !== undefined) {
-      const entry: TimeEntryRow = {
-        id: crypto.randomUUID(),
-        workspaceId: workspace,
-        activityId: id,
-        startedAt: stamp,
-        endedAt: finished,
-        source: "timer",
-        recording: "recorded",
-      }
-      await db.timeEntries.add(entry)
-    }
     if (session.body) {
-      const row = await db.activities.get(id)
-      if (row)
-        await writeBody("activities", row.content, session.title, session.body)
+      const owner: ContentOwner = { kind: "activity", id }
+      await writeBody(workspace, owner, session.title, session.body)
+      written.push(owner)
     }
     for (const child of session.children ?? []) await insert(child, id)
   }
 
   for (const session of sessions) await insert(session, null)
-  return { workspaceId: workspace, goalId, sessions: sessions.length }
+  await refresh(workspace, written)
+  return { workspace, goalId: goal.id, sessions: sessions.length }
 }
 
 const gamePlan = () => {
@@ -1054,90 +1122,70 @@ xychart-beta
 
 // Appends a sparring-day plan to today's daily note, keeping what is already there.
 const decorateToday = async () => {
-  const db = getLocalDb()
   const open = openWorkspace()
+  const workspace = open.slug
   const today = toLocalDate(now(), open.settings.timezone)
-  const documentId = await ensureDailyNote(
-    notebookContext(open.id),
-    today,
-    open.settings
-  )
-  const row = await db.documents.get(documentId)
-  if (!row) throw new Error("Today's note couldn't be created.")
-  const provider = DexieYProvider.load(row.content)
-  try {
-    await provider.whenLoaded
-    const fragment = row.content.getXmlFragment(DOCUMENT_FRAGMENT)
+  const note = await dataClient.notebook.ensureDailyNote.mutate({
+    workspace,
+    date: today,
+    format: {
+      dateOrder: open.settings.dateOrder,
+      dateSeparator: open.settings.dateSeparator,
+    },
+    documentId: uuidV7(),
+  })
+  const owner: ContentOwner = { kind: "document", id: note.id }
+  await editBody(workspace, owner, (ydoc) => {
+    const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
     const existing = yXmlFragmentToProseMirrorRootNode(
       fragment,
       schema
-    ).toJSON() as {
-      content?: Block[]
-    }
+    ).toJSON() as { content?: Block[] }
     const kept = (existing.content ?? []).filter(
       (block, index) =>
         index === 0 || !(block.type === "paragraph" && !block.content)
     )
-    for (const block of todayBlocks) {
-      const attrs = block.attrs as
-        { drawingId?: string; snapshot?: string } | undefined
-      if (block.type === "drawing" && attrs?.drawingId && attrs.snapshot) {
-        restoreDrawing(row.content, attrs.drawingId, attrs.snapshot)
-      }
+    for (const { drawingId, snapshot } of drawingsOf(todayBlocks)) {
+      restoreDrawing(ydoc, drawingId, snapshot)
     }
     const doc = schema.nodeFromJSON({
       type: "doc",
-      content: [
-        ...kept,
-        ...todayBlocks.map((block) =>
-          block.type === "drawing"
-            ? {
-                ...block,
-                attrs: { ...(block.attrs as object), snapshot: null },
-              }
-            : block
-        ),
-      ],
+      content: [...kept, ...withoutSnapshots(todayBlocks)],
     })
     prosemirrorToYXmlFragment(doc, fragment)
-    await contentWritesSettled(db, "documents")
-  } finally {
-    DexieYProvider.release(row.content)
-  }
-  return { documentId, date: today }
+  })
+  await refresh(workspace, [owner])
+  return { documentId: note.id, date: today }
 }
 
 // Rewrites the seeded bodies in the open workspace, for data seeded before a body changed.
 const redrawWorkout = async () => {
-  const db = getLocalDb()
-  const workspaceId = openWorkspace().id
-  let updated = 0
+  const workspace = openWorkspace().slug
+  const written: ContentOwner[] = []
+  const activities = await dataClient.activities.list.query({ workspace })
   for (const session of sessions) {
     if (!session.body) continue
-    const row = await db.activities
-      .where("workspaceId")
-      .equals(workspaceId)
-      .filter(
-        (activity) =>
-          activity.parentId === null &&
-          activity.title === session.title &&
-          activity.dueDate === session.day
-      )
-      .first()
+    const row = activities.find(
+      (activity) =>
+        activity.parentId === null &&
+        activity.title === session.title &&
+        activity.dueDate === session.day
+    )
     if (!row) continue
-    await writeBody("activities", row.content, session.title, session.body)
-    updated += 1
+    const owner: ContentOwner = { kind: "activity", id: row.id }
+    await writeBody(workspace, owner, session.title, session.body)
+    written.push(owner)
   }
-  const plan = await db.documents
-    .where("workspaceId")
-    .equals(workspaceId)
-    .filter((row) => row.title === GOAL_PLAN_TITLE)
-    .first()
+  const plan = (await dataClient.documents.list.query({ workspace })).find(
+    (row) => row.title === GOAL_PLAN_TITLE
+  )
   if (plan) {
-    await writeBody("documents", plan.content, plan.title, goalBody)
-    updated += 1
+    const owner: ContentOwner = { kind: "document", id: plan.id }
+    await writeBody(workspace, owner, plan.title, goalBody)
+    written.push(owner)
   }
-  return { updated }
+  await refresh(workspace, written)
+  return { updated: written.length }
 }
 
 export { decorateToday, redrawWorkout, seedWorkout }

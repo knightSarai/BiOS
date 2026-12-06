@@ -3,7 +3,7 @@ import {
   formatDayLabel,
   toLocalDate,
   type UtcDatetime,
-} from "@knight-os/server/core"
+} from "@knight-os/core"
 import { isOpenStatus, type ActivityStatus } from "./status"
 
 const LIST_DATES = ["due", "created", "updated"] as const

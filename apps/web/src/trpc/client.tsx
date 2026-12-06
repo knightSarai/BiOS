@@ -1,3 +1,4 @@
+import type { DataRouter } from "@knight-os/data/router"
 import type { AppRouter } from "@knight-os/server/trpc"
 import {
   MutationCache,
@@ -7,8 +8,6 @@ import {
 } from "@tanstack/react-query"
 import { createTRPCClient, httpBatchStreamLink } from "@trpc/client"
 import { createTRPCOptionsProxy } from "@trpc/tanstack-react-query"
-import { createServerFn } from "@tanstack/react-start"
-import { getRequestHeaders } from "@tanstack/react-start/server"
 import superjson from "superjson"
 import { toast } from "sonner"
 import {
@@ -17,7 +16,12 @@ import {
   isUnauthorizedError,
 } from "@/lib/errors"
 import { getAppRouter } from "@/lib/app-router"
+import { isNetworkError, OFFLINE_ACTION_MESSAGE } from "@/data/connection"
+import { dataClient } from "./data-client"
 import { TRPCProvider } from "./react"
+import { forwardRequestHeaders, getBaseUrl } from "./transport"
+
+const OFFLINE_TOAST_ID = "offline-write"
 
 const redirectToSignIn = (error: unknown) => {
   if (!isUnauthorizedError(error)) return false
@@ -25,32 +29,31 @@ const redirectToSignIn = (error: unknown) => {
   return true
 }
 
-function getBaseUrl() {
-  if (typeof window !== "undefined") return ""
-  const port = process.env.PORT ?? process.env.VITE_DEV_SERVER_PORT ?? "3000"
-  return `http://localhost:${port}`
-}
-
-const getHeaders = createServerFn({ method: "GET" }).handler(async () =>
-  Object.fromEntries(getRequestHeaders())
-)
-
 function makeQueryClient() {
   return new QueryClient({
     queryCache: new QueryCache({
       onError: (error, query) => {
         if (typeof window === "undefined") return
         if (redirectToSignIn(error)) return
+        // Offline shows once in the connection state; a refetch that can't reach the server
+        // keeps showing what's cached.
+        if (isNetworkError(error)) return
         if (query.state.data !== undefined) {
           toast.error(getUserFacingErrorMessage(error))
         }
       },
     }),
     mutationCache: new MutationCache({
-      onError: (error) => {
+      onError: (error, _variables, _context, mutation) => {
         if (typeof window === "undefined") return
+        if (isNetworkError(error)) {
+          // One toast however many writes failed together, even where the caller shows its own error.
+          toast.error(OFFLINE_ACTION_MESSAGE, { id: OFFLINE_TOAST_ID })
+          return
+        }
         if (!isTRPCClientError(error)) return
         if (redirectToSignIn(error)) return
+        if (mutation.options.meta?.suppressErrorToast) return
         toast.error(getUserFacingErrorMessage(error))
       },
     }),
@@ -77,10 +80,7 @@ export const trpcClient = createTRPCClient<AppRouter>({
     httpBatchStreamLink({
       transformer: superjson,
       url: `${getBaseUrl()}/api/trpc`,
-      async headers() {
-        if (typeof window !== "undefined") return {}
-        return await getHeaders()
-      },
+      headers: forwardRequestHeaders,
     }),
   ],
 })
@@ -90,10 +90,16 @@ const trpcOptions = createTRPCOptionsProxy<AppRouter>({
   queryClient: getQueryClient(),
 })
 
+const dataOptions = createTRPCOptionsProxy<DataRouter>({
+  client: dataClient,
+  queryClient: getQueryClient(),
+})
+
 export function getContext() {
   return {
     queryClient: getQueryClient(),
     trpc: trpcOptions,
+    data: dataOptions,
   }
 }
 

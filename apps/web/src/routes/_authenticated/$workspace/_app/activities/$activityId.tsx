@@ -8,18 +8,13 @@ import {
 import { useActivityBridge } from "@/activities/use-activity-bridge"
 import { NotFound } from "@/components/common/NotFound"
 import { DocumentEditor } from "@/editor/components/DocumentEditor"
-import {
-  useSaveActivityContent,
-  useSyncActivityTitle,
-} from "@/local-db/activity-mutations"
 import { activityKey } from "@/activities/areas"
 import {
-  activitiesRepository,
   activityFieldLibraryQuery,
   activityQuery,
   activityTypesQuery,
   areasQuery,
-} from "@/local-db/activity-queries"
+} from "@/data/activity-queries"
 import { EntityDocumentsPanel } from "@/notebook/components/EntityDocuments"
 import { useMentionBridge } from "@/notebook/components/use-mention-bridge"
 import { Page } from "@layout/content/Page"
@@ -41,24 +36,21 @@ export const Route = createFileRoute(
 )({
   staticData: { crumb: { label: "Activity", Title: ActivityCrumb } },
   loader: async ({ context, params }) => {
-    const query = activityQuery(context.workspace.id, params.activityId)
+    const query = activityQuery(context.workspace.slug, params.activityId)
     const [found] = await Promise.all([
       context.queryClient.ensureQueryData(query),
       context.queryClient.ensureQueryData(areasQuery(context.workspace)),
       context.queryClient.ensureQueryData(
-        activityFieldLibraryQuery(context.workspace.id)
+        activityFieldLibraryQuery(context.workspace.slug)
       ),
       context.queryClient.ensureQueryData(
-        activityTypesQuery(context.workspace.id)
+        activityTypesQuery(context.workspace.slug)
       ),
     ])
     if (!found) {
       context.queryClient.removeQueries({ queryKey: query.queryKey })
       throw notFound()
     }
-    await activitiesRepository(context.workspace.id).ensureContent(
-      params.activityId
-    )
   },
   component: ActivityPage,
   notFoundComponent: ActivityNotFound,
@@ -70,12 +62,9 @@ function ActivityPage() {
   const router = useRouter()
   const hash = useLocation({ select: (location) => location.hash })
   const { data: found } = useSuspenseQuery(
-    activityQuery(workspace.id, activityId)
+    activityQuery(workspace.slug, activityId)
   )
-  const saveContent = useSaveActivityContent(workspace.id, activityId)
-  const syncTitle = useSyncActivityTitle(workspace.id, activityId)
   const mentions = useMentionBridge({
-    id: workspace.id,
     slug: workspace.slug,
     timezone: workspace.settings.timezone,
   })
@@ -87,13 +76,11 @@ function ActivityPage() {
   const { activity, area } = found
   const key = activityKey(area?.key ?? "?", activity.number)
   const propertiesWorkspace = {
-    id: workspace.id,
     name: workspace.name,
     slug: workspace.slug,
     timezone: workspace.settings.timezone,
   }
   const documentsWorkspace = {
-    id: workspace.id,
     name: workspace.name,
     slug: workspace.slug,
     timezone: workspace.settings.timezone,
@@ -122,15 +109,14 @@ function ActivityPage() {
             <DocumentEditor
               height="fit"
               key={activityId}
-              ydoc={activity.content}
+              workspace={workspace.slug}
+              owner={{ kind: "activity", id: activityId }}
               focusBlockId={
                 hash.startsWith(BLOCK_HASH_PREFIX)
                   ? hash.slice(BLOCK_HASH_PREFIX.length)
                   : undefined
               }
               blockLink={blockLink}
-              onContentChange={saveContent.mutate}
-              onLoaded={syncTitle.mutate}
               activities={activities}
               mentions={mentions}
               titleAccessory={
@@ -185,7 +171,7 @@ function ActivityPage() {
           </PropertiesAside>
         </div>
       </Page.ScrollArea>
-      <ParentDialog workspaceId={workspace.id} />
+      <ParentDialog workspaceSlug={workspace.slug} />
     </Page.Layout>
   )
 }

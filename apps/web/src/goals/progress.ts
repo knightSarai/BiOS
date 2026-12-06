@@ -1,5 +1,5 @@
 import { isOpenStatus } from "@/activities/status"
-import type { ActivityRow } from "@/local-db/db"
+import type { ActivityRow } from "@knight-os/data/schema"
 
 type GoalActivity = Pick<
   ActivityRow,

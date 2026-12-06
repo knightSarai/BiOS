@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import type { FolderRole } from "@/local-db/db"
+import { type FolderRole } from "@knight-os/data/domain"
 import type { OwnerKey } from "./owners"
 import {
   buildTree,

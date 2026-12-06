@@ -5,7 +5,7 @@ import { fieldKindLabels } from "@/activities/fields"
 import {
   activityFieldsQuery,
   activityTypesQuery,
-} from "@/local-db/activity-queries"
+} from "@/data/activity-queries"
 import {
   SettingsCard,
   SettingsPage,
@@ -19,10 +19,10 @@ export const Route = createFileRoute(
   loader: ({ context }) =>
     Promise.all([
       context.queryClient.ensureQueryData(
-        activityFieldsQuery(context.workspace.id)
+        activityFieldsQuery(context.workspace.slug)
       ),
       context.queryClient.ensureQueryData(
-        activityTypesQuery(context.workspace.id)
+        activityTypesQuery(context.workspace.slug)
       ),
     ]),
   component: FieldsPage,
@@ -30,8 +30,8 @@ export const Route = createFileRoute(
 
 function FieldsPage() {
   const { workspace } = Route.useRouteContext()
-  const { data: fields } = useSuspenseQuery(activityFieldsQuery(workspace.id))
-  const { data: types } = useSuspenseQuery(activityTypesQuery(workspace.id))
+  const { data: fields } = useSuspenseQuery(activityFieldsQuery(workspace.slug))
+  const { data: types } = useSuspenseQuery(activityTypesQuery(workspace.slug))
   const typeNames = new Map(types.map((type) => [type.id, type.name]))
 
   return (

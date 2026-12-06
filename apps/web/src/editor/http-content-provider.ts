@@ -1,0 +1,500 @@
+import { base64ToBytes, bytesToBase64 } from "@knight-os/data/content"
+import { uuidV7 } from "@knight-os/data/domain"
+import type { DataRouter } from "@knight-os/data/router"
+import type { ContentOwner } from "@knight-os/data/schema"
+import {
+  docSchemaVersion,
+  isNewerSchemaVersion,
+  SCHEMA_VERSION,
+  stampSchemaVersion,
+} from "@knight-os/editor-core"
+import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server"
+import * as Y from "yjs"
+import {
+  isNetworkError,
+  isOffline,
+  markOffline,
+  markOnline,
+  onReconnect,
+} from "@/data/connection"
+import { connectionTrackingFetch, dataClient } from "@/trpc/data-client"
+import { getBaseUrl } from "@/trpc/transport"
+
+type ContentInputs = inferRouterInputs<DataRouter>["content"]
+type ContentOutputs = inferRouterOutputs<DataRouter>["content"]
+
+export type LoadContentResult = ContentOutputs["load"]
+export type DiffContentResult = ContentOutputs["diff"]
+export type AppendContentResult = ContentOutputs["append"]
+export type AppendContentInput = ContentInputs["append"]
+
+export type ContentTransport = {
+  load: (input: ContentInputs["load"]) => Promise<LoadContentResult>
+  diff: (input: ContentInputs["diff"]) => Promise<DiffContentResult>
+  append: (input: AppendContentInput) => Promise<AppendContentResult>
+  appendKeepalive: (input: AppendContentInput) => Promise<AppendContentResult | null>
+}
+
+// Browsers refuse a keepalive request once the in-flight keepalive bodies pass 64 KiB.
+export const KEEPALIVE_BODY_LIMIT = 60 * 1024
+
+export const REMOTE_ORIGIN = Symbol("http-content-provider/remote")
+export const STAMP_ORIGIN = Symbol("http-content-provider/stamp")
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null
+
+const isAppendResult = (value: unknown): value is AppendContentResult =>
+  isRecord(value) &&
+  typeof value.head === "string" &&
+  typeof value.inserted === "boolean" &&
+  typeof value.derivedChanged === "boolean" &&
+  "derived" in value
+
+const appendResultOf = (body: unknown) => {
+  if (!isRecord(body) || !isRecord(body.result)) return null
+  const data = body.result.data
+  return isAppendResult(data) ? data : null
+}
+
+export const createDataClientTransport = (
+  client = dataClient,
+  baseUrl = getBaseUrl(),
+  fetchImpl: typeof fetch = connectionTrackingFetch
+): ContentTransport => ({
+  load: (input) => client.content.load.query(input),
+  diff: (input) => client.content.diff.query(input),
+  append: (input) => client.content.append.mutate(input),
+  // A plain, unbatched tRPC POST: the body is the raw input and the reply is
+  // `{ result: { data } }`, so it can ride a keepalive request past page unload.
+  appendKeepalive: async (input) => {
+    const body = JSON.stringify(input)
+    const response = await fetchImpl(`${baseUrl}/api/data/content.append`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "same-origin",
+      body,
+      keepalive: new TextEncoder().encode(body).byteLength <= KEEPALIVE_BODY_LIMIT,
+    })
+    try {
+      return appendResultOf(await response.json())
+    } catch {
+      return null
+    }
+  },
+})
+
+type Batch = { id: string; update: Uint8Array }
+
+type Timer = ReturnType<typeof setTimeout>
+
+const PARKED_RETRY_MS = 5000
+
+// Edits still unsent when their provider is destroyed (an in-app navigation
+// while offline) outlive it here and are resent once the server is reachable.
+const parked = new Map<string, { transport: ContentTransport; input: AppendContentInput }>()
+let parkedTimer: Timer | null = null
+let stopParkedReconnect: (() => void) | null = null
+
+const blockUnloadWhileParked = (event: BeforeUnloadEvent) => {
+  if (parked.size === 0) return
+  event.preventDefault()
+  event.returnValue = ""
+}
+
+const releaseParked = () => {
+  if (parked.size > 0) return
+  if (parkedTimer !== null) clearTimeout(parkedTimer)
+  parkedTimer = null
+  stopParkedReconnect?.()
+  stopParkedReconnect = null
+  if (typeof window !== "undefined") {
+    window.removeEventListener("beforeunload", blockUnloadWhileParked)
+  }
+}
+
+const retryParked = () => {
+  if (parkedTimer !== null) clearTimeout(parkedTimer)
+  parkedTimer = null
+  for (const [id, { transport, input }] of parked) {
+    transport.append(input).then(
+      () => {
+        parked.delete(id)
+        releaseParked()
+      },
+      (error: unknown) => {
+        if (isNetworkError(error)) {
+          markOffline()
+          parkedTimer ??= setTimeout(retryParked, PARKED_RETRY_MS)
+          return
+        }
+        parked.delete(id)
+        releaseParked()
+      }
+    )
+  }
+}
+
+const park = (transport: ContentTransport, input: AppendContentInput) => {
+  if (parked.size === 0 && typeof window !== "undefined") {
+    window.addEventListener("beforeunload", blockUnloadWhileParked)
+  }
+  parked.set(input.id, { transport, input })
+  stopParkedReconnect ??= onReconnect(retryParked)
+  parkedTimer ??= setTimeout(retryParked, PARKED_RETRY_MS)
+}
+
+export const hasParkedContent = () => parked.size > 0
+
+// Sent with keepalive so it survives a page unload as well as an in-app navigation.
+const handOff = (transport: ContentTransport, input: AppendContentInput) => {
+  transport.appendKeepalive(input).catch((error: unknown) => {
+    if (isNetworkError(error)) {
+      markOffline()
+      park(transport, input)
+    }
+  })
+}
+
+export type HttpContentProviderOptions = {
+  ydoc: Y.Doc
+  workspace: string
+  owner: ContentOwner
+  transport?: ContentTransport
+  debounceMs?: number
+  maxWaitMs?: number
+  pollIntervalMs?: number
+  retryDelayMs?: number
+  maxRetryDelayMs?: number
+  onError?: (message: string) => void
+  onDerivedChange?: (change: { derived: AppendContentResult["derived"] | null }) => void
+  onNewerVersion?: () => void
+  onSyncStateChange?: (state: { unsaved: boolean }) => void
+}
+
+export const LOAD_ERROR_MESSAGE = "This document couldn't be opened."
+export const SAVE_ERROR_MESSAGE = "Changes couldn't be saved."
+
+export const createHttpContentProvider = ({
+  ydoc,
+  workspace,
+  owner,
+  transport = createDataClientTransport(),
+  debounceMs = 250,
+  maxWaitMs = 1000,
+  pollIntervalMs = 5000,
+  retryDelayMs = 2000,
+  maxRetryDelayMs = 30_000,
+  onError,
+  onDerivedChange,
+  onNewerVersion,
+  onSyncStateChange,
+}: HttpContentProviderOptions) => {
+  let head: string | undefined
+  let loaded = false
+  let destroyed = false
+  let newerVersion = false
+  let stampChecked = false
+  let pending: Uint8Array[] = []
+  // Batches the server hasn't confirmed, oldest first. A batch keeps its id
+  // across retries so a resend the server already stored is a no-op.
+  let outbox: Batch[] = []
+  let waitingForReconnect = false
+  let failures = 0
+  let reportedFailureId: string | null = null
+  let lastUnsaved = false
+  let draining: Promise<void> | null = null
+  let pulling: Promise<void> | null = null
+  let debounceTimer: Timer | null = null
+  let maxWaitTimer: Timer | null = null
+  let retryTimer: Timer | null = null
+  let pollTimer: ReturnType<typeof setInterval> | null = null
+
+  const hasUnsavedChanges = () => outbox.length > 0 || pending.length > 0
+
+  const notifySync = () => {
+    const unsaved = hasUnsavedChanges()
+    if (unsaved === lastUnsaved) return
+    lastUnsaved = unsaved
+    onSyncStateChange?.({ unsaved })
+  }
+
+  const clearBatchTimers = () => {
+    if (debounceTimer !== null) clearTimeout(debounceTimer)
+    if (maxWaitTimer !== null) clearTimeout(maxWaitTimer)
+    debounceTimer = null
+    maxWaitTimer = null
+  }
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) clearTimeout(retryTimer)
+    retryTimer = null
+  }
+
+  const takePending = () => {
+    if (pending.length === 0) return
+    const update = pending.length === 1 ? pending[0] : Y.mergeUpdatesV2(pending)
+    pending = []
+    outbox.push({ id: uuidV7(), update })
+  }
+
+  const removeFromOutbox = (id: string) => {
+    outbox = outbox.filter((batch) => batch.id !== id)
+  }
+
+  const appendInput = (batch: Batch): AppendContentInput => ({
+    workspace,
+    id: batch.id,
+    owner,
+    update: bytesToBase64(batch.update),
+  })
+
+  const checkVersion = () => {
+    if (newerVersion || !isNewerSchemaVersion(ydoc, SCHEMA_VERSION)) return
+    newerVersion = true
+    onNewerVersion?.()
+  }
+
+  const applyRemote = (encoded: string) => {
+    const bytes = base64ToBytes(encoded)
+    if (bytes.length > 0) Y.applyUpdateV2(ydoc, bytes, REMOTE_ORIGIN)
+    checkVersion()
+  }
+
+  // Stamped in its own transaction, which is not remote, so its update joins
+  // the first outbound batch next to the edit that caused it.
+  const stampOnFirstEdit = () => {
+    if (stampChecked || !loaded) return
+    stampChecked = true
+    if (docSchemaVersion(ydoc) < SCHEMA_VERSION) {
+      ydoc.transact(() => stampSchemaVersion(ydoc, SCHEMA_VERSION), STAMP_ORIGIN)
+    }
+  }
+
+  const scheduleRetry = () => {
+    if (destroyed || retryTimer !== null) return
+    const delay = Math.min(retryDelayMs * 2 ** failures, maxRetryDelayMs)
+    failures += 1
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      void resume()
+    }, delay)
+  }
+
+  const handleSendError = (error: unknown, batch: Batch) => {
+    if (isNetworkError(error)) {
+      markOffline()
+      waitingForReconnect = true
+      scheduleRetry()
+      return
+    }
+    if (reportedFailureId === batch.id) return
+    reportedFailureId = batch.id
+    onError?.(SAVE_ERROR_MESSAGE)
+  }
+
+  const sendNext = async () => {
+    takePending()
+    const batch = outbox[0]
+    if (!batch) return false
+    let result: AppendContentResult
+    try {
+      result = await transport.append(appendInput(batch))
+    } catch (error) {
+      if (!destroyed) handleSendError(error, batch)
+      return false
+    }
+    if (destroyed) return false
+    removeFromOutbox(batch.id)
+    head = result.head
+    failures = 0
+    notifySync()
+    markOnline()
+    if (result.derivedChanged) onDerivedChange?.({ derived: result.derived })
+    return true
+  }
+
+  const drain = () => {
+    if (draining) return draining
+    draining = (async () => {
+      while (!destroyed && loaded && !waitingForReconnect && hasUnsavedChanges()) {
+        clearBatchTimers()
+        if (!(await sendNext())) break
+      }
+    })().finally(() => {
+      draining = null
+    })
+    return draining
+  }
+
+  const flush = () => {
+    clearBatchTimers()
+    return drain()
+  }
+
+  const scheduleFlush = () => {
+    if (!loaded || destroyed) return
+    if (debounceTimer !== null) clearTimeout(debounceTimer)
+    debounceTimer = setTimeout(() => void flush(), debounceMs)
+    maxWaitTimer ??= setTimeout(() => void flush(), maxWaitMs)
+  }
+
+  const pullNow = () => {
+    if (!loaded || destroyed) return Promise.resolve()
+    if (pulling) return pulling
+    pulling = (async () => {
+      try {
+        const result = await transport.diff({
+          workspace,
+          owner,
+          stateVector: bytesToBase64(Y.encodeStateVector(ydoc)),
+          head,
+        })
+        if (destroyed) return
+        markOnline()
+        head = result.head
+        if (result.unchanged) return
+        applyRemote(result.update)
+        onDerivedChange?.({ derived: null })
+      } catch (error) {
+        if (destroyed || !isNetworkError(error)) return
+        markOffline()
+        scheduleRetry()
+      }
+    })().finally(() => {
+      pulling = null
+    })
+    return pulling
+  }
+
+  const resume = async () => {
+    if (destroyed) return
+    clearRetryTimer()
+    waitingForReconnect = false
+    await drain()
+    await pullNow()
+  }
+
+  const sendKeepalive = () => {
+    if (!loaded || destroyed) return
+    clearBatchTimers()
+    takePending()
+    notifySync()
+    for (const batch of outbox) {
+      transport
+        .appendKeepalive(appendInput(batch))
+        .then((result) => {
+          if (result === null) return
+          removeFromOutbox(batch.id)
+          if (!destroyed) {
+            head = result.head
+            if (result.derivedChanged) onDerivedChange?.({ derived: result.derived })
+          }
+          notifySync()
+        })
+        .catch(() => undefined)
+    }
+  }
+
+  const handleUpdate = (update: Uint8Array, origin: unknown) => {
+    if (destroyed || origin === REMOTE_ORIGIN) return
+    pending.push(update)
+    notifySync()
+    stampOnFirstEdit()
+    scheduleFlush()
+  }
+
+  const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+    if (!hasUnsavedChanges()) return
+    event.preventDefault()
+    event.returnValue = ""
+  }
+
+  const handleVisibility = () => {
+    if (document.visibilityState === "hidden") sendKeepalive()
+    else void pullNow()
+  }
+
+  const handleFocus = () => void pullNow()
+
+  const pageHidden = () =>
+    typeof document !== "undefined" && document.visibilityState === "hidden"
+
+  const startPolling = () => {
+    pollTimer = setInterval(() => {
+      if (!isOffline() && !pageHidden()) void pullNow()
+    }, pollIntervalMs)
+  }
+
+  ydoc.on("updateV2", handleUpdate)
+  const stopReconnect = onReconnect(() => void resume())
+  if (typeof window !== "undefined") {
+    window.addEventListener("beforeunload", handleBeforeUnload)
+    window.addEventListener("pagehide", sendKeepalive)
+    window.addEventListener("focus", handleFocus)
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", handleVisibility)
+  }
+
+  const whenLoaded = (async () => {
+    let result: LoadContentResult
+    try {
+      result = await transport.load({ workspace, owner })
+    } catch (error) {
+      if (isNetworkError(error)) markOffline()
+      if (!destroyed) onError?.(LOAD_ERROR_MESSAGE)
+      throw error
+    }
+    if (destroyed) return
+    head = result.head
+    if (!result.unchanged) applyRemote(result.update)
+    else checkVersion()
+    loaded = true
+    startPolling()
+    if (pending.length > 0) {
+      stampOnFirstEdit()
+      scheduleFlush()
+    }
+  })()
+  // Callers await whenLoaded; this keeps an unawaited failure from surfacing as unhandled.
+  whenLoaded.catch(() => undefined)
+
+  const destroy = () => {
+    if (destroyed) return
+    destroyed = true
+    takePending()
+    for (const batch of outbox) {
+      if (waitingForReconnect) park(transport, appendInput(batch))
+      else handOff(transport, appendInput(batch))
+    }
+    outbox = []
+    clearBatchTimers()
+    clearRetryTimer()
+    if (pollTimer !== null) clearInterval(pollTimer)
+    pollTimer = null
+    ydoc.off("updateV2", handleUpdate)
+    stopReconnect()
+    if (typeof window !== "undefined") {
+      window.removeEventListener("beforeunload", handleBeforeUnload)
+      window.removeEventListener("pagehide", sendKeepalive)
+      window.removeEventListener("focus", handleFocus)
+    }
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", handleVisibility)
+    }
+  }
+
+  return {
+    whenLoaded,
+    flush,
+    pullNow,
+    destroy,
+    hasUnsavedChanges,
+    isNewerVersion: () => newerVersion,
+    isLoaded: () => loaded,
+    head: () => head,
+  }
+}
+
+export type HttpContentProvider = ReturnType<typeof createHttpContentProvider>

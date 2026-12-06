@@ -10,7 +10,10 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover"
 import { Separator } from "@/components/ui/separator"
-import { useCreateField } from "@/local-db/activity-type-mutations"
+import { useCreateField } from "@/data/activity-type-mutations"
+import { uuidV7 } from "@knight-os/data/domain"
+import { getUserFacingErrorMessage } from "@/lib/errors"
+import { offlineActionProps, useIsOffline } from "@/data/connection"
 
 const closedForm = { open: false, name: "" }
 
@@ -19,14 +22,11 @@ const newFieldAtom = atom(closedForm)
 const rowClassName =
   "flex min-h-8 w-full items-center rounded-md px-2 text-left text-sm hover:bg-accent disabled:opacity-50 max-md:min-h-11"
 
-function NewFieldButton({
-  workspace,
-}: {
-  workspace: { id: string; slug: string }
-}) {
+function NewFieldButton({ workspace }: { workspace: { slug: string } }) {
   const [form, setForm] = useAtom(newFieldAtom)
   const navigate = useNavigate()
-  const createField = useCreateField(workspace.id)
+  const createField = useCreateField(workspace.slug)
+  const offline = useIsOffline()
   const name = form.name.trim()
 
   return (
@@ -36,7 +36,9 @@ function NewFieldButton({
         setForm(open ? { ...closedForm, open } : closedForm)
       }
     >
-      <PopoverTrigger render={<Button variant="outline" />}>
+      <PopoverTrigger
+        render={<Button variant="outline" {...offlineActionProps(offline)} />}
+      >
         <Plus data-icon="inline-start" />
         New field
       </PopoverTrigger>
@@ -61,7 +63,7 @@ function NewFieldButton({
             disabled={name === "" || createField.isPending}
             onClick={() =>
               createField.mutate(
-                { name, kind },
+                { id: uuidV7(), name, kind },
                 {
                   onSuccess: (field) => {
                     setForm(closedForm)
@@ -71,11 +73,7 @@ function NewFieldButton({
                     })
                   },
                   onError: (error) =>
-                    toast.error(
-                      error instanceof Error
-                        ? error.message
-                        : "Couldn't create the field."
-                    ),
+                    toast.error(getUserFacingErrorMessage(error)),
                 }
               )
             }

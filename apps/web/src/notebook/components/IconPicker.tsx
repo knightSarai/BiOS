@@ -7,10 +7,10 @@ import { Check, FileText, Search } from "lucide-react"
 import { z } from "zod"
 import { Popover, PopoverContent } from "@/components/ui/popover"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { documentQuery } from "@/local-db/document-queries"
-import { useSetGoalIcon } from "@/local-db/goal-mutations"
-import { goalQuery } from "@/local-db/goal-queries"
-import { useSetDocumentIcon } from "@/local-db/notebook-mutations"
+import { documentQuery } from "@/data/notebook-queries"
+import { useSetGoalIcon } from "@/data/goal-mutations"
+import { goalQuery } from "@/data/goal-queries"
+import { useSetDocumentIcon } from "@/data/notebook-mutations"
 import { cn } from "@/lib/utils"
 import { EMOJI_CATEGORIES, searchEmoji, type Emoji } from "../emoji-catalog"
 import {
@@ -479,16 +479,16 @@ function IconChooser({
 function IconPicker({ workspace }: { workspace: NotebookWorkspace }) {
   const [picking, setPicking] = useAtom(iconPickerAtom)
   const resetChooser = useSetAtom(resetIconChooserAtom)
-  const setDocumentIcon = useSetDocumentIcon(workspace.id)
-  const setGoalIcon = useSetGoalIcon(workspace.id)
+  const setDocumentIcon = useSetDocumentIcon(workspace.slug)
+  const setGoalIcon = useSetGoalIcon(workspace.slug)
   const target = picking?.target ?? null
   const documentIcon = useQuery({
-    ...documentQuery(workspace.id, target?.id ?? ""),
+    ...documentQuery(workspace.slug, target?.id ?? ""),
     enabled: target?.kind === "document",
     select: (row) => row?.icon ?? null,
   }).data
   const goalIcon = useQuery({
-    ...goalQuery(workspace.id, target?.id ?? ""),
+    ...goalQuery(workspace.slug, target?.id ?? ""),
     enabled: target?.kind === "goal",
     select: (row) => row?.icon ?? null,
   }).data

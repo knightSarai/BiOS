@@ -1,4 +1,5 @@
 import { useId } from "react"
+import { uuidV7 } from "@knight-os/data/domain"
 import { useQuery } from "@tanstack/react-query"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { atom, useAtom } from "jotai"
@@ -12,19 +13,20 @@ import {
 import {
   entityDocumentsQuery,
   notebookTreeQuery,
-} from "@/local-db/notebook-queries"
+} from "@/data/notebook-queries"
 import {
   useAttachDocument,
   useCreateDocumentFor,
   useDetachDocument,
-} from "@/local-db/notebook-mutations"
+} from "@/data/notebook-mutations"
 import { cn } from "@/lib/utils"
 import { ownerKeyOf, type Owner } from "../owners"
 import { indexFolders, pathTo } from "../tree"
-import type { DocumentSummary } from "../use-cases"
+import type { DocumentSummary } from "@/data/types"
 import { DocumentIcon } from "./ItemIcon"
+import { OFFLINE_ACTION_MESSAGE, useIsOffline } from "@/data/connection"
 
-type EntityWorkspace = { id: string; slug: string; timezone: string }
+type EntityWorkspace = { slug: string; timezone: string }
 
 type EntityDocumentsProps = {
   owner: Owner
@@ -33,14 +35,15 @@ type EntityDocumentsProps = {
 }
 
 const useEntityDocuments = (owner: Owner, workspace: EntityWorkspace) => {
-  const { data } = useQuery(entityDocumentsQuery(workspace.id, owner))
+  const { data } = useQuery(entityDocumentsQuery(workspace.slug, owner))
   const navigate = useNavigate()
-  const create = useCreateDocumentFor(workspace.id)
-  const detach = useDetachDocument(workspace.id)
+  const create = useCreateDocumentFor(workspace.slug)
+  const detach = useDetachDocument(workspace.slug)
   const ownerKey = ownerKeyOf(owner)
 
   const newDocument = async () => {
-    const documentId = await create.mutateAsync(owner)
+    const documentId = uuidV7()
+    await create.mutateAsync({ owner, documentId })
     await navigate({
       to: "/$workspace/documents/$documentId",
       params: { workspace: workspace.slug, documentId },
@@ -68,6 +71,7 @@ function EntityDocumentsPanel({
   )
   // The panel can be on the page twice (side column and narrow layout), so the id can't come from the owner.
   const headingId = useId()
+  const offline = useIsOffline()
   const inFolder = data?.inFolder ?? []
   const attached = data?.attached ?? []
 
@@ -91,8 +95,10 @@ function EntityDocumentsPanel({
         <button
           type="button"
           aria-label={`Detach ${document.title || "Untitled"}`}
+          title={offline ? OFFLINE_ACTION_MESSAGE : undefined}
+          disabled={offline}
           onClick={() => detach(document.id)}
-          className="hidden size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground group-focus-within/doc:flex group-hover/doc:flex hover:bg-muted hover:text-foreground max-md:flex max-md:size-11"
+          className="hidden size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground group-focus-within/doc:flex group-hover/doc:flex hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50 max-md:flex max-md:size-11"
         >
           <X className="size-3.5" />
         </button>
@@ -114,22 +120,23 @@ function EntityDocumentsPanel({
             variant="ghost"
             size="icon-sm"
             aria-label="New document"
-            title="New document"
+            title={offline ? OFFLINE_ACTION_MESSAGE : "New document"}
             onClick={newDocument}
-            disabled={creating}
+            disabled={creating || offline}
             className={panelIconButtonClassName}
           >
             <FilePlus2 />
           </Button>
           <AttachDocumentPopover
             owner={owner}
-            workspaceId={workspace.id}
+            workspaceSlug={workspace.slug}
             trigger={
               <Button
                 variant="ghost"
                 size="icon-sm"
                 aria-label="Attach a document"
-                title="Attach a document"
+                title={offline ? OFFLINE_ACTION_MESSAGE : "Attach a document"}
+                disabled={offline}
                 className={panelIconButtonClassName}
               />
             }
@@ -174,19 +181,19 @@ const attachQueryAtom = atom("")
 
 function AttachDocumentPopover({
   owner,
-  workspaceId,
+  workspaceSlug,
   trigger,
   children,
 }: {
   owner: Owner
-  workspaceId: string
+  workspaceSlug: string
   trigger: React.ReactElement
   children: React.ReactNode
 }) {
   const [query, setQuery] = useAtom(attachQueryAtom)
-  const { data: tree } = useQuery(notebookTreeQuery(workspaceId))
-  const { data: own } = useQuery(entityDocumentsQuery(workspaceId, owner))
-  const attach = useAttachDocument(workspaceId)
+  const { data: tree } = useQuery(notebookTreeQuery(workspaceSlug))
+  const { data: own } = useQuery(entityDocumentsQuery(workspaceSlug, owner))
+  const attach = useAttachDocument(workspaceSlug)
   const taken = new Set([
     ...(own?.inFolder ?? []).map((document) => document.id),
     ...(own?.attached ?? []).map((document) => document.id),

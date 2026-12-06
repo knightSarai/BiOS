@@ -2,6 +2,7 @@ import { useSuspenseQuery } from "@tanstack/react-query"
 import { createFileRoute, Link } from "@tanstack/react-router"
 import { useAtom, useSetAtom } from "jotai"
 import { ChevronRight, Plus, Target } from "lucide-react"
+import { uuidV7 } from "@knight-os/data/domain"
 import { ColorDot } from "@/activities/components/ColorDot"
 import { EmptyState } from "@/components/common/EmptyState"
 import { Button } from "@/components/ui/button"
@@ -11,21 +12,24 @@ import { goalGroups } from "@/goals/order"
 import { EMPTY_PROGRESS, progressByGoal } from "@/goals/progress"
 import { goalStatusLabels } from "@/goals/status"
 import { formatTargetMonth } from "@/goals/target-month"
-import { activityListQuery, areasQuery } from "@/local-db/activity-queries"
-import { useCreateGoal } from "@/local-db/goal-mutations"
-import { goalListQuery } from "@/local-db/goal-queries"
+import { activityListQuery, areasQuery } from "@/data/activity-queries"
+import { useCreateGoal } from "@/data/goal-mutations"
+import { goalListQuery } from "@/data/goal-queries"
 import { cn } from "@/lib/utils"
 import { Page } from "@layout/content/Page"
+import { OFFLINE_ACTION_MESSAGE, useIsOffline } from "@/data/connection"
 
 export const Route = createFileRoute("/_authenticated/$workspace/_app/goals/")({
   ssr: false,
   staticData: { crumb: { label: "Goals", icon: Target } },
   loader: ({ context }) =>
     Promise.all([
-      context.queryClient.ensureQueryData(goalListQuery(context.workspace.id)),
+      context.queryClient.ensureQueryData(
+        goalListQuery(context.workspace.slug)
+      ),
       context.queryClient.ensureQueryData(areasQuery(context.workspace)),
       context.queryClient.ensureQueryData(
-        activityListQuery(context.workspace.id)
+        activityListQuery(context.workspace.slug)
       ),
     ]),
   component: GoalsPage,
@@ -37,16 +41,20 @@ const NAMED_AREAS = 2
 function GoalsPage() {
   const { workspace } = Route.useRouteContext()
   const navigate = Route.useNavigate()
-  const { data: goals } = useSuspenseQuery(goalListQuery(workspace.id))
+  const { data: goals } = useSuspenseQuery(goalListQuery(workspace.slug))
   const { data: areas } = useSuspenseQuery(areasQuery(workspace))
-  const { data: activities } = useSuspenseQuery(activityListQuery(workspace.id))
+  const { data: activities } = useSuspenseQuery(
+    activityListQuery(workspace.slug)
+  )
   const [collapsed, setCollapsed] = useAtom(collapsedGoalGroupsAtom)
-  const createGoal = useCreateGoal(workspace.id)
+  const createGoal = useCreateGoal(workspace.slug)
+  const offline = useIsOffline()
   const setNewGoal = useSetAtom(newGoalAtom)
   const progress = progressByGoal(activities)
 
   const create = async () => {
-    const goalId = await createGoal.mutateAsync("")
+    const goalId = uuidV7()
+    await createGoal.mutateAsync({ id: goalId, title: "" })
     setNewGoal(goalId)
     await navigate({
       to: "/$workspace/goals/$goalId",
@@ -61,7 +69,11 @@ function GoalsPage() {
           <Page.Title>Goals</Page.Title>
         </Page.HeaderContent>
         <Page.HeaderActions>
-          <Button onClick={() => void create()} disabled={createGoal.isPending}>
+          <Button
+            onClick={() => void create()}
+            disabled={createGoal.isPending || offline}
+            title={offline ? OFFLINE_ACTION_MESSAGE : undefined}
+          >
             <Plus data-icon="inline-start" />
             New goal
           </Button>

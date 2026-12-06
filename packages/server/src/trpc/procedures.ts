@@ -9,8 +9,8 @@ import {
   ForbiddenError,
   NotFoundError,
   UnauthorizedError,
-} from "#core/errors"
-import { DEFAULT_WORKSPACE_GENERAL_SETTINGS } from "#core/schemas"
+} from "@knight-os/core/errors"
+import { DEFAULT_WORKSPACE_GENERAL_SETTINGS } from "@knight-os/core/schemas"
 import { db } from "#db"
 import { makeRepos } from "#data-access/make-repos"
 import { baseProcedure, middleware } from "./init"

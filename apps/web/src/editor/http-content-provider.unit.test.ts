@@ -1,0 +1,860 @@
+import { applyChanges, ensureDrawing, readShapes } from "@knight-os/drawing"
+import {
+  base64ToBytes,
+  buildReplaceTitleUpdate,
+  bytesToBase64,
+  computeContentHead,
+  deriveContentFromUpdates,
+  diffUpdatesV2,
+  mergeUpdatesV2,
+} from "@knight-os/data/content"
+import {
+  DOCUMENT_FRAGMENT,
+  META_MAP,
+  titledContentUpdate,
+  updateSchemaVersion,
+  versionKey,
+} from "@knight-os/editor-core"
+import { TRPCClientError } from "@trpc/client"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import * as Y from "yjs"
+import type { AppendContentInput, ContentTransport } from "./http-content-provider"
+
+type Provider = typeof import("./http-content-provider")
+type Connection = typeof import("@/data/connection")
+
+const WORKSPACE = "ws-1"
+const OWNER = { kind: "document", id: "doc-1" } as const
+
+let browser: EventTarget
+let page: EventTarget & { visibilityState: DocumentVisibilityState }
+let navigatorStub: { onLine: boolean }
+
+const load = async (): Promise<Provider & Connection> => {
+  vi.resetModules()
+  const [provider, connection] = await Promise.all([
+    import("./http-content-provider"),
+    import("@/data/connection"),
+  ])
+  return { ...provider, ...connection }
+}
+
+const settle = () => vi.advanceTimersByTimeAsync(0)
+
+type Failure = "network" | number | null
+
+const failureFor = (failure: Failure) =>
+  failure === "network"
+    ? new TypeError("Failed to fetch")
+    : TRPCClientError.from({
+        error: {
+          message: "No",
+          code: -32603,
+          data: { code: "INTERNAL_SERVER_ERROR", httpStatus: failure ?? 500 },
+        },
+      })
+
+const createServer = (initial: Uint8Array[] = []) => {
+  const rows = new Map<string, Uint8Array>()
+  initial.forEach((update, index) => rows.set(`seed-${index}`, update))
+
+  const state = {
+    failure: null as Failure,
+    derivedChanged: false,
+  }
+  const calls = {
+    load: 0,
+    diff: [] as Array<{ stateVector: string; head?: string }>,
+    append: [] as AppendContentInput[],
+    keepalive: [] as AppendContentInput[],
+  }
+
+  const head = () => computeContentHead([...rows.keys()])
+  const updates = () => [...rows.values()]
+  const fail = () => {
+    if (state.failure !== null) throw failureFor(state.failure)
+  }
+
+  const store = (input: AppendContentInput) => {
+    const inserted = !rows.has(input.id)
+    if (inserted) rows.set(input.id, base64ToBytes(input.update))
+    const { derived } = deriveContentFromUpdates(updates())
+    return { head: head(), inserted, derived, derivedChanged: state.derivedChanged }
+  }
+
+  // Answers on a later microtask, as a request would, and turns a throw into a rejection.
+  const respond = <T>(handle: () => T) => Promise.resolve().then(handle)
+
+  const transport: ContentTransport = {
+    load: () => respond(() => {
+      calls.load += 1
+      fail()
+      return { unchanged: false as const, head: head(), update: bytesToBase64(mergeUpdatesV2(updates())) }
+    }),
+    diff: (input) => respond(() => {
+      calls.diff.push({ stateVector: input.stateVector, head: input.head })
+      fail()
+      const current = head()
+      if (input.head === current) return { unchanged: true as const, head: current }
+      const diff = diffUpdatesV2(updates(), base64ToBytes(input.stateVector))
+      return { unchanged: false as const, head: current, update: bytesToBase64(diff) }
+    }),
+    append: (input) => respond(() => {
+      calls.append.push(input)
+      fail()
+      return store(input)
+    }),
+    appendKeepalive: (input) => respond(() => {
+      calls.keepalive.push(input)
+      fail()
+      return store(input)
+    }),
+  }
+
+  const doc = () => {
+    const ydoc = new Y.Doc()
+    Y.applyUpdateV2(ydoc, mergeUpdatesV2(updates()))
+    return ydoc
+  }
+
+  const remoteEdit = (edit: (ydoc: Y.Doc) => void) => {
+    const ydoc = doc()
+    const before = Y.encodeStateVector(ydoc)
+    edit(ydoc)
+    rows.set(`remote-${rows.size}`, Y.encodeStateAsUpdateV2(ydoc, before))
+  }
+
+  const append = (id: string, update: Uint8Array) => rows.set(id, update)
+
+  return { transport, calls, state, rows, head, doc, remoteEdit, append, updates }
+}
+
+const textOf = (element: Y.XmlElement) =>
+  element
+    .toArray()
+    .map((child: unknown) => (child instanceof Y.XmlText ? String(child.toJSON()) : ""))
+    .join("")
+
+const paragraphs = (ydoc: Y.Doc) =>
+  ydoc
+    .getXmlFragment(DOCUMENT_FRAGMENT)
+    .toArray()
+    .slice(1)
+    .map((node) => (node instanceof Y.XmlElement ? textOf(node) : ""))
+    .filter((text) => text !== "")
+
+const typeParagraph = (ydoc: Y.Doc, text: string) => {
+  const paragraph = new Y.XmlElement("paragraph")
+  paragraph.insert(0, [new Y.XmlText(text)])
+  const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
+  fragment.insert(fragment.length, [paragraph])
+}
+
+const typeInto = (ydoc: Y.Doc, text: string) => {
+  const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
+  const last = fragment.get(fragment.length - 1)
+  const textNode = last instanceof Y.XmlElement ? last.get(0) : null
+  if (!(textNode instanceof Y.XmlText)) throw new Error("No paragraph to type into")
+  textNode.insert(textNode.length, text)
+}
+
+const titleText = (ydoc: Y.Doc) => {
+  const title = ydoc.getXmlFragment(DOCUMENT_FRAGMENT).get(0)
+  return title instanceof Y.XmlElement ? textOf(title) : null
+}
+
+// Only items without missing dependencies show up when an update is applied
+// alone, so this suits edits that don't hang off earlier content (drawings).
+const metaOfUpdate = (update: string) => {
+  const ydoc = new Y.Doc()
+  Y.applyUpdateV2(ydoc, base64ToBytes(update))
+  return ydoc.getMap(META_MAP).toJSON()
+}
+
+const seeded = () => createServer([titledContentUpdate("Boxing plan")])
+
+const stamped = () => {
+  const ydoc = new Y.Doc()
+  Y.applyUpdateV2(ydoc, titledContentUpdate("Boxing plan"))
+  ydoc.getMap(META_MAP).set(versionKey(1), true)
+  return createServer([Y.encodeStateAsUpdateV2(ydoc)])
+}
+
+const setup = async (
+  server = seeded(),
+  options: Partial<Parameters<Provider["createHttpContentProvider"]>[0]> = {}
+) => {
+  const modules = await load()
+  const ydoc = new Y.Doc()
+  const onError = vi.fn()
+  const onDerivedChange = vi.fn()
+  const onNewerVersion = vi.fn()
+  const onSyncStateChange = vi.fn()
+  const provider = modules.createHttpContentProvider({
+    ydoc,
+    workspace: WORKSPACE,
+    owner: OWNER,
+    transport: server.transport,
+    onError,
+    onDerivedChange,
+    onNewerVersion,
+    onSyncStateChange,
+    ...options,
+  })
+  return {
+    ...modules,
+    server,
+    ydoc,
+    provider,
+    onError,
+    onDerivedChange,
+    onNewerVersion,
+    onSyncStateChange,
+  }
+}
+
+const loaded = async (...args: Parameters<typeof setup>) => {
+  const context = await setup(...args)
+  await context.provider.whenLoaded
+  return context
+}
+
+const beforeUnload = () => {
+  const event = new Event("beforeunload", { cancelable: true })
+  browser.dispatchEvent(event)
+  return event.defaultPrevented
+}
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  browser = new EventTarget()
+  const visibility: { visibilityState: DocumentVisibilityState } = {
+    visibilityState: "visible",
+  }
+  page = Object.assign(new EventTarget(), visibility)
+  navigatorStub = { onLine: true }
+  vi.stubGlobal("window", browser)
+  vi.stubGlobal("document", page)
+  vi.stubGlobal("navigator", navigatorStub)
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+describe("initial load", () => {
+  it("applies the stored content without sending it back", async () => {
+    const { server, ydoc, provider } = await loaded()
+
+    expect(titleText(ydoc)).toBe("Boxing plan")
+    expect(provider.isLoaded()).toBe(true)
+    expect(provider.head()).toBe(server.head())
+
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(server.calls.append).toEqual([])
+    expect(provider.hasUnsavedChanges()).toBe(false)
+  })
+
+  it("rejects and reports when the content can't be loaded", async () => {
+    const server = seeded()
+    server.state.failure = 500
+    const { provider, onError } = await setup(server)
+
+    await expect(provider.whenLoaded).rejects.toBeInstanceOf(TRPCClientError)
+    expect(onError).toHaveBeenCalledWith("This document couldn't be opened.")
+  })
+
+  it("marks the connection offline when the load never reached the server", async () => {
+    const server = seeded()
+    server.state.failure = "network"
+    const { provider, isOffline } = await setup(server)
+
+    await expect(provider.whenLoaded).rejects.toBeInstanceOf(TypeError)
+    expect(isOffline()).toBe(true)
+  })
+
+  it("holds an edit made before the load and sends it once loaded", async () => {
+    let release = () => {}
+    const server = seeded()
+    const original = server.transport.load
+    server.transport.load = (input) =>
+      new Promise((resolve) => {
+        release = () => resolve(original(input))
+      })
+    const { ydoc, provider } = await setup(server)
+
+    ydoc.getMap("scratch").set("early", true)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(server.calls.append).toEqual([])
+
+    release()
+    await provider.whenLoaded
+    await vi.advanceTimersByTimeAsync(250)
+    expect(server.calls.append).toHaveLength(1)
+    expect(server.doc().getMap("scratch").get("early")).toBe(true)
+  })
+})
+
+describe("schema version stamp", () => {
+  it("stamps the first text edit in the same outbound batch", async () => {
+    const { server, ydoc } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(server.calls.append).toHaveLength(1)
+    const [batch] = server.calls.append
+    expect(updateSchemaVersion(base64ToBytes(batch.update))).toBe(1)
+    const saved = server.doc()
+    expect(paragraphs(saved)).toEqual(["Jab"])
+    expect(saved.getMap(META_MAP).get("v1")).toBe(true)
+  })
+
+  it("stamps the first drawing edit in the same outbound batch", async () => {
+    const { server, ydoc } = await loaded()
+
+    const drawing = ensureDrawing(ydoc, "drawing-1")
+    applyChanges(
+      drawing,
+      [
+        {
+          type: "add",
+          shape: {
+            id: "box-1",
+            z: 1,
+            kind: "rect",
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 50,
+            stroke: "foreground",
+            width: 2,
+            dashed: false,
+            rough: false,
+            fill: null,
+            label: "",
+          },
+        },
+      ],
+      "drawing-editor"
+    )
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(server.calls.append).toHaveLength(1)
+    expect(metaOfUpdate(server.calls.append[0].update)).toEqual({ v1: true })
+    const saved = server.doc()
+    expect(readShapes(saved.getMap<Y.Map<Y.Map<unknown>>>("drawings").get("drawing-1"))).toHaveLength(1)
+    expect(saved.getMap(META_MAP).get("v1")).toBe(true)
+  })
+
+  it("stamps only once", async () => {
+    const { server, ydoc } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    typeInto(ydoc, " cross")
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(server.calls.append).toHaveLength(2)
+    expect(updateSchemaVersion(base64ToBytes(server.calls.append[1].update))).toBe(0)
+    expect(paragraphs(server.doc())).toEqual(["Jab cross"])
+  })
+
+  it("leaves a document that already carries the stamp alone", async () => {
+    const { server, ydoc } = await loaded(stamped())
+
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(server.calls.append).toHaveLength(1)
+    expect(updateSchemaVersion(base64ToBytes(server.calls.append[0].update))).toBe(0)
+  })
+})
+
+describe("batching", () => {
+  it("coalesces rapid keystrokes into one batch after the debounce", async () => {
+    const { server, ydoc } = await loaded(stamped())
+
+    typeParagraph(ydoc, "")
+    for (const letter of "Jab") {
+      typeInto(ydoc, letter)
+      await vi.advanceTimersByTimeAsync(100)
+    }
+    expect(server.calls.append).toEqual([])
+
+    await vi.advanceTimersByTimeAsync(150)
+    expect(server.calls.append).toHaveLength(1)
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+  })
+
+  it("flushes continuous typing at the max wait", async () => {
+    const { server, ydoc } = await loaded(stamped())
+
+    typeParagraph(ydoc, "")
+    for (let i = 0; i < 5; i++) {
+      typeInto(ydoc, "a")
+      await vi.advanceTimersByTimeAsync(200)
+    }
+    expect(server.calls.append).toHaveLength(1)
+
+    for (let i = 0; i < 5; i++) {
+      typeInto(ydoc, "b")
+      await vi.advanceTimersByTimeAsync(200)
+    }
+    expect(server.calls.append).toHaveLength(2)
+
+    await vi.advanceTimersByTimeAsync(250)
+    expect(server.calls.append).toHaveLength(2)
+    expect(paragraphs(server.doc())).toEqual(["aaaaabbbbb"])
+  })
+
+  it("gives every batch its own UUID v7 id", async () => {
+    const { server, ydoc } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    typeInto(ydoc, "!")
+    await vi.advanceTimersByTimeAsync(250)
+
+    const ids = server.calls.append.map((call) => call.id)
+    expect(new Set(ids).size).toBe(2)
+    for (const id of ids) {
+      expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    }
+  })
+
+  it("buffers edits made during a send and sends them right after", async () => {
+    const server = seeded()
+    const original = server.transport.append
+    const releases: Array<() => void> = []
+    server.transport.append = (input) =>
+      new Promise((resolve, reject) => {
+        releases.push(() => original(input).then(resolve, reject))
+      })
+    const { ydoc, provider } = await loaded(server)
+
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    expect(releases).toHaveLength(1)
+
+    typeInto(ydoc, " cross")
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(releases).toHaveLength(1)
+
+    releases[0]()
+    await settle()
+    expect(releases).toHaveLength(2)
+    releases[1]()
+    await settle()
+
+    expect(paragraphs(server.doc())).toEqual(["Jab cross"])
+    expect(provider.hasUnsavedChanges()).toBe(false)
+  })
+
+  it("moves the head forward and reports saved state", async () => {
+    const { server, ydoc, provider, onSyncStateChange } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    expect(onSyncStateChange).toHaveBeenLastCalledWith({ unsaved: true })
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(provider.head()).toBe(server.head())
+    expect(onSyncStateChange).toHaveBeenLastCalledWith({ unsaved: false })
+    expect(onSyncStateChange).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe("derived changes", () => {
+  it("reports what the server derived when it changed", async () => {
+    const server = seeded()
+    server.state.derivedChanged = true
+    const { ydoc, onDerivedChange } = await loaded(server)
+
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(onDerivedChange).toHaveBeenCalledTimes(1)
+    const [change] = onDerivedChange.mock.calls[0] as [{ derived: { title: string } | null }]
+    expect(change.derived?.title).toBe("Boxing plan")
+  })
+
+  it("stays quiet when nothing derived changed", async () => {
+    const { ydoc, onDerivedChange } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(onDerivedChange).not.toHaveBeenCalled()
+  })
+})
+
+describe("offline", () => {
+  it("keeps a failed batch with its id and resends it, then the rest, on reconnect", async () => {
+    const { server, ydoc, provider, onError, isOffline } = await loaded()
+
+    server.state.failure = "network"
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(server.calls.append).toHaveLength(1)
+    const failedId = server.calls.append[0].id
+    expect(isOffline()).toBe(true)
+
+    typeInto(ydoc, " cross")
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(server.calls.append).toHaveLength(1)
+    expect(provider.hasUnsavedChanges()).toBe(true)
+    expect(beforeUnload()).toBe(true)
+
+    server.state.failure = null
+    browser.dispatchEvent(new Event("online"))
+    await settle()
+
+    const resent = server.calls.append.slice(1)
+    expect(resent[0].id).toBe(failedId)
+    expect(resent.length).toBeGreaterThanOrEqual(2)
+    expect(server.calls.diff.length).toBeGreaterThan(0)
+    expect(paragraphs(server.doc())).toEqual(["Jab cross"])
+    expect(provider.hasUnsavedChanges()).toBe(false)
+    expect(isOffline()).toBe(false)
+    expect(beforeUnload()).toBe(false)
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it("retries on its own with a growing delay while the server stays unreachable", async () => {
+    const { server, ydoc } = await loaded(seeded(), { retryDelayMs: 1000 })
+
+    server.state.failure = "network"
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    expect(server.calls.append).toHaveLength(1)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(server.calls.append).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(server.calls.append).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(server.calls.append).toHaveLength(3)
+    expect(new Set(server.calls.append.map((call) => call.id)).size).toBe(1)
+
+    server.state.failure = null
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+  })
+
+  it("reports a rejected save once and keeps the batch", async () => {
+    const { server, ydoc, provider, onError } = await loaded()
+
+    server.state.failure = 500
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    typeInto(ydoc, " cross")
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")
+    expect(server.calls.append.map((call) => call.id)).toEqual([
+      server.calls.append[0].id,
+      server.calls.append[0].id,
+    ])
+    expect(provider.hasUnsavedChanges()).toBe(true)
+
+    server.state.failure = null
+    await provider.flush()
+    expect(paragraphs(server.doc())).toEqual(["Jab cross"])
+  })
+
+  it("doesn't warn on leaving when everything is saved", async () => {
+    await loaded()
+    expect(beforeUnload()).toBe(false)
+  })
+})
+
+describe("keepalive", () => {
+  it("sends unsent edits when the page is hidden", async () => {
+    const { server, ydoc, provider } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    page.visibilityState = "hidden"
+    page.dispatchEvent(new Event("visibilitychange"))
+    await settle()
+
+    expect(server.calls.keepalive).toHaveLength(1)
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+    expect(provider.hasUnsavedChanges()).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(server.calls.append).toEqual([])
+  })
+
+  it("sends unsent edits on pagehide", async () => {
+    const { server, ydoc } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    browser.dispatchEvent(new Event("pagehide"))
+    await settle()
+
+    expect(server.calls.keepalive).toHaveLength(1)
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+  })
+
+  it("keeps the batch id so a later retry of the same edits is a no-op", async () => {
+    const { server, ydoc } = await loaded()
+
+    server.state.failure = "network"
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    const failedId = server.calls.append[0].id
+
+    server.state.failure = null
+    browser.dispatchEvent(new Event("pagehide"))
+    await settle()
+    expect(server.calls.keepalive.map((call) => call.id)).toEqual([failedId])
+  })
+
+  it("sends nothing when there is nothing to send", async () => {
+    const { server } = await loaded()
+    browser.dispatchEvent(new Event("pagehide"))
+    await settle()
+    expect(server.calls.keepalive).toEqual([])
+  })
+})
+
+describe("createDataClientTransport keepalive", () => {
+  const appendResult = { head: "h", inserted: true, derived: null, derivedChanged: false }
+
+  const transportWith = async (response: Response) => {
+    const { createDataClientTransport } = await load()
+    const { dataClient } = await import("@/trpc/data-client")
+    const fetchImpl = vi.fn<typeof fetch>(() => Promise.resolve(response))
+    return { transport: createDataClientTransport(dataClient, "http://test", fetchImpl), fetchImpl }
+  }
+
+  const input = (update: string): AppendContentInput => ({
+    workspace: WORKSPACE,
+    id: "batch-1",
+    owner: OWNER,
+    update,
+  })
+
+  it("posts an unbatched tRPC request with keepalive", async () => {
+    const { transport, fetchImpl } = await transportWith(
+      Response.json({ result: { data: appendResult } })
+    )
+
+    await expect(transport.appendKeepalive(input("AAAA"))).resolves.toEqual(appendResult)
+    const [url, init] = fetchImpl.mock.calls[0]
+    expect(url).toBe("http://test/api/data/content.append")
+    expect(init).toMatchObject({
+      method: "POST",
+      credentials: "same-origin",
+      keepalive: true,
+      headers: { "content-type": "application/json" },
+    })
+    expect(init?.body).toBe(JSON.stringify(input("AAAA")))
+  })
+
+  it("drops keepalive for a body over 60 KiB instead of failing", async () => {
+    const { transport, fetchImpl } = await transportWith(
+      Response.json({ result: { data: appendResult } })
+    )
+
+    await transport.appendKeepalive(input("A".repeat(61 * 1024)))
+    expect(fetchImpl.mock.calls[0][1]?.keepalive).toBe(false)
+  })
+
+  it("returns null for a reply it can't read", async () => {
+    const { transport } = await transportWith(
+      Response.json({ error: { message: "No" } }, { status: 500 })
+    )
+    await expect(transport.appendKeepalive(input("AAAA"))).resolves.toBeNull()
+
+    const { transport: garbled } = await transportWith(new Response("<html>"))
+    await expect(garbled.appendKeepalive(input("AAAA"))).resolves.toBeNull()
+  })
+})
+
+describe("polling", () => {
+  it("pulls remote edits every five seconds without echoing them", async () => {
+    const { server, ydoc, provider, onDerivedChange } = await loaded()
+    const headBefore = provider.head()
+    const vectorBefore = bytesToBase64(Y.encodeStateVector(ydoc))
+
+    server.remoteEdit((remote) => typeParagraph(remote, "From phone"))
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(server.calls.diff).toEqual([])
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(server.calls.diff).toHaveLength(1)
+    expect(server.calls.diff[0]?.head).toBe(headBefore)
+    expect(server.calls.diff[0]?.stateVector).toBe(vectorBefore)
+    expect(paragraphs(ydoc)).toEqual(["From phone"])
+    expect(provider.head()).toBe(server.head())
+    expect(onDerivedChange).toHaveBeenCalledWith({ derived: null })
+
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(server.calls.append).toEqual([])
+  })
+
+  it("treats an unchanged head as a no-op", async () => {
+    const { server, ydoc, onDerivedChange } = await loaded()
+    const update = vi.fn()
+    ydoc.on("update", update)
+
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(server.calls.diff).toHaveLength(1)
+    expect(update).not.toHaveBeenCalled()
+    expect(onDerivedChange).not.toHaveBeenCalled()
+  })
+
+  it("pulls when the window gains focus or the page becomes visible", async () => {
+    const { server } = await loaded()
+
+    browser.dispatchEvent(new Event("focus"))
+    await settle()
+    expect(server.calls.diff).toHaveLength(1)
+
+    page.visibilityState = "hidden"
+    page.dispatchEvent(new Event("visibilitychange"))
+    await settle()
+    expect(server.calls.diff).toHaveLength(1)
+
+    page.visibilityState = "visible"
+    page.dispatchEvent(new Event("visibilitychange"))
+    await settle()
+    expect(server.calls.diff).toHaveLength(2)
+  })
+
+  it("skips polls while hidden or offline", async () => {
+    const { server, markOffline } = await loaded()
+
+    page.visibilityState = "hidden"
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(server.calls.diff).toEqual([])
+
+    page.visibilityState = "visible"
+    navigatorStub.onLine = false
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(server.calls.diff).toEqual([])
+
+    navigatorStub.onLine = true
+    markOffline()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(server.calls.diff).toEqual([])
+  })
+
+  it("goes quietly offline when a pull can't reach the server", async () => {
+    const { server, onError, isOffline } = await loaded()
+
+    server.state.failure = "network"
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(isOffline()).toBe(true)
+    expect(onError).not.toHaveBeenCalled()
+
+    server.state.failure = null
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(isOffline()).toBe(false)
+  })
+
+  it("pulls a server-side rename on demand", async () => {
+    const { server, ydoc, provider } = await loaded()
+
+    server.append("rename", buildReplaceTitleUpdate(server.updates(), "Sparring plan"))
+    await provider.pullNow()
+
+    expect(titleText(ydoc)).toBe("Sparring plan")
+    expect(server.calls.append).toEqual([])
+  })
+})
+
+describe("schema version gate", () => {
+  it("flags a document written by a newer schema", async () => {
+    const ydoc = new Y.Doc()
+    Y.applyUpdateV2(ydoc, titledContentUpdate("Boxing plan"))
+    ydoc.getMap(META_MAP).set(versionKey(2), true)
+    const { provider, onNewerVersion } = await loaded(createServer([Y.encodeStateAsUpdateV2(ydoc)]))
+
+    expect(provider.isNewerVersion()).toBe(true)
+    expect(onNewerVersion).toHaveBeenCalledTimes(1)
+  })
+
+  it("flags a newer schema that arrives in a pull", async () => {
+    const { server, provider, onNewerVersion } = await loaded()
+    expect(provider.isNewerVersion()).toBe(false)
+
+    server.remoteEdit((remote) => remote.getMap(META_MAP).set(versionKey(2), true))
+    await provider.pullNow()
+
+    expect(provider.isNewerVersion()).toBe(true)
+    expect(onNewerVersion).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("destroy", () => {
+  it("sends edits still waiting on the debounce", async () => {
+    const { server, ydoc, provider } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    provider.destroy()
+    await settle()
+
+    expect(server.calls.keepalive).toHaveLength(1)
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+  })
+
+  it("stops listening and polling", async () => {
+    const { server, ydoc, provider } = await loaded()
+    provider.destroy()
+
+    typeParagraph(ydoc, "Ignored")
+    browser.dispatchEvent(new Event("focus"))
+    page.dispatchEvent(new Event("visibilitychange"))
+    browser.dispatchEvent(new Event("pagehide"))
+    browser.dispatchEvent(new Event("online"))
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    expect(server.calls.diff).toEqual([])
+    expect(server.calls.append).toEqual([])
+    expect(server.calls.keepalive).toEqual([])
+    expect(beforeUnload()).toBe(false)
+  })
+
+  it("holds edits it couldn't send while offline and sends them on reconnect", async () => {
+    const { server, ydoc, provider, hasParkedContent } = await loaded()
+
+    server.state.failure = "network"
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    const failedId = server.calls.append[0].id
+    provider.destroy()
+    await settle()
+
+    expect(hasParkedContent()).toBe(true)
+    expect(beforeUnload()).toBe(true)
+
+    server.state.failure = null
+    browser.dispatchEvent(new Event("online"))
+    await settle()
+
+    expect(server.calls.append.at(-1)!.id).toBe(failedId)
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+    expect(hasParkedContent()).toBe(false)
+    expect(beforeUnload()).toBe(false)
+  })
+
+  it("holds edits whose hand-off failed for lack of a connection", async () => {
+    const { server, ydoc, provider, hasParkedContent } = await loaded()
+
+    typeParagraph(ydoc, "Jab")
+    server.state.failure = "network"
+    provider.destroy()
+    await settle()
+    expect(hasParkedContent()).toBe(true)
+
+    server.state.failure = null
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+    expect(hasParkedContent()).toBe(false)
+  })
+})

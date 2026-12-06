@@ -1,16 +1,4 @@
-const ICON_COLOR_NAMES = [
-  "neutral",
-  "slate",
-  "indigo",
-  "cyan",
-  "green",
-  "yellow",
-  "orange",
-  "pink",
-  "red",
-] as const
-
-type IconColor = (typeof ICON_COLOR_NAMES)[number]
+import { ICON_COLOR_NAMES, type IconColor } from "@knight-os/data/domain"
 
 const ICON_COLORS: Record<
   IconColor,
@@ -63,47 +51,14 @@ const ICON_COLORS: Record<
   },
 }
 
-const DEFAULT_ICON_COLOR: IconColor = "neutral"
-
-const ICON_PREFIX = "phosphor:"
-
-// Every document stores this so the picker can show it as the current choice.
-const DEFAULT_DOCUMENT_ICON = "lucide:file"
-
-type StoredIcon =
-  | { kind: "file" }
-  | { kind: "emoji"; emoji: string }
-  | { kind: "icon"; name: string; color: IconColor }
-
-const isIconColor = (value: string): value is IconColor =>
-  ICON_COLOR_NAMES.some((name) => name === value)
-
-// Icons share the emoji column, so anything without the prefix is an emoji.
-const parseStoredIcon = (value: string): StoredIcon => {
-  if (value === DEFAULT_DOCUMENT_ICON) return { kind: "file" }
-  if (!value.startsWith(ICON_PREFIX)) return { kind: "emoji", emoji: value }
-  const [name = "", color = ""] = value.slice(ICON_PREFIX.length).split(":")
-  return {
-    kind: "icon",
-    name,
-    color: isIconColor(color) ? color : DEFAULT_ICON_COLOR,
-  }
-}
-
-const iconValue = (name: string, color: IconColor) =>
-  `${ICON_PREFIX}${name}:${color}`
-
-const hasCustomIcon = (value: string | null) =>
-  value !== null && value !== DEFAULT_DOCUMENT_ICON
-
 export {
   DEFAULT_DOCUMENT_ICON,
   DEFAULT_ICON_COLOR,
   hasCustomIcon,
-  ICON_COLOR_NAMES,
-  ICON_COLORS,
   iconValue,
   isIconColor,
   parseStoredIcon,
-}
-export type { IconColor, StoredIcon }
+  type IconColor,
+  type StoredIcon,
+} from "@knight-os/data/domain"
+export { ICON_COLOR_NAMES, ICON_COLORS }

@@ -10,8 +10,8 @@ import { Button } from "@/components/ui/button"
 import {
   useRenameField,
   useUnlinkTypeField,
-} from "@/local-db/activity-type-mutations"
-import { activityFieldsQuery } from "@/local-db/activity-queries"
+} from "@/data/activity-type-mutations"
+import { activityFieldsQuery } from "@/data/activity-queries"
 import {
   OptionsEditor,
   RemoveOptionDialog,
@@ -39,11 +39,13 @@ function FieldsEditor({
   fields: TypeField[]
   ownFieldIds: string[]
   typeNames: Map<string, string>
-  workspace: { id: string; slug: string }
+  workspace: { slug: string }
 }) {
-  const { data: library } = useSuspenseQuery(activityFieldsQuery(workspace.id))
-  const renameField = useRenameField(workspace.id)
-  const unlinkField = useUnlinkTypeField(workspace.id)
+  const { data: library } = useSuspenseQuery(
+    activityFieldsQuery(workspace.slug)
+  )
+  const renameField = useRenameField(workspace.slug)
+  const unlinkField = useUnlinkTypeField(workspace.slug)
   const usage = new Map(library.map((field) => [field.id, field]))
   const alsoOn = (field: TypeField) =>
     (usage.get(field.id)?.typeIds ?? [])
@@ -114,7 +116,7 @@ function FieldsEditor({
                   <OptionsEditor
                     field={field}
                     hasValues={usage.get(field.id)?.valueCount !== 0}
-                    workspaceId={workspace.id}
+                    workspaceSlug={workspace.slug}
                   />
                 ) : null}
               </div>
@@ -130,10 +132,10 @@ function FieldsEditor({
           onType={new Set(fields.map((field) => field.id))}
           library={library}
           typeNames={typeNames}
-          workspaceId={workspace.id}
+          workspaceSlug={workspace.slug}
         />
       </div>
-      <RemoveOptionDialog workspaceId={workspace.id} />
+      <RemoveOptionDialog workspaceSlug={workspace.slug} />
     </div>
   )
 }

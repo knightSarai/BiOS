@@ -214,23 +214,38 @@ const missedHandOver = (state: NonNullable<RoutineState>, session: Session) => {
   return live !== null && runningEntry(session.run)?.id !== live.id
 }
 
+// Moves on every resync, so an older one still out when a newer one starts drops its answer
+// instead of arming over it.
+const resyncToken = new Map<string, number>()
+
+type ResyncStart = { token: number; genBefore: number; asOfBefore: number }
+
+const isSuperseded = (workspace: string, token: number) =>
+  resyncToken.get(workspace) !== token
+
+const armedSince = (
+  queryClient: QueryClient,
+  workspace: string,
+  genBefore: number
+) =>
+  armGenerationFor(workspace) !== genBefore ||
+  hasPendingOverlap(queryClient, [dataKeys.routines(workspace)])
+
 // Reads the routine the armed timer belongs to, without writing, and arms it from what it reads:
 // a skip, jump or Start over made on another device moves the cues and the hand-over here too.
-// A tap here that landed, or is still showing, while the read was out wins over it, and the
-// read arms as of when it went out, so a tap the server answers later still wins. A hand-over
-// that came due while away is written instead, so the database records it.
+// A tap here that landed, or is still showing, since the resync started wins over it, and the
+// read arms as of the last arm's `asOf` from before the resync started, so a tap the server
+// answers later still wins. A hand-over that came due while away is written instead, so the
+// database records it.
 const rearmFromRead = async (
   queryClient: QueryClient,
   workspace: string,
-  activityId: string
+  activityId: string,
+  { token, genBefore, asOfBefore }: ResyncStart
 ) => {
-  const generation = armGenerationFor(workspace)
-  const asOf = armedAsOfFor(workspace)
   const state = await dataClient.routines.state.query({ workspace, activityId })
-  if (
-    armGenerationFor(workspace) !== generation ||
-    hasPendingOverlap(queryClient, [dataKeys.routines(workspace)])
-  ) {
+  if (isSuperseded(workspace, token)) return
+  if (armedSince(queryClient, workspace, genBefore)) {
     await invalidateAll(queryClient, [dataKeys.routines(workspace)])
     return
   }
@@ -239,7 +254,7 @@ const rearmFromRead = async (
     await invalidateRoutineData(queryClient, workspace)
     return
   }
-  const nowSec = Math.max(serverNowSeconds(), asOf)
+  const nowSec = Math.max(serverNowSeconds(), asOfBefore)
   const session = sessionOf(state.root, state.run, nowSec, () => "unsaved")
   if (missedHandOver(state, session)) {
     await syncRoutine(queryClient, workspace, activityId)
@@ -248,23 +263,30 @@ const rearmFromRead = async (
   for (const change of routineStatePatches(workspace, state.root.id, state)) {
     change.apply(queryClient)
   }
-  armFromSession(queryClient, workspace, session, false, asOf)
+  armFromSession(queryClient, workspace, session, false, asOfBefore)
   await invalidateAll(queryClient, [dataKeys.routines(workspace)])
 }
 
 // Writes the hand-overs the running routine missed and arms the ones ahead. `force` re-arms
 // one already armed, after its timers or its tree changed; with nothing running, no
 // hand-over stays scheduled, and a timer still shown running (paused on another device) is
-// read again so it stops ticking. One already armed without `force` is only read again.
+// read again so it stops ticking. One already armed without `force` is only read again. A
+// play or tap here while the server was being asked wins over its "nothing running".
 const resyncRunningRoutine = async (
   queryClient: QueryClient,
   workspace: string,
   force: boolean
 ) => {
+  const token = (resyncToken.get(workspace) ?? 0) + 1
+  resyncToken.set(workspace, token)
+  const genBefore = armGenerationFor(workspace)
+  const asOfBefore = armedAsOfFor(workspace)
   const playing = await dataClient.routines.playingRoutineId.mutate({
     workspace,
   })
+  if (isSuperseded(workspace, token)) return
   if (playing === null) {
+    if (armedSince(queryClient, workspace, genBefore)) return
     const stale =
       hasArmed(workspace) || isCachedAsRunning(queryClient, workspace)
     disarmPending(workspace)
@@ -272,7 +294,11 @@ const resyncRunningRoutine = async (
     return
   }
   if (!force && isArmed(workspace, playing)) {
-    await rearmFromRead(queryClient, workspace, playing)
+    await rearmFromRead(queryClient, workspace, playing, {
+      token,
+      genBefore,
+      asOfBefore,
+    })
     return
   }
   await syncRoutine(queryClient, workspace, playing)

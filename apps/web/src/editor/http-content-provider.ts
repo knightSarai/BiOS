@@ -147,6 +147,9 @@ type ParkedBatch = {
 const parked = new Map<string, ParkedBatch[]>()
 // Owners with a request out, and whether it rides keepalive, which survives a page unload.
 const parkedSending = new Map<string, "keepalive" | "append">()
+// Batches waiting on a keepalive a destroyed provider left out, before they join their owner's
+// queue; held so an unload still warns about them.
+const behindKeepalive = new Set<ParkedBatch[]>()
 let parkedTimer: Timer | null = null
 let stopParkedReconnect: (() => void) | null = null
 
@@ -157,7 +160,7 @@ const isWaiting = (key: string, queue: ParkedBatch[]) =>
   queue.length > (parkedSending.get(key) === "keepalive" ? 1 : 0)
 
 export const hasParkedContent = () =>
-  [...parked].some(([key, queue]) => isWaiting(key, queue))
+  behindKeepalive.size > 0 || [...parked].some(([key, queue]) => isWaiting(key, queue))
 
 const blockUnloadWhileParked = (event: BeforeUnloadEvent) => {
   if (!hasParkedContent()) return
@@ -165,8 +168,13 @@ const blockUnloadWhileParked = (event: BeforeUnloadEvent) => {
   event.returnValue = ""
 }
 
+const holdUnload = () => {
+  if (typeof window === "undefined") return
+  window.addEventListener("beforeunload", blockUnloadWhileParked)
+}
+
 const releaseParked = () => {
-  if (parked.size > 0) return
+  if (parked.size > 0 || behindKeepalive.size > 0) return
   if (parkedTimer !== null) clearTimeout(parkedTimer)
   parkedTimer = null
   stopParkedReconnect?.()
@@ -183,9 +191,7 @@ const scheduleParkedRetry = () => {
 
 const parkQueue = (key: string, batches: ParkedBatch[]) => {
   if (batches.length === 0) return
-  if (parked.size === 0 && typeof window !== "undefined") {
-    window.addEventListener("beforeunload", blockUnloadWhileParked)
-  }
+  holdUnload()
   parked.set(key, [...(parked.get(key) ?? []), ...batches])
 }
 
@@ -244,19 +250,43 @@ const handOff = (key: string, batches: ParkedBatch[]) => {
 }
 
 // A keepalive already out for the first batch is waited on rather than sent again; the rest go
-// behind it. Batches already held for the owner go first, so then it is sent again behind them.
+// behind it. With batches already held for the owner, the rest join their queue once it lands,
+// and all of them do if it has to be sent again.
 const handOffBehind = (
   key: string,
   batches: ParkedBatch[],
   sent: Promise<AppendContentResult>
 ) => {
-  const [first] = batches
-  if (!first || parked.has(key) || parkedSending.has(key)) {
-    handOff(key, batches)
+  const [first, ...rest] = batches
+  if (!first) return
+  if (!parked.has(key) && !parkedSending.has(key)) {
+    parkQueue(key, batches)
+    settleParked(key, first, "keepalive", sent)
     return
   }
-  parkQueue(key, batches)
-  settleParked(key, first, "keepalive", sent)
+  if (rest.length > 0) {
+    behindKeepalive.add(rest)
+    holdUnload()
+  }
+  sent.then(
+    () => {
+      behindKeepalive.delete(rest)
+      parkQueue(key, rest)
+      sendParked(key, "keepalive")
+      releaseParked()
+    },
+    (error: unknown) => {
+      behindKeepalive.delete(rest)
+      if (isRejectedRequest(error)) {
+        first.onError?.(SAVE_ERROR_MESSAGE)
+        releaseParked()
+        return
+      }
+      if (isNetworkError(error)) markOffline()
+      parkQueue(key, batches)
+      scheduleParkedRetry()
+    }
+  )
 }
 
 const park = (key: string, batches: ParkedBatch[]) => {
@@ -488,6 +518,12 @@ export const createHttpContentProvider = ({
         hasUnsavedChanges()
       ) {
         clearBatchTimers()
+        // The batch a keepalive carries is never sent twice at once; a failed one schedules
+        // its own retry.
+        if (keepalive !== null) {
+          if (!(await keepalive.sent.then(() => true, () => false))) break
+          continue
+        }
         if (!(await sendNext())) break
       }
     })().finally(() => {

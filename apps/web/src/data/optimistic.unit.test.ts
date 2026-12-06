@@ -591,6 +591,64 @@ describe("the routine timer shows a tap at once", () => {
     ).toBeNull()
   })
 
+  it("lets a newer read on return win over an older one across a pause made elsewhere", async () => {
+    const caller = await open()
+    await timed(caller, "r11")
+    const queryClient = new QueryClient()
+    await applyRoutine(queryClient, workspace, {
+      activityId: "r11",
+      action: { kind: "playAll" },
+    })
+    await queryClient.fetchQuery(routineQuery(workspace, "r11"))
+
+    server.called = []
+    server.answered = []
+    const olderReply = holdReply("routines.state")
+    const older = resyncRunningRoutine(queryClient, workspace, false)
+    await waitFor(() => server.answered.includes("routines.state"))
+
+    const newerRead = hold("routines.state")
+    const newer = resyncRunningRoutine(queryClient, workspace, false)
+    await waitFor(
+      () => server.called.filter((path) => path === "routines.state").length === 2
+    )
+    await caller.routines.act({ workspace, activityId: "r11", action: { kind: "pause" } })
+    const newerReply = holdReply("routines.state")
+    newerRead.release()
+    await waitFor(
+      () => server.answered.filter((path) => path === "routines.state").length === 2
+    )
+
+    olderReply.release()
+    await older
+    newerReply.release()
+    await newer
+
+    expect(isArmed(workspace, "r11")).toBe(false)
+  })
+
+  it("keeps a countdown started while the server was asked what's playing", async () => {
+    const caller = await open()
+    await timed(caller, "r12")
+    const queryClient = new QueryClient()
+    await queryClient.fetchQuery(routineQuery(workspace, "r12"))
+
+    server.answered = []
+    const reply = holdReply("routines.playingRoutineId")
+    const resync = resyncRunningRoutine(queryClient, workspace, false)
+    await waitFor(() => server.answered.includes("routines.playingRoutineId"))
+    await applyRoutine(queryClient, workspace, {
+      activityId: "r12",
+      action: { kind: "playAll" },
+    })
+    expect(isArmed(workspace, "r12")).toBe(true)
+
+    reply.release()
+    await resync
+
+    expect(isArmed(workspace, "r12")).toBe(true)
+  })
+
   it("writes the finish a countdown reached while away instead of dropping it", async () => {
     const caller = await open()
     await timed(caller, "r10")

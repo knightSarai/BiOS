@@ -973,6 +973,36 @@ describe("keepalive", () => {
     expect(hasParkedContent()).toBe(false)
   })
 
+  it("waits on a keepalive still out instead of sending its batch again when the page comes back", async () => {
+    const server = seeded()
+    const { appendKeepalive } = server.transport
+    let releaseKeepalive = () => {}
+    server.transport.appendKeepalive = (input) =>
+      new Promise<void>((resolve) => {
+        releaseKeepalive = resolve
+      }).then(() => appendKeepalive(input))
+    const { ydoc, provider } = await loaded(server)
+
+    typeParagraph(ydoc, "Jab")
+    browser.dispatchEvent(new Event("pagehide"))
+    await settle()
+    expect(server.calls.keepalive).toHaveLength(0)
+
+    page.visibilityState = "visible"
+    page.dispatchEvent(new Event("visibilitychange"))
+    browser.dispatchEvent(new Event("focus"))
+    await settle()
+    expect(server.calls.append).toEqual([])
+
+    releaseKeepalive()
+    await settle()
+
+    expect(server.calls.keepalive).toHaveLength(1)
+    expect(server.calls.append).toEqual([])
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+    expect(provider.hasUnsavedChanges()).toBe(false)
+  })
+
   it("sends nothing when there is nothing to send", async () => {
     const { server } = await loaded()
     browser.dispatchEvent(new Event("pagehide"))
@@ -1522,6 +1552,119 @@ describe("destroy", () => {
     expect(server.calls.append.map((call) => call.id)).toEqual([firstId, firstId])
     expect(seen.most).toBe(1)
     expect(paragraphs(server.doc())).toEqual([])
+    expect(hasParkedContent()).toBe(false)
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")
+  })
+
+  // Holds "Jab" for the owner, then reopens it and leaves "Jab …" and "Cross …" behind a
+  // keepalive still out for the first of them.
+  const reopenBehindHeldKeepalive = async () => {
+    const server = seeded()
+    const { append, appendKeepalive } = server.transport
+    const first = await loaded(server)
+    typeParagraph(first.ydoc, "Jab")
+    server.state.failure = 503
+    first.provider.destroy()
+    await settle()
+    expect(first.hasParkedContent()).toBe(true)
+    server.state.failure = null
+
+    const ydoc = new Y.Doc()
+    const onError = vi.fn()
+    const provider = first.createHttpContentProvider({
+      ydoc,
+      workspace: WORKSPACE,
+      owner: OWNER,
+      transport: server.transport,
+      maxBatchBytes: 400,
+      onError,
+    })
+    await provider.whenLoaded
+    const requested: string[] = []
+    let releaseKeepalive = () => {}
+    server.transport.append = (input) => {
+      requested.push(input.id)
+      return append(input)
+    }
+    server.transport.appendKeepalive = (input) => {
+      requested.push(input.id)
+      if (requested.length > 1) return appendKeepalive(input)
+      return new Promise<void>((resolve) => {
+        releaseKeepalive = resolve
+      }).then(() => appendKeepalive(input))
+    }
+
+    typeTwoBatches(ydoc)
+    browser.dispatchEvent(new Event("pagehide"))
+    await settle()
+    const [heldId] = requested
+    provider.destroy()
+    await settle()
+    expect(requested).toEqual([heldId])
+    expect(first.hasParkedContent()).toBe(true)
+    expect(beforeUnload()).toBe(true)
+
+    return {
+      server,
+      requested,
+      heldId,
+      onError,
+      hasParkedContent: first.hasParkedContent,
+      release: (failure: Failure = null) => {
+        server.state.failure = failure
+        releaseKeepalive()
+      },
+    }
+  }
+
+  const firstWords = (server: ReturnType<typeof createServer>) =>
+    paragraphs(server.doc())
+      .map((text) => text.split(" ")[0])
+      .sort()
+
+  it("never sends a reopened editor's first batch again behind edits already held for it", async () => {
+    const { server, requested, heldId, hasParkedContent, release } =
+      await reopenBehindHeldKeepalive()
+
+    release()
+    await settle()
+
+    expect(requested.filter((id) => id === heldId)).toHaveLength(1)
+    expect(new Set(requested).size).toBe(requested.length)
+    expect(firstWords(server)).toEqual(["Cross", "Jab", "Jab"])
+    expect(hasParkedContent()).toBe(false)
+    expect(beforeUnload()).toBe(false)
+  })
+
+  it("holds a reopened editor's batches behind the owner's when its keepalive fails", async () => {
+    const { server, requested, heldId, hasParkedContent, onError, release } =
+      await reopenBehindHeldKeepalive()
+
+    release(503)
+    await settle()
+    expect(hasParkedContent()).toBe(true)
+
+    server.state.failure = null
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(requested.filter((id) => id === heldId)).toHaveLength(2)
+    expect(firstWords(server)).toEqual(["Cross", "Jab", "Jab"])
+    expect(hasParkedContent()).toBe(false)
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it("reports a reopened editor's rejected keepalive once and sends nothing behind it", async () => {
+    const { server, requested, heldId, hasParkedContent, onError, release } =
+      await reopenBehindHeldKeepalive()
+
+    release(400)
+    await settle()
+    server.state.failure = null
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(requested.filter((id) => id === heldId)).toHaveLength(1)
+    expect(firstWords(server)).toEqual(["Jab"])
     expect(hasParkedContent()).toBe(false)
     expect(onError).toHaveBeenCalledTimes(1)
     expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")

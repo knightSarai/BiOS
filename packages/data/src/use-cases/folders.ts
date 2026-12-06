@@ -15,7 +15,12 @@ import type { Repos } from "../repositories"
 import { deletionKey, uuidV7 } from "../schema/helpers"
 import type { UseCaseContext } from "./context"
 import { folderLabelInTx } from "./documents"
-import { FolderLoopError, IdTakenError, SystemFolderMoveError } from "./errors"
+import {
+  FolderLoopError,
+  IdTakenError,
+  SystemFolderChangeError,
+  SystemFolderMoveError,
+} from "./errors"
 
 export type FolderMove = {
   folderId: string
@@ -70,15 +75,19 @@ export const createFolder = (
 }
 
 // A name the user gives stops the folder following its entity's name.
-export const renameFolder = (ctx: UseCaseContext, input: { id: string; name: string }) => {
-  const name = input.name.trim()
-  if (name === "") return ctx.repos.folders.byId(input.id)
-  return ctx.repos.folders.update(input.id, {
-    name,
-    followsOwner: false,
-    updatedAt: parseUtc(now()),
+export const renameFolder = (ctx: UseCaseContext, input: { id: string; name: string }) =>
+  ctx.withTransaction(async (repos) => {
+    const folder = await repos.folders.byId(input.id)
+    if (!folder) return null
+    if (!isMovableFolder(folder)) throw new SystemFolderChangeError("renamed")
+    const name = input.name.trim()
+    if (name === "") return folder
+    return repos.folders.update(input.id, {
+      name,
+      followsOwner: false,
+      updatedAt: parseUtc(now()),
+    })
   })
-}
 
 // Leaving an entity's folder keeps that entity attached to every document that goes with it.
 export const moveFolder = (
@@ -155,7 +164,9 @@ export const reorderFolder = (ctx: UseCaseContext, input: { id: string; sortKey:
 // One marker hides the folder, everything under it and the links of what it holds.
 export const deleteFolder = (ctx: UseCaseContext, input: { id: string }) =>
   ctx.withTransaction(async (repos) => {
-    if (!(await repos.folders.byId(input.id))) return null
+    const folder = await repos.folders.byId(input.id)
+    if (!folder) return null
+    if (!isMovableFolder(folder)) throw new SystemFolderChangeError("deleted")
     await repos.deletions.mark(deletionKey("folder", input.id), parseUtc(now()))
     return { id: input.id }
   })

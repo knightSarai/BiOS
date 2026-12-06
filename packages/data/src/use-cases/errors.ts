@@ -41,3 +41,9 @@ export class SystemFolderMoveError extends BadRequestError {
     super("This folder can't be moved.")
   }
 }
+
+export class SystemFolderChangeError extends BadRequestError {
+  constructor(action: "renamed" | "deleted") {
+    super(`This folder can't be ${action}.`)
+  }
+}

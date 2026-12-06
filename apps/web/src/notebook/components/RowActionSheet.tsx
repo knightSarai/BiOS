@@ -56,7 +56,7 @@ function SheetActions({
   const offline = useIsOffline()
   const actions =
     item.kind === "folder"
-      ? folderActions(handlers, { movable: item.movable ?? true })
+      ? folderActions(handlers, { system: item.system ?? false })
       : documentActions(handlers)
 
   return (

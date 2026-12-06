@@ -768,21 +768,23 @@ describe("deleting folders (D21)", () => {
     expect(await documentFolder(old)).toBe(folderId)
   })
 
-  it("brings back the Areas folder without the area folders deleted with it", async () => {
-    const { caller, health, finance, documentFolder, createDocumentFor } = await setup()
+  it("won't rename or delete system folders", async () => {
+    const { caller, health, activityId, createDocumentFor, documentFolder } = await setup()
     const healthDoc = await createDocumentFor({ kind: "area", id: health.id })
-    await caller.folders.delete({ ...mine, id: AREAS_FOLDER_ID })
-    expect(await caller.documents.byId({ ...mine, id: healthDoc })).toBeNull()
+    await createDocumentFor({ kind: "activity", id: activityId })
+    for (const id of [AREAS_FOLDER_ID, areaActivitiesFolderId(health.id)]) {
+      await expect(caller.folders.delete({ ...mine, id })).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+        message: "This folder can't be deleted.",
+      })
+      await expect(caller.folders.rename({ ...mine, id, name: "Renamed" })).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+        message: "This folder can't be renamed.",
+      })
+    }
 
-    const financeDoc = await createDocumentFor({ kind: "area", id: finance.id })
-
-    expect((await caller.folders.byId({ ...mine, id: AREAS_FOLDER_ID }))?.folder.role).toBe("areas")
-    expect(await caller.documents.byId({ ...mine, id: healthDoc })).toBeNull()
-    expect(await documentFolder(financeDoc)).toBe(ownerFolderId(`area:${finance.id}`))
-    expect((await caller.folders.list(mine)).map((folder) => folder.name).sort()).toEqual([
-      "Areas",
-      "Finance",
-    ])
+    expect((await caller.folders.byId({ ...mine, id: AREAS_FOLDER_ID }))?.folder.name).toBe("Areas")
+    expect(await documentFolder(healthDoc)).toBe(ownerFolderId(`area:${health.id}`))
   })
 })
 

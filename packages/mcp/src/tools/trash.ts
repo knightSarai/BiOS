@@ -296,6 +296,9 @@ const assertCanDeleteSchema = (ctx: McpServerContext) => {
 
 const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
 
+const listed = (items: string[]) =>
+  items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : (items[0] ?? "")
+
 const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<PendingDeletion> => {
   const uc = ctx.useCaseContext
   switch (input.kind) {
@@ -317,6 +320,7 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
       const binnedLinks = plan.detached.length - attached.length
       const areaFolder = plan.areaFolder ? (plan.areaFolder.followsOwner ? "follows" : "stays") : "none"
       const stayingReason = areaFolder === "stays" ? `${area.name}'s folder was renamed or moved, so ` : ""
+      const revived = plan.folderSteps.filter((step) => step.operation === "revive").map((step) => `"${step.name}"`)
       const consequences = [
         `${count(activities, "activity", "activities")} and ${count(documents - staying, "document", "documents")} will move to ${into.name}`,
         ...(staying > 0
@@ -327,6 +331,11 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
         `${count(attached.length, "attached note", "attached notes")}${ownAttached > 0 ? ` (${ownAttached} in its own folders)` : ""} will lose the link to ${area.name}`,
         ...(binnedLinks > 0
           ? [`${count(binnedLinks, "link", "links")} to binned notes will be removed and won't come back if they're restored`]
+          : []),
+        ...(revived.length > 0
+          ? [
+              `the ${listed(revived)} ${revived.length === 1 ? "folder" : "folders"} will come back from the bin (${revived.length === 1 ? "its" : "their"} other contents stay binned)`,
+            ]
           : []),
       ]
       return {
@@ -343,6 +352,7 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
           documentsStaying: staying,
           attachedDocuments: attached.length,
           binnedLinks,
+          revivedFolders: revived.length,
           into: into.name,
         },
         plan,
@@ -359,13 +369,16 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
       const plan = await planActivityTypeDeletion(uc, { id: type.id })
       if (!plan) throw gone("ACTIVITY_TYPE_NOT_FOUND", `The ${type.name} type`)
       const activityCount = plan.untyped.filter((row) => row.live).length
+      const binnedActivities = plan.untyped.length - activityCount
+      const binnedClause =
+        binnedActivities > 0 ? `, plus ${count(binnedActivities, "binned activity", "binned activities")} that will come back untyped if restored` : ""
       return {
         what: `the ${type.name} type`,
-        consequence: `${activityCount} ${activityCount === 1 ? "activity uses" : "activities use"} ${type.name} and will become untyped.`,
+        consequence: `${activityCount} ${activityCount === 1 ? "activity uses" : "activities use"} ${type.name} and will become untyped${binnedClause}.`,
         targetId: type.id,
         target: { name: type.name },
         intoAreaId: null,
-        impact: { activityCount, subtypes: plan.subtypeIds.length },
+        impact: { activityCount, binnedActivities, subtypes: plan.subtypeIds.length },
         plan,
         run: async () => {
           await deleteActivityType(uc, { id: type.id, expectedPlan: plan })
@@ -383,7 +396,7 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
       const binnedClause = binnedValues > 0 ? `, plus ${count(binnedValues, "value", "values")} on binned activities` : ""
       return {
         what: `the ${field.name} field`,
-        consequence: `${valueCount} stored ${field.name} values will be lost${binnedClause}.`,
+        consequence: `${count(valueCount, `stored ${field.name} value`, `stored ${field.name} values`)} will be lost${binnedClause}.`,
         targetId: field.id,
         target: { name: field.name, kind: field.kind, options: field.options },
         intoAreaId: null,

@@ -1789,6 +1789,7 @@ describe("permanently deleting an area", () => {
       documentsStaying: 0,
       attachedDocuments: 1,
       binnedLinks: 0,
+      revivedFolders: 0,
       into: "Fitness",
     })
     expect(preview.data.nextStep).toContain("1 attached note will lose the link to Scratch")
@@ -1982,9 +1983,12 @@ describe("permanently deleting an area", () => {
     const preview = await call(full, "delete_permanently", world.args)
     const { note, folder } = await createAndBinDestination(full, world)
 
+    expect(preview.data.impact).toMatchObject({ revivedFolders: 0 })
     const stale = await confirmWith(full, world.args, str(preview.data.confirmationToken))
     expect(stale.data.error).toBe("CONFIRMATION_REQUIRED")
     expect(await areaLives(world.source)).toBe(true)
+    expect(stale.data.impact).toMatchObject({ revivedFolders: 1 })
+    expect(stale.data.nextStep).toContain(`the "Yard ${world.tag}" folder will come back from the bin (its other contents stay binned)`)
 
     const plan = await planAreaDeletion(useCaseContext, { id: world.source, intoAreaId: world.into })
     expect(plan.folderSteps.find((step) => step.id === folder)).toMatchObject({
@@ -2280,7 +2284,23 @@ describe("permanently deleting an area", () => {
 
     const preview = await call(full, "delete_permanently", { kind: "activity_field", ref: "Grade" })
     expect(preview.data.impact).toEqual({ valueCount: 1, binnedValues: 1, types: 1 })
-    expect(preview.data.nextStep).toContain("1 stored Grade values will be lost, plus 1 value on binned activities.")
+    expect(preview.data.nextStep).toContain("1 stored Grade value will be lost, plus 1 value on binned activities.")
+  })
+
+  it("says how many binned activities a type delete leaves untyped", async () => {
+    const full = await connect()
+    await ok(full, "save_activity_type", { name: "Stretch" })
+    const binned = str(at(await ok(full, "save_activity", { title: "Lunge", area: "Work", type: "Stretch" }), "activity", "id"))
+    await ok(full, "trash_item", { kind: "activity", ref: binned, action: "delete" })
+
+    const preview = await call(full, "delete_permanently", { kind: "activity_type", ref: "Stretch" })
+    expect(preview.data.impact).toEqual({ activityCount: 0, binnedActivities: 1, subtypes: 0 })
+    expect(preview.data.nextStep).toContain(
+      "0 activities use Stretch and will become untyped, plus 1 binned activity that will come back untyped if restored."
+    )
+    await ok(full, "delete_permanently", { kind: "activity_type", ref: "Stretch", confirm: true, confirmationToken: str(preview.data.confirmationToken) })
+    await ok(full, "trash_item", { kind: "activity", ref: binned, action: "restore" })
+    expect((await useCaseContext.repos.activities.byId(binned))?.typeId).toBeNull()
   })
 
   it("refuses to confirm without a signing secret, and a token signed with another secret", async () => {

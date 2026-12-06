@@ -87,8 +87,9 @@ const planInTx = async (repos: Repos, input: { id: string; intoAreaId: string })
     placed.set(step.id, step)
   }
 
-  // The destination is created or revived only when something moves into it, so a folder the
-  // user binned never comes back unannounced.
+  // The destination is created or revived only when the area has a following folder bound for
+  // it, and the preview names every folder it revives, so a binned folder never comes back
+  // unannounced.
   const destinationId = intoFolder?.id ?? ownerFolderId(intoKey)
   const ensureDestination = async () => {
     if (!intoFolder) {

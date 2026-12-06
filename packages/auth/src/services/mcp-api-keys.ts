@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { now } from "@knight-os/core/datetime"
 import { ForbiddenError } from "@knight-os/core/errors"
-import { auth } from "#auth"
+import { auth, type AuthUser } from "#auth"
 import {
   deleteUserApiKeyForWorkspace,
   listUserApiKeysForWorkspace,
@@ -44,6 +44,7 @@ export type VerifiedMcpApiKey = {
   keyId: string
   name: string | null
   userId: string
+  user: AuthUser
   workspace: { id: string; name: string; slug: string }
   role: string
   scope: NormalizedMcpKeyScope
@@ -136,6 +137,7 @@ export const verifyMcpApiKey = async (
     keyId: result.key.id,
     name: result.key.name,
     userId,
+    user,
     workspace: {
       id: membership.workspace.id,
       name: membership.workspace.name,

@@ -8,6 +8,7 @@ import {
   type ContentOwner,
 } from "@knight-os/data"
 import {
+  DOCUMENT_FRAGMENT,
   patchYDocBody,
   replaceYDocBody,
   serializeYDocToMarkdown,
@@ -28,26 +29,50 @@ export type ContentEdit = {
 
 const SNIPPET_LENGTH = 400
 
-// Labels for inline activities and mentions, so reads and patch anchors spell them the same.
-// Anything the token can't see keeps only its id.
-export const labelResolvers = async (
-  ctx: McpServerContext
-): Promise<Pick<MarkdownSerializeOptions, "resolveActivity" | "resolveMention">> => {
+const referencedIds = (ydoc: Y.Doc) => {
+  const activities = new Set<string>()
+  const documents = new Set<string>()
+  const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
+  const walker = fragment.createTreeWalker(
+    (node) => node instanceof Y.XmlElement && (node.nodeName === "activity" || node.nodeName === "mention")
+  )
+  for (const node of walker) {
+    if (!(node instanceof Y.XmlElement)) continue
+    if (node.nodeName === "activity") {
+      const id = node.getAttribute("activityId")
+      if (typeof id === "string") activities.add(id)
+      continue
+    }
+    const kind = node.getAttribute("targetKind")
+    const id = node.getAttribute("targetId")
+    if (typeof id !== "string") continue
+    if (kind === "activity") activities.add(id)
+    if (kind === "document") documents.add(id)
+  }
+  return { activities: [...activities], documents: [...documents] }
+}
+
+export type LabelResolvers = Pick<MarkdownSerializeOptions, "resolveActivity" | "resolveMention">
+
+// Labels for the inline activities and mentions this body holds, so reads and patch anchors
+// spell them the same. Anything the token can't see keeps only its id.
+export const labelResolvers = async (ctx: McpServerContext, ydoc: Y.Doc): Promise<LabelResolvers> => {
+  const refs = referencedIds(ydoc)
+  if (refs.activities.length === 0 && refs.documents.length === 0) return {}
   const { repos } = ctx.useCaseContext
   const [activities, documents, notebook] = await Promise.all([
-    repos.activities.list(),
-    repos.documents.list(),
-    loadNotebookScope(ctx),
+    repos.activities.byIds(refs.activities),
+    Promise.all(refs.documents.map((id) => repos.documents.byId(id))),
+    refs.documents.length > 0 ? loadNotebookScope(ctx) : Promise.resolve(null),
   ])
   const activityTitles = new Map(
-    activities
-      .filter((row) => isAreaAllowed(ctx.scope, row.areaId))
-      .map((row) => [row.id, row.title])
+    activities.filter((row) => isAreaAllowed(ctx.scope, row.areaId)).map((row) => [row.id, row.title])
   )
-  const documentTitles = new Map<string, string>()
-  for (const document of documents) {
-    if (await notebook.canSeeDocument(document)) documentTitles.set(document.id, document.title)
-  }
+  const documentTitles = new Map(
+    documents.flatMap((document) =>
+      document && notebook?.canSeeDocument(document) ? [[document.id, document.title] as const] : []
+    )
+  )
   return {
     resolveActivity: (id) => activityTitles.get(id) || undefined,
     resolveMention: (kind, id) =>
@@ -67,8 +92,9 @@ export const readContent = async (
   owner: ContentOwner,
   options: { includeBlockIds?: boolean } = {}
 ) => {
-  const [{ ydoc, head }, resolvers] = await Promise.all([loadDoc(ctx, owner), labelResolvers(ctx)])
+  const { ydoc, head } = await loadDoc(ctx, owner)
   try {
+    const resolvers = await labelResolvers(ctx, ydoc)
     const { markdown, unsupportedSchema } = serializeYDocToMarkdown(ydoc, {
       ...resolvers,
       includeBlockIds: options.includeBlockIds ?? false,
@@ -137,7 +163,7 @@ export const assertExpectedHead = (
   ydoc: Y.Doc,
   head: string,
   expectedHead: string | undefined,
-  resolvers: Awaited<ReturnType<typeof labelResolvers>>
+  resolvers: LabelResolvers
 ) => {
   if (expectedHead === undefined || expectedHead === head) return
   const { markdown } = serializeYDocToMarkdown(ydoc, resolvers)
@@ -162,8 +188,9 @@ export const writeContent = async (
     })
   }
   const patch = (edit.patch ?? []).map(toContentPatchOp)
-  const [{ ydoc, head }, resolvers] = await Promise.all([loadDoc(ctx, owner), labelResolvers(ctx)])
+  const { ydoc, head } = await loadDoc(ctx, owner)
   try {
+    const resolvers = await labelResolvers(ctx, ydoc)
     assertExpectedHead(ydoc, head, edit.expectedHead, resolvers)
     const options = { ...resolvers, allowDeletingRichBlocks: edit.allowDeletingRichBlocks ?? false }
     const delta =

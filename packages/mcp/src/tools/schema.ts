@@ -19,8 +19,8 @@ import {
 } from "@knight-os/data"
 import { atomically, type McpServerContext } from "../context"
 import type { ToolRegistrar } from "../define-tool"
-import { McpToolError } from "../errors"
-import { allowedAreaSet, assertCanManageSchema } from "../policy"
+import { McpToolError, scopeForbidden } from "../errors"
+import { allowedAreaSet, assertCanManageSchema, isAllAreas } from "../policy"
 import {
   loadSchemaLookups,
   resolveActivityField,
@@ -131,11 +131,14 @@ const linkInlineField = async (
   input: z.infer<typeof inlineFieldSchema>
 ) => {
   const lookups = await loadSchemaLookups(ctx)
-  const name = input.field ?? input.name
+  if (input.field !== undefined) {
+    const existing = await resolveActivityField(ctx, input.field, undefined, lookups)
+    await linkFieldToType(ctx.useCaseContext, { typeId, fieldId: existing.id })
+    return
+  }
+  const name = input.name
   if (!name) throw new McpToolError("INVALID_ARGUMENTS", "Each field needs field or name.")
-  const existing =
-    lookups.fields.find((field) => field.id === name) ??
-    lookups.fields.find((field) => field.name.toLowerCase() === name.trim().toLowerCase())
+  const existing = lookups.fields.find((field) => field.name.toLowerCase() === name.trim().toLowerCase())
   if (existing) {
     await linkFieldToType(ctx.useCaseContext, { typeId, fieldId: existing.id })
     return
@@ -154,7 +157,7 @@ const linkInlineField = async (
 
 // An area-scoped token counts only what its areas hold; workspace totals would tell it how
 // much lives in areas it can't see.
-const countsInScope = async (ctx: McpServerContext, types: readonly ActivityTypeRow[]) => {
+export const countsInScope = async (ctx: McpServerContext, types: readonly ActivityTypeRow[]) => {
   const { repos } = ctx.useCaseContext
   const allowed = allowedAreaSet(ctx.scope)
   if (allowed === null) {
@@ -297,9 +300,15 @@ export const registerSchemaTools = (register: ToolRegistrar) => {
             field = (await renameActivityField(uc, { fieldId: field.id, name: args.name })) ?? field
           }
           if (args.options) {
-            field =
-              (await setFieldOptions(uc, { fieldId: field.id, options: editedOptions(field, args.options) })) ??
-              field
+            const options = editedOptions(field, args.options)
+            const kept = new Set(options.flatMap((option) => (option.id ? [option.id] : [])))
+            if (!isAllAreas(tctx.scope) && field.options.some((option) => !kept.has(option.id))) {
+              throw scopeForbidden(
+                "Removing an option clears it on activities in every area, so it needs a token that covers all areas.",
+                "Add or rename options instead, or tell the user to remove it in the app."
+              )
+            }
+            field = (await setFieldOptions(uc, { fieldId: field.id, options })) ?? field
           }
         } else {
           if (!args.name || !args.kind) {

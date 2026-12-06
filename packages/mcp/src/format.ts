@@ -7,6 +7,7 @@ import {
   type GoalRow,
 } from "@knight-os/data"
 import type { McpServerContext } from "./context"
+import { isAllAreas, isAreaAllowed } from "./policy"
 import { toReadableFieldValue, type SchemaLookups } from "./resolvers"
 
 const base = (ctx: McpServerContext) =>
@@ -35,6 +36,8 @@ export type Directory = {
   areas: ReadonlyMap<string, AreaRow>
   goals: ReadonlyMap<string, GoalRow>
   lookups: SchemaLookups
+  // Each activity's area, for area-scoped tokens only: a parent in another area stays unnamed.
+  activityAreas: ReadonlyMap<string, string> | null
 }
 
 export const loadDirectory = async (
@@ -42,19 +45,27 @@ export const loadDirectory = async (
   lookups: SchemaLookups
 ): Promise<Directory> => {
   const { repos } = ctx.useCaseContext
-  const [areas, goals] = await Promise.all([
+  const [areas, goals, activities] = await Promise.all([
     repos.areas.list(),
     ctx.scope.includeGoals ? repos.goals.list() : Promise.resolve([]),
+    isAllAreas(ctx.scope) ? Promise.resolve(null) : repos.activities.list(),
   ])
   return {
     areas: new Map(areas.map((area) => [area.id, area])),
     goals: new Map(goals.map((goal) => [goal.id, goal])),
     lookups,
+    activityAreas: activities && new Map(activities.map((row) => [row.id, row.areaId])),
   }
 }
 
 export const keyOfActivity = (directory: Directory, row: Pick<ActivityRow, "areaId" | "number">) =>
   activityKey(directory.areas.get(row.areaId)?.key ?? "?", row.number)
+
+const parentIdInScope = (ctx: McpServerContext, directory: Directory, row: ActivityRow) => {
+  if (row.parentId === null || directory.activityAreas === null) return row.parentId
+  const areaId = directory.activityAreas.get(row.parentId)
+  return areaId !== undefined && isAreaAllowed(ctx.scope, areaId) ? row.parentId : null
+}
 
 const fieldsShownOn = (directory: Directory, row: ActivityRow) => {
   const typeFields = directory.lookups.fieldsOfType(row.typeId)
@@ -79,7 +90,7 @@ export const activitySummary = (ctx: McpServerContext, directory: Directory, row
     typeId: row.typeId,
     goal: goal?.title,
     goalId: ctx.scope.includeGoals ? row.goalId : null,
-    parentId: row.parentId,
+    parentId: parentIdInScope(ctx, directory, row),
     dueDate: row.dueDate,
     timer: row.timer,
     series: row.series || null,

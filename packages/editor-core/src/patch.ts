@@ -1,6 +1,7 @@
 import type { Node } from "prosemirror-model"
 import {
   prosemirrorToYXmlFragment,
+  updateYFragment,
   yXmlFragmentToProseMirrorRootNode,
 } from "y-prosemirror"
 import * as Y from "yjs"
@@ -131,6 +132,34 @@ const inheritIds = (from: Node, into: Node): Node => {
   return into.type.create({ ...into.attrs, id }, children, into.marks)
 }
 
+const MAX_LCS_CELLS = 250_000
+const GREEDY_WINDOW = 64
+
+// Past MAX_LCS_CELLS the table would cost too much memory; a forward scan that looks a short
+// way ahead for each item still keeps long unchanged runs paired.
+const greedyPairs = <T>(
+  left: readonly T[],
+  right: readonly T[],
+  equal: (a: T, b: T) => boolean,
+  start: number,
+  leftEnd: number,
+  rightEnd: number
+) => {
+  const pairs: [number, number][] = []
+  let j = start
+  for (let i = start; i < leftEnd && j < rightEnd; i++) {
+    const limit = Math.min(rightEnd, j + GREEDY_WINDOW)
+    for (let k = j; k < limit; k++) {
+      if (equal(left[i] as T, right[k] as T)) {
+        pairs.push([i, k])
+        j = k + 1
+        break
+      }
+    }
+  }
+  return pairs
+}
+
 const lcsPairs = <T>(
   left: readonly T[],
   right: readonly T[],
@@ -158,6 +187,13 @@ const lcsPairs = <T>(
   for (let i = 0; i < start; i++) pairs.push([i, i])
   const rows = leftEnd - start
   const cols = rightEnd - start
+  if (rows * cols > MAX_LCS_CELLS) {
+    pairs.push(...greedyPairs(left, right, equal, start, leftEnd, rightEnd))
+    for (let k = 0; k < left.length - leftEnd; k++) {
+      pairs.push([leftEnd + k, rightEnd + k])
+    }
+    return pairs
+  }
   const table = new Uint32Array((rows + 1) * (cols + 1))
   const at = (i: number, j: number) => table[i * (cols + 1) + j] ?? 0
   for (let i = rows - 1; i >= 0; i--) {
@@ -543,6 +579,21 @@ const diffSteps = (before: readonly Node[], after: readonly Node[]) => {
   return steps
 }
 
+// A rewritten textblock that keeps its type and id is edited where it stands, so a
+// collaborator typing in the same paragraph merges with it and relative positions in the
+// untouched text stay valid.
+const isInPlaceEdit = (old: Node | undefined, next: Node | undefined) =>
+  old !== undefined &&
+  next !== undefined &&
+  old.isTextblock &&
+  old.type === next.type &&
+  blockIdOf(old) !== null &&
+  blockIdOf(old) === blockIdOf(next)
+
+const editInPlace = (ydoc: Y.Doc, element: Y.XmlElement, node: Node) => {
+  updateYFragment(ydoc, element, node, { mapping: new Map(), isOMark: new Map() })
+}
+
 const ensureBody = (blocks: Node[]) =>
   blocks.length ? blocks : [coreNodes.paragraph.create()]
 
@@ -567,20 +618,34 @@ const commitBody = (
   const collect = (update: Uint8Array) => updates.push(update)
   ydoc.on("updateV2", collect)
   try {
-    seedDocument(ydoc)
-    if (steps.length) {
+    // One transaction, so a fresh document's seed and body land as a single update.
+    ydoc.transact(() => {
+      seedDocument(ydoc)
+      if (!steps.length) return
       const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
-      ydoc.transact(() => {
-        let shift = 0
-        for (const step of steps) {
-          const at = 1 + step.deleteAt + shift
-          if (step.deleteCount) fragment.delete(at, step.deleteCount)
-          if (step.insert.length) fragment.insert(at, toYElements(step.insert))
-          shift += step.insert.length - step.deleteCount
+      let shift = 0
+      for (const step of steps) {
+        const at = 1 + step.deleteAt + shift
+        const olds = before.blocks.slice(step.deleteAt, step.deleteAt + step.deleteCount)
+        const inPlace =
+          step.deleteCount === step.insert.length &&
+          olds.every((old, index) => isInPlaceEdit(old, step.insert[index]))
+        const elements = inPlace
+          ? olds.map((_, index) => fragment.get(at + index))
+          : []
+        if (inPlace && elements.every((each) => each instanceof Y.XmlElement)) {
+          elements.forEach((element, index) => {
+            const node = step.insert[index]
+            if (element instanceof Y.XmlElement && node) editInPlace(ydoc, element, node)
+          })
+          continue
         }
-        stampSchemaVersion(ydoc, SCHEMA_VERSION)
-      })
-    }
+        if (step.deleteCount) fragment.delete(at, step.deleteCount)
+        if (step.insert.length) fragment.insert(at, toYElements(step.insert))
+        shift += step.insert.length - step.deleteCount
+      }
+      stampSchemaVersion(ydoc, SCHEMA_VERSION)
+    })
   } finally {
     ydoc.off("updateV2", collect)
   }

@@ -1,7 +1,6 @@
 import { appendFile, mkdir } from "node:fs/promises"
 import { dirname } from "node:path"
 import type { AuthUser } from "@knight-os/auth"
-import { findUserById } from "@knight-os/auth/data-access"
 import { verifyMcpApiKey } from "@knight-os/auth/services"
 import { getAppBaseUrl } from "@knight-os/auth/utils"
 import {
@@ -11,6 +10,7 @@ import {
 import { createUseCaseContext } from "@knight-os/data"
 import {
   handleMcpHttpRequest,
+  readMcpRequestBody,
   type McpServerContext,
   type McpTelemetryEvent,
   type McpToolMode,
@@ -26,9 +26,11 @@ import { releaseAfterResponse } from "#trpc/data-context"
 
 export type McpTelemetryRecord = McpTelemetryEvent & { scenario?: string }
 
+// What goes to the JSONL file: argument names only, never their values.
+export type McpTelemetryLine = Omit<McpTelemetryRecord, "args"> & { argKeys: string[] }
+
 export type WorkspaceMcpDeps = {
   verifyKey?: typeof verifyMcpApiKey
-  findUser?: (id: string) => Promise<AuthUser | null>
   registry?: Pick<WorkspaceRegistry, "acquire">
   getWorkspaceGeneralSettings?: (
     workspaceId: string,
@@ -36,11 +38,18 @@ export type WorkspaceMcpDeps = {
   ) => Promise<WorkspaceGeneralSettings | null>
   appBaseUrl?: string
   allowedOrigins?: string
+  allowedHosts?: string
+  production?: boolean
   telemetryPath?: string
   onTelemetry?: (record: McpTelemetryRecord) => void | Promise<void>
+  maxRequestBytes?: number
 }
 
-const LOOPBACK_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i
+const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"])
+const CORS_ALLOW_HEADERS =
+  "authorization, content-type, accept, mcp-protocol-version, mcp-session-id, last-event-id, x-mcp-scenario"
+const CORS_ALLOW_METHODS = "GET, POST, DELETE, OPTIONS"
+const CORS_EXPOSE_HEADERS = "mcp-session-id, www-authenticate"
 const BEARER = /^bearer\s+(.+)$/i
 const SCENARIO_MAX_LENGTH = 120
 
@@ -48,29 +57,73 @@ const readGeneralSettings = async (workspaceId: string, user: AuthUser) =>
   (await new WorkspaceSettingsRepository(await getAppDb(), { user }).byWorkspaceId(workspaceId))
     ?.general ?? null
 
-const originOf = (value: string) => {
+const originOf = (value: string) => urlOf(value)?.origin ?? null
+
+const listOf = (value: string | undefined) =>
+  (value ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+
+const isLoopbackHostname = (hostname: string) => LOOPBACK_HOSTNAMES.has(hostname.toLowerCase())
+
+const urlOf = (value: string) => {
   try {
-    return new URL(value).origin
+    return new URL(value)
   } catch {
     return null
   }
 }
 
-const isOriginAllowed = (
-  origin: string,
-  appBaseUrl: string,
+type Guard = {
+  appBaseUrl: string
   allowedOrigins: string | undefined
-) => {
-  if (LOOPBACK_ORIGIN.test(origin)) return true
-  const normalized = originOf(origin)
-  if (!normalized) return false
-  const allowed = [
-    appBaseUrl,
-    ...(allowedOrigins ?? "").split(",").map((entry) => entry.trim()),
-  ]
-    .filter(Boolean)
-    .map(originOf)
-  return allowed.includes(normalized)
+  allowedHosts: string | undefined
+  // Loopback origins and hosts only when the app itself is served there, or outside production.
+  loopbackAllowed: boolean
+}
+
+const isOriginAllowed = (origin: string, guard: Guard) => {
+  const url = urlOf(origin)
+  if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) return false
+  if (guard.loopbackAllowed && isLoopbackHostname(url.hostname)) return true
+  const allowed = [guard.appBaseUrl, ...listOf(guard.allowedOrigins)].map(originOf)
+  return allowed.includes(url.origin)
+}
+
+// The authority the request was sent to, checked even without an Origin header, so a page on
+// a rebinding DNS name can't reach the endpoint through the user's own browser.
+const isHostAllowed = (request: Request, guard: Guard) => {
+  const allowed = new Set(
+    [urlOf(guard.appBaseUrl)?.host, ...listOf(guard.allowedHosts)].flatMap((host) =>
+      host ? [host.toLowerCase()] : []
+    )
+  )
+  const fits = (authority: string) => {
+    const url = urlOf(`http://${authority}`)
+    if (!url) return false
+    if (guard.loopbackAllowed && isLoopbackHostname(url.hostname)) return true
+    return allowed.has(url.host.toLowerCase()) || allowed.has(authority.toLowerCase())
+  }
+  const header = request.headers.get("host")
+  const authorities = [urlOf(request.url)?.host, header].flatMap((each) => (each ? [each] : []))
+  return authorities.length > 0 && authorities.every(fits)
+}
+
+const corsHeaders = (origin: string) => ({
+  "Access-Control-Allow-Origin": origin,
+  "Access-Control-Allow-Headers": CORS_ALLOW_HEADERS,
+  "Access-Control-Allow-Methods": CORS_ALLOW_METHODS,
+  "Access-Control-Expose-Headers": CORS_EXPOSE_HEADERS,
+  "Access-Control-Max-Age": "600",
+  Vary: "Origin",
+})
+
+const withCors = (response: Response, origin: string | null) => {
+  if (origin === null) return response
+  const headers = new Headers(response.headers)
+  for (const [name, value] of Object.entries(corsHeaders(origin))) headers.set(name, value)
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
 }
 
 const bearerTokenOf = (request: Request) => {
@@ -78,6 +131,12 @@ const bearerTokenOf = (request: Request) => {
   const token = header ? BEARER.exec(header)?.[1]?.trim() : undefined
   return token || null
 }
+
+const forbiddenHost = () =>
+  Response.json(
+    { error: "FORBIDDEN_HOST", message: "Host not allowed." },
+    { status: 403 }
+  )
 
 const forbiddenOrigin = () =>
   Response.json(
@@ -109,19 +168,24 @@ const invalidMode = () =>
     { status: 400 }
   )
 
+// Args stay out of the log and the telemetry file: they carry note bodies and other
+// workspace content.
+const withoutArgs = (record: McpTelemetryRecord): McpTelemetryLine => {
+  const { args, ...rest } = record
+  return { ...rest, argKeys: Object.keys(args) }
+}
+
 const appendTelemetryLine = async (path: string, record: McpTelemetryRecord) => {
   try {
     await mkdir(dirname(path), { recursive: true })
-    await appendFile(path, `${JSON.stringify(record)}\n`)
+    await appendFile(path, `${JSON.stringify(withoutArgs(record))}\n`)
   } catch (err) {
     logger.warn({ err, path }, "MCP telemetry line could not be written")
   }
 }
 
-// Args stay out of the server log: they carry note bodies and other workspace content.
 const logToolCall = (record: McpTelemetryRecord) => {
-  const { args, ...rest } = record
-  logger.info({ ...rest, argKeys: Object.keys(args) }, "MCP tool call")
+  logger.info(withoutArgs(record), "MCP tool call")
 }
 
 export const handleWorkspaceMcpRequest = async (
@@ -130,31 +194,50 @@ export const handleWorkspaceMcpRequest = async (
 ): Promise<Response> => {
   const {
     verifyKey = verifyMcpApiKey,
-    findUser = findUserById,
     registry = workspaceRegistry,
     getWorkspaceGeneralSettings = readGeneralSettings,
     allowedOrigins = process.env.MCP_ALLOWED_ORIGINS,
+    allowedHosts = process.env.MCP_ALLOWED_HOSTS,
+    production = process.env.NODE_ENV === "production",
     telemetryPath = process.env.MCP_TELEMETRY_LOG,
     onTelemetry,
+    maxRequestBytes,
   } = deps
   const appBaseUrl = deps.appBaseUrl ?? getAppBaseUrl()
-
-  const origin = request.headers.get("origin")
-  if (origin !== null && !isOriginAllowed(origin, appBaseUrl, allowedOrigins)) {
-    return forbiddenOrigin()
+  const appUrl = urlOf(appBaseUrl)
+  const guard: Guard = {
+    appBaseUrl,
+    allowedOrigins,
+    allowedHosts,
+    loopbackAllowed: !production || (appUrl !== null && isLoopbackHostname(appUrl.hostname)),
   }
 
+  if (!isHostAllowed(request, guard)) return forbiddenHost()
+
+  const origin = request.headers.get("origin")
+  if (origin !== null && !isOriginAllowed(origin, guard)) {
+    return forbiddenOrigin()
+  }
+  const respond = (response: Response) => withCors(response, origin)
+
+  if (request.method === "OPTIONS") return respond(new Response(null, { status: 204 }))
+
   const mode = modeOf(request)
-  if (!mode) return invalidMode()
+  if (!mode) return respond(invalidMode())
 
   const token = bearerTokenOf(request)
-  if (!token) return unauthorized("Send an API key as Authorization: Bearer <key>.")
+  if (!token) return respond(unauthorized("Send an API key as Authorization: Bearer <key>."))
 
   const verified = await verifyKey(token)
-  if (!verified) return unauthorized("The API key is invalid, expired or revoked.")
+  if (!verified) return respond(unauthorized("The API key is invalid, expired or revoked."))
+  const { user } = verified
 
-  const user = await findUser(verified.userId)
-  if (!user) return unauthorized("The API key is invalid, expired or revoked.")
+  let parsedBody: unknown
+  if (request.method === "POST") {
+    const read = await readMcpRequestBody(request, maxRequestBytes)
+    if (!read.ok) return respond(read.response)
+    parsedBody = read.body
+  }
 
   const general =
     (await getWorkspaceGeneralSettings(verified.workspace.id, user)) ??
@@ -188,8 +271,8 @@ export const handleWorkspaceMcpRequest = async (
         await onTelemetry?.(record)
       },
     }
-    const response = await handleMcpHttpRequest(request, ctx)
-    return releaseAfterResponse(response, release)
+    const response = await handleMcpHttpRequest(request, ctx, { parsedBody })
+    return releaseAfterResponse(respond(response), release)
   } catch (error) {
     release()
     throw error

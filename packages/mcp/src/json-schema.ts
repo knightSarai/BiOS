@@ -77,31 +77,31 @@ export const inlineCheapDefinitions = (json: JsonSchema): JsonSchema => {
     const [id, definition] = cheap
     const remaining = Object.fromEntries(Object.entries(definitions).filter(([each]) => each !== id))
     const { definitions: _definitions, ...rest } = current
+    if (!isJsonSchema(definition)) return current
     const next = replaceRef(
       Object.keys(remaining).length > 0 ? { ...rest, definitions: remaining } : rest,
       id,
-      definition as JsonSchema
+      definition
     )
-    current = next as JsonSchema
+    if (!isJsonSchema(next)) return current
+    current = next
   }
 }
 
 const isEmptySchema = (value: unknown) => isJsonSchema(value) && Object.keys(value).length === 0
 
-const stripNested = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(stripNested)
-  if (!isJsonSchema(value)) return value
-  return Object.fromEntries(
+const stripNested = (value: JsonSchema): JsonSchema =>
+  Object.fromEntries(
     Object.entries(value)
-      .filter(([key, each]) => !(key === "additionalProperties" && (each === false || isEmptySchema(each))))
-      .map(([key, each]) => [key, stripNested(each)])
+      .filter(([key, each]) => !(key === "additionalProperties" && isEmptySchema(each)))
+      .map(([key, each]) => [key, stripValue(each)])
   )
+
+const stripValue = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(stripValue)
+  return isJsonSchema(value) ? stripNested(value) : value
 }
 
-// additionalProperties: {} is the default. Nested additionalProperties: false is left to the
-// strict parse, which names the stray key; the root keeps it, so the model sees arguments are strict.
-export const stripSchemaNoise = (json: JsonSchema): JsonSchema => {
-  const { additionalProperties, ...rest } = json
-  const stripped = stripNested(rest) as JsonSchema
-  return additionalProperties === false ? { ...stripped, additionalProperties } : stripped
-}
+// additionalProperties: {} is the default and says nothing. additionalProperties: false stays
+// at every level, so the model sees nested objects are as strict as the arguments.
+export const stripSchemaNoise = (json: JsonSchema): JsonSchema => stripNested(json)

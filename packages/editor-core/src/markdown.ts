@@ -34,8 +34,6 @@ const randomBlockId = () =>
 const BLOCK_ID_COMMENT = /^\s*<!--\s*b:(\S+?)\s*-->\s*$/
 const EMPTY_PARAGRAPH = "<p></p>"
 
-// Serialization
-
 const escapeAttr = (value: string) =>
   value
     .replaceAll("&", "&amp;")
@@ -49,14 +47,16 @@ const escapeHtmlText = (value: string) =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll("\n", "&#10;")
+    .replaceAll("\r", "&#13;")
 
 const ENTITY_LIKE = /&(?=#\d+;|#x[0-9a-f]+;|[a-z][a-z0-9]*;)/gi
 
+const escapeEntities = (value: string) => value.replace(ENTITY_LIKE, "\\&")
+
 const escapeText = (value: string) =>
-  value
-    .replace(/[\\*_~`[\]<>]/g, (char) => `\\${char}`)
-    .replace(ENTITY_LIKE, "\\&")
+  escapeEntities(value.replace(/[\\*_~`[\]<>]/g, (char) => `\\${char}`))
     .replaceAll("\n", "&#10;")
+    .replaceAll("\r", "&#13;")
     .replaceAll("\t", "&#9;")
 
 const encodeSpaces = (spaces: string) =>
@@ -107,10 +107,11 @@ const openMark = (mark: Mark, mode: InlineMode) => {
   return ""
 }
 
+// Escaped before entity-like spans are, so the backslash an entity escape adds stays single.
 const linkDestination = (href: string) =>
   /[\s()<>]/.test(href)
-    ? `<${href.replace(/[<>\\]/g, (char) => `\\${char}`)}>`
-    : href.replace(/\\/g, "\\\\")
+    ? `<${escapeEntities(href.replace(/[<>\\]/g, (char) => `\\${char}`))}>`
+    : escapeEntities(href.replace(/\\/g, "\\\\"))
 
 const closeMark = (mark: Mark, mode: InlineMode) => {
   const name = mark.type.name
@@ -158,7 +159,8 @@ const serializeInlineWith = (
     }
   }
   block.forEach((child, _offset, index) => {
-    const marks = child.isText ? child.marks : []
+    const marks =
+      child.isText || child.type === coreNodes.hard_break ? child.marks : []
     let keep = 0
     while (
       keep < active.length &&
@@ -177,8 +179,9 @@ const serializeInlineWith = (
     if (child.isText) {
       const value = child.text ?? ""
       if (code) {
+        // A code span reads a line break as a space, so one holding a break is a tag.
         out +=
-          mode === "markdown"
+          mode === "markdown" && !/[\r\n]/.test(value)
             ? codeSpan(value)
             : `<code>${escapeHtmlText(value)}</code>`
       } else {
@@ -223,6 +226,8 @@ const childrenOf = (node: Node) => {
   return children
 }
 
+// A break in the item's first paragraph continues on an indented line, so the item reads
+// back whole instead of ending at the break.
 const serializeListItem = (
   item: Node,
   marker: string,
@@ -233,7 +238,10 @@ const serializeListItem = (
   const [first, ...rest] = childrenOf(item)
   const head =
     first && first.type === coreNodes.paragraph && first.childCount > 0
-      ? `${marker} ${serializeInline(first, options)}`
+      ? serializeInline(first, options)
+          .split("\n")
+          .map((line, index) => (index === 0 ? `${marker} ${line}` : indent + line))
+          .join("\n")
       : marker
   const tail = first && first.type !== coreNodes.paragraph ? [first, ...rest] : rest
   const body = tail.length
@@ -273,6 +281,15 @@ const serializeList = (
   return items.join(isTight(list) ? "\n" : "\n\n")
 }
 
+const MERMAID_INFO = "mermaid"
+
+// A code block whose language is "mermaid" spells it with an entity, so it reads back as code
+// rather than as a diagram; other renderers still decode it to "mermaid".
+const codeInfo = (language: string) => {
+  const escaped = escapeEntities(language.replaceAll("\\", "\\\\")).replaceAll("`", "&#96;")
+  return language === MERMAID_INFO ? `&#109;${escaped.slice(1)}` : escaped
+}
+
 const fencedCode = (info: string, content: string) => {
   const fence = backtickFence(content, 3)
   return content
@@ -308,9 +325,9 @@ const serializeBlock = (
         .map((line) => (line ? `> ${line}` : ">"))
         .join("\n")
     case "code_block":
-      return fencedCode(node.attrs.language as string, node.textContent)
+      return fencedCode(codeInfo(node.attrs.language as string), node.textContent)
     case "mermaid":
-      return fencedCode("mermaid", node.textContent)
+      return fencedCode(MERMAID_INFO, node.textContent)
     case "horizontal_rule":
       return "---"
     case "drawing": {
@@ -406,8 +423,6 @@ const serializeYDocToMarkdown = (
     unsupportedSchema: false,
   }
 }
-
-// Inline parsing
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: "&",
@@ -713,16 +728,23 @@ const linkTailParser = (src: string) => {
       index
     )
 
+  // Escapes and entities are read in one pass, so an escaped "&" stays literal.
   const unescape = (from: number, to: number) => {
     let out = ""
     for (let index = from; index < to; ) {
       if (src[index] === "\\" && ASCII_PUNCTUATION.test(src[index + 1] ?? "")) {
         out += src[index + 1]
         index += 2
-      } else {
-        out += src[index]
-        index++
+        continue
       }
+      const entity = src[index] === "&" ? decodeEntityAt(src, index) : null
+      if (entity && index + entity.length <= to) {
+        out += entity.text
+        index += entity.length
+        continue
+      }
+      out += src[index]
+      index++
     }
     return out
   }
@@ -744,7 +766,7 @@ const linkTailParser = (src: string) => {
       index = skipBlank(end + 1)
     }
     if (src[index] !== ")") return null
-    return { href: decodeEntities(unescape(hrefFrom, hrefTo)), end: index + 1 }
+    return { href: unescape(hrefFrom, hrefTo), end: index + 1 }
   }
 }
 
@@ -1118,7 +1140,7 @@ const flattenInline = (
         }
         break
       case "br":
-        out.push(coreNodes.hard_break.create())
+        out.push(coreNodes.hard_break.create(null, null, marks))
         break
       case "atom":
         out.push(item.node)
@@ -1140,8 +1162,6 @@ const flattenInline = (
 }
 
 const parseInline = (src: string) => flattenInline(tokenizeInline(src), [], [])
-
-// Block parsing
 
 type BuildContext = {
   existingDrawings: ReadonlyMap<string, string | null>
@@ -1192,8 +1212,32 @@ const DRAWING = /^ {0,3}<bios-drawing\b([^>]*?)\/?>(?:\s*<\/bios-drawing>)?\s*$/
 const DETAILS_OPEN = /^ {0,3}<details\b([^>]*)>(.*)$/i
 const DETAILS_CLOSE = /^ {0,3}<\/details>\s*$/i
 const SUMMARY = /^\s*<summary>(.*)<\/summary>\s*$/i
-const LIST_MARKER = /^( {0,3})([-*+]|\d{1,9}[.)])([ \t]+|$)/
+// Wider than CommonMark's nine digits, so a list the editor numbers from a large start reads
+// back as a list.
+const LIST_MARKER = /^( {0,3})([-*+]|\d{1,15}[.)])([ \t]+|$)/
 const EMPTY_PARAGRAPH_LINE = /^ {0,3}<p>\s*<\/p>\s*$/i
+
+// Backslash escapes and entities in one pass, as in link destinations.
+const decodeInfo = (info: string) => {
+  let out = ""
+  for (let index = 0; index < info.length; ) {
+    const char = info[index] ?? ""
+    if (char === "\\" && ASCII_PUNCTUATION.test(info[index + 1] ?? "")) {
+      out += info[index + 1]
+      index += 2
+      continue
+    }
+    const entity = char === "&" ? decodeEntityAt(info, index) : null
+    if (entity) {
+      out += entity.text
+      index += entity.length
+      continue
+    }
+    out += char
+    index++
+  }
+  return out
+}
 
 const fenceInfo = (line: string) => {
   const match = FENCE_OPEN.exec(line)
@@ -1427,11 +1471,10 @@ function parseBlockLines(lines: LineView, context: BuildContext): Node[] {
       index++
       const content = body.join("\n")
       const text = content ? [coreSchema.text(content)] : []
-      const rawInfo = fence.info.replace(/\\([!-/:-@[-`{-~])/g, "$1")
       push(
-        rawInfo === "mermaid"
+        fence.info === MERMAID_INFO
           ? coreNodes.mermaid.create(null, text)
-          : coreNodes.code_block.create({ language: decodeEntities(rawInfo) }, text)
+          : coreNodes.code_block.create({ language: decodeInfo(fence.info) }, text)
       )
       continue
     }
@@ -1511,7 +1554,9 @@ function parseBlockLines(lines: LineView, context: BuildContext): Node[] {
         while (index < viewLength(lines)) {
           const next = viewLine(lines, index)
           if (isBlank(next)) {
-            itemLines.push("")
+            // A whitespace-only line keeps what's past the item's indent: inside a code
+            // block it is content.
+            itemLines.push(indentOf(next) >= current.contentIndent ? next.slice(current.contentIndent) : "")
             index++
             continue
           }
@@ -1567,11 +1612,27 @@ function parseBlockLines(lines: LineView, context: BuildContext): Node[] {
   return blocks
 }
 
-const splitLines = (markdown: string) =>
-  markdown
+const expandLeadingTabs = (line: string) =>
+  line.replace(/^\t+/, (tabs) => "    ".repeat(tabs.length))
+
+// Leading tabs count as indentation everywhere block parsing measures it, but inside a fenced
+// code block they are content, so those lines stay as written.
+const splitLines = (markdown: string) => {
+  let fence: string | null = null
+  return markdown
     .replace(/\r\n?/g, "\n")
     .split("\n")
-    .map((line) => line.replace(/^\t+/, (tabs) => "    ".repeat(tabs.length)))
+    .map((raw) => {
+      if (fence !== null) {
+        if (isFenceClose(raw, fence)) fence = null
+        return raw
+      }
+      const line = expandLeadingTabs(raw)
+      const open = fenceInfo(line)
+      if (open) fence = open.fence
+      return line
+    })
+}
 
 const hasIdAttr = (node: Node) => "id" in node.attrs
 

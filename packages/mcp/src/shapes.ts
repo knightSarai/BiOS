@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from "zod"
 import {
   ACTIVITY_STATUSES,
   AREA_COLORS,
@@ -6,41 +6,41 @@ import {
   OWNER_KINDS,
   TIMER_SOUNDS,
   type AreaColor,
-} from "@knight-os/data";
-import { McpToolError } from "./errors";
+} from "@knight-os/data"
+import { McpToolError } from "./errors"
 
 // A refine, not .min(1): the check stays out of tools/list, which every session loads.
 export const nonEmpty = z
   .string()
   .trim()
-  .refine((value) => value.length > 0, "Must not be empty.");
+  .refine((value) => value.length > 0, "Must not be empty.")
 
-export const ref = nonEmpty;
+export const ref = nonEmpty
 
 // References are explained once in the server instructions, not on every argument.
-export const areaRef = ref;
-export const activityRef = ref;
-export const typeRef = ref;
-export const goalRef = ref;
-export const documentRef = ref;
-export const folderRef = ref;
+export const areaRef = ref
+export const activityRef = ref
+export const typeRef = ref
+export const goalRef = ref
+export const documentRef = ref
+export const folderRef = ref
 
 // The data layer's colour schema is a z.custom, which tools/list can't describe as JSON Schema.
 export const colorInputSchema = z.union([
   z.enum(AREA_COLORS),
   z.string().regex(/^#[0-9a-f]{6}$/),
-]);
+])
 
 export const toColor = (color: string): AreaColor => {
-  if (isHexColor(color)) return color;
-  const preset = AREA_COLORS.find((each) => each === color);
-  if (preset) return preset;
-  throw new McpToolError("INVALID_ARGUMENTS", `"${color}" is not a colour.`);
-};
+  if (isHexColor(color)) return color
+  const preset = AREA_COLORS.find((each) => each === color)
+  if (preset) return preset
+  throw new McpToolError("INVALID_ARGUMENTS", `"${color}" is not a colour.`)
+}
 
-export const statusSchema = z.enum(ACTIVITY_STATUSES);
+export const statusSchema = z.enum(ACTIVITY_STATUSES)
 
-export const timerSoundSchema = z.enum(TIMER_SOUNDS);
+export const timerSoundSchema = z.enum(TIMER_SOUNDS)
 
 export const timerInputSchema = z
   .strictObject({
@@ -55,20 +55,20 @@ export const timerInputSchema = z
         'A countdown needs seconds; a stopwatch ({mode:"up"}) takes none.',
     },
   )
-  .meta({ id: "timer" });
+  .meta({ id: "timer" })
 
-export type TimerInput = z.infer<typeof timerInputSchema>;
+export type TimerInput = z.infer<typeof timerInputSchema>
 
 export const toTimerConfig = (timer: TimerInput) => {
-  const sound = timer.sound ?? "none";
-  if (timer.mode === "up") return { mode: "up" as const, sound };
+  const sound = timer.sound ?? "none"
+  if (timer.mode === "up") return { mode: "up" as const, sound }
   if (timer.seconds === undefined) {
-    throw new McpToolError("INVALID_ARGUMENTS", "A countdown needs seconds.");
+    throw new McpToolError("INVALID_ARGUMENTS", "A countdown needs seconds.")
   }
-  return { mode: "down" as const, seconds: timer.seconds, sound };
-};
+  return { mode: "down" as const, seconds: timer.seconds, sound }
+}
 
-export const fieldValuesSchema = z.record(z.string(), z.unknown());
+export const fieldValuesSchema = z.record(z.string(), z.unknown())
 
 export const PATCH_OPS = [
   "replace",
@@ -80,48 +80,55 @@ export const PATCH_OPS = [
   "insert_before_block",
   "insert_after_block",
   "delete_block",
-] as const;
+] as const
 
 // One flat object instead of a union per op keeps tools/list small; content-bridge checks
 // which fields each op needs.
+export const MAX_BODY_LENGTH = 512_000
+
+const MAX_PATCH_TEXT_LENGTH = 128_000
+
+const patchText = z.string().max(MAX_PATCH_TEXT_LENGTH)
+
 export const contentPatchSchema = z.strictObject({
   op: z.enum(PATCH_OPS),
-  oldText: z.string().optional(),
-  newText: z.string().optional(),
+  oldText: patchText.optional(),
+  newText: patchText.optional(),
   replaceAll: z.boolean().optional(),
-  anchor: z.string().optional(),
-  text: z.string().optional(),
-  blockId: z.string().optional(),
-  markdown: z.string().optional(),
-});
+  anchor: patchText.optional(),
+  text: patchText.optional(),
+  blockId: z.string().max(64).optional(),
+  markdown: patchText.optional(),
+})
 
-export type ContentPatchInput = z.infer<typeof contentPatchSchema>;
+export type ContentPatchInput = z.infer<typeof contentPatchSchema>
 
 export const contentEditShape = {
-  content: z.string().optional().describe("Replaces the body."),
+  content: z.string().max(MAX_BODY_LENGTH).optional().describe("Replaces the body."),
   patch: z.array(contentPatchSchema).max(50).optional(),
   expectedHead: z.string().optional(),
   allowDeletingRichBlocks: z.boolean().optional(),
-};
+}
 
 export const ownerRefSchema = z.strictObject({
   kind: z.enum(OWNER_KINDS),
   ref,
-});
+})
 
 export const pageShape = {
   limit: z.number().int().min(1).max(200).optional(),
   cursor: z.string().optional(),
-};
+}
 
 export const projectionShape = {
   fields: z.array(z.string()).optional().describe("Keys to return per item."),
-};
+}
 
 export const compactShape = {
   compact: z.boolean().optional().describe("Rows as {columns, rows}."),
-};
+}
 
 export const confirmShape = {
   confirm: z.boolean().optional(),
-};
+  confirmationToken: z.string().optional(),
+}

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
-import type { McpTelemetryRecord } from "@knight-os/server/mcp"
+import type { McpTelemetryLine } from "@knight-os/server/mcp"
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url))
 const NO_SCENARIO = "(none)"
@@ -22,13 +22,21 @@ if (!existsSync(path)) {
 }
 
 // Lines written before modes existed have none: they are full-mode calls.
-type StoredRecord = Omit<McpTelemetryRecord, "mode"> & { mode?: McpTelemetryRecord["mode"] }
+type StoredRecord = Omit<McpTelemetryLine, "mode" | "argKeys"> & { mode?: McpTelemetryLine["mode"] }
 
-const isRecord = (value: unknown): value is StoredRecord =>
-  typeof value === "object" &&
-  value !== null &&
-  typeof (value as StoredRecord).tool === "string" &&
-  typeof (value as StoredRecord).responseBytes === "number"
+const isFiniteNumber = (value: unknown) => typeof value === "number" && Number.isFinite(value)
+
+const isRecord = (value: unknown): value is StoredRecord => {
+  if (typeof value !== "object" || value === null) return false
+  const fields = new Map(Object.entries(value))
+  return (
+    typeof fields.get("tool") === "string" &&
+    typeof fields.get("timestamp") === "string" &&
+    typeof fields.get("ok") === "boolean" &&
+    isFiniteNumber(fields.get("responseBytes")) &&
+    isFiniteNumber(fields.get("durationMs"))
+  )
+}
 
 let skipped = 0
 const records = readFileSync(path, "utf8")
@@ -50,7 +58,7 @@ const groups = Map.groupBy(records, (record) => record.scenario ?? NO_SCENARIO)
 
 const showMode = records.some((record) => record.mode !== "full")
 
-const summarize = (scenario: string, calls: McpTelemetryRecord[]) => {
+const summarize = (scenario: string, calls: (StoredRecord & { mode: McpTelemetryLine["mode"] })[]) => {
   const bytes = calls.reduce((sum, call) => sum + call.responseBytes, 0)
   return {
     scenario,

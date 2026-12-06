@@ -48,11 +48,12 @@ import {
 import {
   activityIdsInScope,
   assertActivityTreeInScope,
-  assertAreaAllowed,
+  assertTreeInScope,
   isAreaAllowed,
   loadNotebookScope,
 } from "../policy"
 import {
+  documentLocation,
   loadSchemaLookups,
   resolveActivity,
   resolveActivityField,
@@ -72,6 +73,7 @@ import {
   contentEditShape,
   fieldValuesSchema,
   goalRef,
+  MAX_BODY_LENGTH,
   nonEmpty,
   pageShape,
   projectionShape,
@@ -123,7 +125,7 @@ const childSchema: z.ZodType<ChildInput> = z.lazy(() =>
     dueDate: z.string().optional(),
     timer: timerInputSchema.optional(),
     fields: fieldValuesSchema.optional(),
-    content: z.string().optional(),
+    content: z.string().max(MAX_BODY_LENGTH).optional(),
     series: seriesSchema.optional(),
     children: z.array(childSchema).optional(),
   }).meta({ id: "child" })
@@ -256,6 +258,7 @@ const createdRefs = async (ctx: McpServerContext, directory: Directory, ids: rea
   return rows.map((row) => ({ id: row.id, key: keyOfActivity(directory, row), title: row.title }))
 }
 
+// Sub-activities in areas outside the token's scope are left out, with everything under them.
 const subActivityTree = async (ctx: McpServerContext, rootId: string, includeTree: boolean) => {
   const all = await listSubActivities(ctx.useCaseContext, { parentId: rootId })
   const inScope = await activityIdsInScope(ctx, all.map((row) => row.id))
@@ -287,7 +290,7 @@ const backlinksTo = async (ctx: McpServerContext, targetKey: `activity:${string}
     const [kind, id] = [link.sourceKey.slice(0, link.sourceKey.indexOf(":")), link.sourceKey.slice(link.sourceKey.indexOf(":") + 1)]
     if (kind === "document") {
       const document = await repos.documents.byId(id)
-      if (document && (await notebook.canSeeDocument(document))) {
+      if (document && notebook.canSeeDocument(document)) {
         out.push({ kind, id, title: document.title })
       }
     } else {
@@ -298,28 +301,63 @@ const backlinksTo = async (ctx: McpServerContext, targetKey: `activity:${string}
   return out
 }
 
-export const visibleEntityDocuments = async (
+export const inScopeEntityDocuments = async (
   ctx: McpServerContext,
   owner: { kind: "area" | "activity" | "goal"; id: string }
 ) => {
   const documents = await getEntityDocuments(ctx.useCaseContext, { owner })
   const notebook = await loadNotebookScope(ctx)
-  const visible = []
-  for (const document of [...documents.inFolder, ...documents.attached]) {
-    if (await notebook.canSeeDocument(document)) {
-      visible.push({ id: document.id, title: document.title, path: document.path.join(" / "), url: urls.document(ctx, document.id) })
-    }
-  }
-  return visible
+  return [...documents.inFolder, ...documents.attached]
+    .filter((document) => notebook.canSeeDocument(document))
+    .map((document) => ({
+      id: document.id,
+      title: document.title,
+      path: documentLocation(document, notebook).path,
+      url: urls.document(ctx, document.id),
+    }))
 }
 
-const descendantIds = async (ctx: McpServerContext, id: string) =>
-  (await listSubActivities(ctx.useCaseContext, { parentId: id })).map((row) => row.id)
-
 const moveTreeToArea = async (ctx: McpServerContext, id: string, areaId: string) => {
-  await assertActivityTreeInScope(ctx, id)
-  for (const each of [id, ...(await descendantIds(ctx, id))]) {
+  const descendants = await assertTreeInScope(ctx, id)
+  for (const each of [id, ...descendants.map((row) => row.id)]) {
     await moveActivityToArea(ctx.useCaseContext, { id: each, areaId })
+  }
+}
+
+const crossAreaParent = () =>
+  new McpToolError("INVALID_ARGUMENTS", "A sub-activity must be in the same area as its parent.", {
+    nextStep: "Pick a parent in the same area, or move the activity to the parent's area (omit area) first.",
+  })
+
+// Parent and child always share an area; resolves the parent a write would leave the activity with.
+const assertSameAreaAsParent = async (ctx: McpServerContext, parentId: string | null, areaId: string) => {
+  if (parentId === null) return
+  const parent = await ctx.useCaseContext.repos.activities.byId(parentId)
+  if (parent && parent.areaId !== areaId) throw crossAreaParent()
+}
+
+const MAX_PLANNED_NODES = 200
+const MAX_PLANNED_DEPTH = 10
+
+const plannedNodes = (node: { series?: { repeat: number }; children?: ChildInput[] }): number =>
+  1 +
+  (node.series ? node.series.repeat * 2 : 0) +
+  (node.children ?? []).reduce((sum, child) => sum + plannedNodes(child), 0)
+
+const plannedDepth = (children: readonly ChildInput[] | undefined): number =>
+  children && children.length > 0 ? 1 + Math.max(...children.map((child) => plannedDepth(child.children))) : 0
+
+// Checked before the write transaction opens, so an oversized plan never holds the database.
+const assertPlanBounds = (input: { series?: { repeat: number }; children?: ChildInput[] }) => {
+  if (plannedDepth(input.children) > MAX_PLANNED_DEPTH) {
+    throw new McpToolError("INVALID_ARGUMENTS", `children nest more than ${MAX_PLANNED_DEPTH} levels deep.`, {
+      nextStep: "Flatten the plan, or create the deeper steps in a second call.",
+    })
+  }
+  if (plannedNodes(input) > MAX_PLANNED_NODES) {
+    throw new McpToolError("INVALID_ARGUMENTS", `This plan creates more than ${MAX_PLANNED_NODES} activities.`, {
+      nextStep: "Split it across several calls, or use fewer series repeats.",
+    })
   }
 }
 
@@ -441,7 +479,7 @@ export const registerActivityTools = (register: ToolRegistrar) => {
           : await readContent(ctx, { kind: "activity", id: activity.id }, { includeBlockIds: args.includeBlockIds })
       const [subActivities, documents, backlinks, routine] = await Promise.all([
         subActivityTree(ctx, activity.id, args.includeTree ?? false),
-        visibleEntityDocuments(ctx, { kind: "activity", id: activity.id }),
+        inScopeEntityDocuments(ctx, { kind: "activity", id: activity.id }),
         backlinksTo(ctx, `activity:${activity.id}`),
         args.includeRoutine ? routineStateOf(ctx, activity.id) : Promise.resolve(null),
       ])
@@ -482,8 +520,9 @@ export const registerActivityTools = (register: ToolRegistrar) => {
       logged: z.array(spanSchema).max(50).optional().describe("Time already spent."),
       ...contentEditShape,
     },
-    run: async (args, ctx) =>
-      atomically(ctx, async (tctx) => {
+    run: async (args, ctx) => {
+      assertPlanBounds(args)
+      return atomically(ctx, async (tctx) => {
         const uc = tctx.useCaseContext
         const lookups = await loadSchemaLookups(tctx)
         const directory = await loadDirectory(tctx, lookups)
@@ -496,6 +535,7 @@ export const registerActivityTools = (register: ToolRegistrar) => {
           const parent = args.parent ? await resolveActivity(tctx, args.parent) : null
           if (parent) await assertActivityTreeInScope(tctx, parent.id)
           const area = args.area || !parent ? await resolveArea(tctx, args.area) : null
+          if (parent && area && parent.areaId !== area.id) throw crossAreaParent()
           const areaId = area?.id ?? parent!.areaId
           const goalId = args.goal ? (await resolveGoal(tctx, args.goal)).id : (parent?.goalId ?? null)
           const plan: PlanContext = { ctx: tctx, lookups, areaId, goalId, activities: [], contents: [] }
@@ -536,10 +576,18 @@ export const registerActivityTools = (register: ToolRegistrar) => {
               nextStep: "Use add_activity_series to add repeats under an existing activity.",
             })
           }
-          if (args.area) {
-            const area = await resolveArea(tctx, args.area)
-            if (area.id !== activity.areaId) await moveTreeToArea(tctx, id, area.id)
+          const targetArea = args.area ? (await resolveArea(tctx, args.area)).id : activity.areaId
+          const targetParent =
+            args.parent === undefined
+              ? activity.parentId
+              : args.parent === null
+                ? null
+                : (await resolveActivity(tctx, args.parent)).id
+          if (args.parent !== undefined && targetParent !== null) {
+            await assertActivityTreeInScope(tctx, targetParent)
           }
+          await assertSameAreaAsParent(tctx, targetParent, targetArea)
+          if (targetArea !== activity.areaId) await moveTreeToArea(tctx, id, targetArea)
           if (args.title !== undefined) await renameActivity(uc, { id, title: args.title })
           if (args.type !== undefined) {
             await changeActivityType(uc, { id, typeId: await typeIdOf(tctx, lookups, args.type) })
@@ -547,11 +595,7 @@ export const registerActivityTools = (register: ToolRegistrar) => {
           if (args.goal !== undefined) {
             await setActivityGoal(uc, { id, goalId: args.goal === null ? null : (await resolveGoal(tctx, args.goal)).id })
           }
-          if (args.parent !== undefined) {
-            const parentId = args.parent === null ? null : (await resolveActivity(tctx, args.parent)).id
-            if (parentId !== null) await assertActivityTreeInScope(tctx, parentId)
-            await setActivityParent(uc, { id, parentId })
-          }
+          if (args.parent !== undefined) await setActivityParent(uc, { id, parentId: targetParent })
           if (args.dueDate !== undefined) {
             await setActivityDueDate(uc, { id, dueDate: args.dueDate === null ? null : resolveCivilDate(tctx, args.dueDate) })
           }
@@ -594,7 +638,8 @@ export const registerActivityTools = (register: ToolRegistrar) => {
           contentHead: contentResult?.contentHead,
           created: others.length > 0 ? await createdRefs(tctx, directory, others) : undefined,
         }
-      }),
+      })
+    },
   })
 
   register({
@@ -671,10 +716,9 @@ export const registerActivityTools = (register: ToolRegistrar) => {
       atomically(ctx, async (tctx) => {
         const uc = tctx.useCaseContext
         const source = await resolveActivity(tctx, args.activity)
-        await assertActivityTreeInScope(tctx, source.id)
         const lookups = await loadSchemaLookups(tctx)
         const directory = await loadDirectory(tctx, lookups)
-        const sourceIds = [source.id, ...(await descendantIds(tctx, source.id))]
+        const sourceIds = [source.id, ...(await assertTreeInScope(tctx, source.id)).map((row) => row.id)]
         const copyIds = Object.fromEntries(sourceIds.map((id) => [id, uuidV7()]))
         const copy = await duplicateActivity(uc, { id: source.id, copyIds })
         if (!copy) throw new McpToolError("ACTIVITY_NOT_FOUND", "The activity is gone.")
@@ -755,15 +799,20 @@ export const registerActivityTools = (register: ToolRegistrar) => {
         if (!args.activity) throw new McpToolError("INVALID_ARGUMENTS", "Pass activity, or moveAllFromArea.")
         const activity = await resolveActivity(tctx, args.activity)
         await assertActivityTreeInScope(tctx, activity.id)
-        if (args.parent !== undefined) {
-          const parentId = args.parent === null ? null : (await resolveActivity(tctx, args.parent)).id
-          if (parentId !== null) await assertActivityTreeInScope(tctx, parentId)
-          await setActivityParent(tctx.useCaseContext, { id: activity.id, parentId })
+        const targetArea = args.area ? (await resolveArea(tctx, args.area)).id : activity.areaId
+        const targetParent =
+          args.parent === undefined
+            ? activity.parentId
+            : args.parent === null
+              ? null
+              : (await resolveActivity(tctx, args.parent)).id
+        if (args.parent !== undefined && targetParent !== null) {
+          await assertActivityTreeInScope(tctx, targetParent)
         }
-        if (args.area) {
-          const area = await resolveArea(tctx, args.area)
-          assertAreaAllowed(tctx.scope, area.id)
-          if (area.id !== activity.areaId) await moveTreeToArea(tctx, activity.id, area.id)
+        await assertSameAreaAsParent(tctx, targetParent, targetArea)
+        if (targetArea !== activity.areaId) await moveTreeToArea(tctx, activity.id, targetArea)
+        if (args.parent !== undefined) {
+          await setActivityParent(tctx.useCaseContext, { id: activity.id, parentId: targetParent })
         }
         return { activity: activitySummary(tctx, directory, await reload(tctx, activity.id)) }
       }),
@@ -782,32 +831,33 @@ export const registerActivityTools = (register: ToolRegistrar) => {
       status: statusSchema.optional(),
       recordTime: z.boolean().optional(),
     },
-    run: async (args, ctx) => {
-      const activity = await resolveActivity(ctx, args.activity)
-      await assertActivityTreeInScope(ctx, activity.id)
-      const recordedBefore = args.recordTime ? await recordedTimerSeconds(ctx, activity.id) : 0
-      const result = await setActivityStatus(ctx.useCaseContext, {
-        id: activity.id,
-        status: args.status ?? "done",
-        recordTime: args.recordTime,
-      })
-      if (!result) throw new McpToolError("ACTIVITY_NOT_FOUND", "The activity is gone.")
-      const recordedSeconds = args.recordTime
-        ? (await recordedTimerSeconds(ctx, activity.id)) - recordedBefore
-        : 0
-      const directory = await loadDirectory(ctx, await loadSchemaLookups(ctx))
-      return {
-        activity: activitySummary(ctx, directory, result.activity),
-        recordedMinutes: recordedSeconds > 0 ? Math.round(recordedSeconds / 6) / 10 : undefined,
-        discardedTime:
-          result.discarded.length > 0
-            ? result.discarded.map((span) => ({
-                activityId: span.activityId,
-                seconds: Math.round(span.seconds),
-                endedAt: span.endedAt,
-              }))
-            : undefined,
-      }
-    },
+    run: async (args, ctx) =>
+      atomically(ctx, async (tctx) => {
+        const activity = await resolveActivity(tctx, args.activity)
+        await assertTreeInScope(tctx, activity.id)
+        const recordedBefore = args.recordTime ? await recordedTimerSeconds(tctx, activity.id) : 0
+        const result = await setActivityStatus(tctx.useCaseContext, {
+          id: activity.id,
+          status: args.status ?? "done",
+          recordTime: args.recordTime,
+        })
+        if (!result) throw new McpToolError("ACTIVITY_NOT_FOUND", "The activity is gone.")
+        const recordedSeconds = args.recordTime
+          ? (await recordedTimerSeconds(tctx, activity.id)) - recordedBefore
+          : 0
+        const directory = await loadDirectory(tctx, await loadSchemaLookups(tctx))
+        return {
+          activity: activitySummary(tctx, directory, result.activity),
+          recordedMinutes: recordedSeconds > 0 ? Math.round(recordedSeconds / 6) / 10 : undefined,
+          discardedTime:
+            result.discarded.length > 0
+              ? result.discarded.map((span) => ({
+                  activityId: span.activityId,
+                  seconds: Math.round(span.seconds),
+                  endedAt: span.endedAt,
+                }))
+              : undefined,
+        }
+      }),
   })
 }

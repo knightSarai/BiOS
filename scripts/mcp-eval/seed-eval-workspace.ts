@@ -97,7 +97,16 @@ const { Client } = await import("@modelcontextprotocol/sdk/client/index.js")
 const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js")
 const Y = await import("yjs")
 
-type Json = Record<string, any>
+type Json = Record<string, unknown>
+
+const stringAt = (value: unknown, ...path: string[]): string => {
+  let current = value
+  for (const key of path) {
+    current = typeof current === "object" && current !== null ? new Map(Object.entries(current)).get(key) : undefined
+  }
+  if (typeof current !== "string") throw new Error(`Expected a string at ${path.join(".")}`)
+  return current
+}
 
 const created = await auth.api.createUser({
   body: { name: "Eval", email: EVAL_EMAIL, password: EVAL_PASSWORD, role: "user" },
@@ -146,12 +155,13 @@ await server.connect(serverTransport)
 const client = new Client({ name: "mcp-eval-seed", version: "1.0.0" })
 await client.connect(clientTransport)
 
-const tool = async (name: string, args: Json = {}): Promise<Json> => {
+const tool = async (name: string, args: Json = {}): Promise<unknown> => {
   const result = await client.callTool({ name, arguments: args })
   const content = (result as { content?: { text?: string }[] }).content ?? []
   const text = content.map((item) => item.text ?? "").join("")
   if (result.isError === true) throw new Error(`${name} failed: ${text}`)
-  return JSON.parse(text) as Json
+  const parsed: unknown = JSON.parse(text)
+  return parsed
 }
 
 const fitness = await tool("save_area", { name: "Fitness", key: "FIT", color: "#6f9e6e" })
@@ -201,8 +211,12 @@ const roadmap = await tool("save_activity", {
 await tool("save_goal", { title: "Run a Half Marathon", status: "active" })
 
 const note = await tool("get_or_create_daily_note", { date: "today" })
+const noteId = stringAt(note, "document", "id")
+const noteDate = stringAt(note, "date")
+const workoutKey = stringAt(workout, "activity", "key")
+const roadmapKey = stringAt(roadmap, "activity", "key")
 await tool("save_document", {
-  document: note.document.id,
+  document: noteId,
   content: [
     "Slept well and woke up before the alarm. Planning a pull session after work.",
     "",
@@ -210,7 +224,7 @@ await tool("save_document", {
   ].join("\n"),
 })
 
-const drawingOwner = { kind: "document" as const, id: note.document.id as string }
+const drawingOwner = { kind: "document" as const, id: noteId }
 const loaded = await loadContent(useCaseContext, { owner: drawingOwner })
 const ydoc = new Y.Doc()
 if (!loaded.unchanged) Y.applyUpdateV2(ydoc, base64ToBytes(loaded.update))
@@ -264,7 +278,7 @@ const keys = {
   fitnessOnly: await mint("Eval fitness only", {
     workspaceId: workspace.id,
     permission: "write",
-    areaIds: [fitness.area.id],
+    areaIds: [stringAt(fitness, "area", "id")],
   }),
   readOnly: await mint("Eval read only", { workspaceId: workspace.id, permission: "read", areaIds: "all" }),
 }
@@ -278,9 +292,9 @@ writeFileSync(
       user: { email: EVAL_EMAIL, password: EVAL_PASSWORD },
       workspace: { id: workspace.id, slug: workspace.slug, name: WORKSPACE_NAME, timezone: TIMEZONE },
       seeded: {
-        workout: workout.activity.key,
-        workActivity: roadmap.activity.key,
-        dailyNote: { id: note.document.id, date: note.date, drawingId: DRAWING_ID },
+        workout: workoutKey,
+        workActivity: roadmapKey,
+        dailyNote: { id: noteId, date: noteDate, drawingId: DRAWING_ID },
       },
       keys,
     },
@@ -304,9 +318,9 @@ console.log(`Seeded ${WORKSPACE_NAME} (${workspace.slug}) in ${evalDir}
   Sign in   ${EVAL_EMAIL} / ${EVAL_PASSWORD}
   Areas     Fitness (FIT), Work (WORK), Personal (PER)
   Types     Workout [Muscle Group, Weight (kg), Reps], Task
-  Workout   ${workout.activity.key} Upper Body Push, ${roadmap.activity.key} Ship Q4 roadmap
+  Workout   ${workoutKey} Upper Body Push, ${roadmapKey} Ship Q4 roadmap
   Goal      Run a Half Marathon
-  Daily     ${note.date} with drawing ${DRAWING_ID}
+  Daily     ${noteDate} with drawing ${DRAWING_ID}
   Keys      ${paths.keys}
     full         ${keys.full.key}
     fitnessOnly  ${keys.fitnessOnly.key}

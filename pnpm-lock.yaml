@@ -177,7 +177,7 @@ catalogs:
       specifier: ^1.9.0
       version: 1.9.0
     '@better-auth/api-key':
-      specifier: 1.7.12
+      specifier: ^1.7.12
       version: 1.7.12
     '@dnd-kit/dom':
       specifier: ^0.5.1

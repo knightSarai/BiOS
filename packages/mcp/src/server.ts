@@ -21,7 +21,12 @@ export const SERVER_VERSION = "0.1.0"
 // tools and invalid arguments come back as the same JSON errors as every other failure and
 // reach telemetry exactly once.
 // In compact mode a tool left out of tools/list still answers a direct call by name.
-export const createBiosMcpServer = (ctx: McpServerContext) => {
+export type BiosMcpServerOptions = {
+  // Sees every tool call as it starts, so a transport can wait for it before letting go.
+  track?: (work: Promise<unknown>) => void
+}
+
+export const createBiosMcpServer = (ctx: McpServerContext, options: BiosMcpServerOptions = {}) => {
   const mode = modeOf(ctx)
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -42,8 +47,11 @@ export const createBiosMcpServer = (ctx: McpServerContext) => {
   server.setRequestHandler(CallToolRequestSchema, (request) => {
     const { name, arguments: args = {} } = request.params
     const handler = compact?.meta.get(name)?.handler ?? registry.tools.get(name)?.handler
-    if (handler) return handler(args)
-    return runTool(ctx, name, args, () => Promise.reject(toolNotAvailable(name, registry.hidden.get(name), mode)))
+    const work = handler
+      ? handler(args)
+      : runTool(ctx, name, args, () => Promise.reject(toolNotAvailable(name, registry.hidden.get(name), mode)))
+    options.track?.(work)
+    return work
   })
   return server
 }

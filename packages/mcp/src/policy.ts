@@ -1,7 +1,6 @@
 import type { NormalizedMcpKeyScope } from "@knight-os/auth/services"
 import {
   indexFolders,
-  listSubActivities,
   ownerOfFolder,
   parseOwnerKey,
   pathTo,
@@ -72,6 +71,25 @@ export const assertDailyNotesAllowed = (scope: NormalizedMcpKeyScope) => {
   }
 }
 
+// Every activity under rootId, with its area, however deep.
+export const descendantRecords = async (ctx: McpServerContext, rootId: string) => {
+  const { repos } = ctx.useCaseContext
+  const found = new Map<string, Awaited<ReturnType<typeof repos.activities.children>>[number]>()
+  let frontier = [rootId]
+  while (frontier.length > 0) {
+    const next: string[] = []
+    for (const parentId of frontier) {
+      for (const child of await repos.activities.children(parentId)) {
+        if (found.has(child.id) || child.id === rootId) continue
+        found.set(child.id, child)
+        next.push(child.id)
+      }
+    }
+    frontier = next
+  }
+  return [...found.values()]
+}
+
 const OTHER_AREA_TIMER =
   "A timer is already running in another area outside this token's scope."
 
@@ -115,6 +133,7 @@ const topOfTree = async (ctx: McpServerContext, activityId: string) => {
 }
 
 export const activityIdsInScope = async (ctx: McpServerContext, ids: readonly string[]) => {
+  if (allowedAreaSet(ctx.scope) === null) return new Set(ids)
   const rows = await ctx.useCaseContext.repos.activities.byIds(ids)
   return new Set(rows.filter((row) => isAreaAllowed(ctx.scope, row.areaId)).map((row) => row.id))
 }
@@ -125,21 +144,27 @@ export const isActivityTreeInScope = async (ctx: McpServerContext, activityId: s
   if (allowedAreaSet(ctx.scope) === null) return true
   const top = await topOfTree(ctx, activityId)
   if (!top) return true
-  const below = await listSubActivities(ctx.useCaseContext, { parentId: top.id })
-  const ids = [top.id, ...below.map((row) => row.id)]
-  return (await activityIdsInScope(ctx, ids)).size === ids.length
+  if (!isAreaAllowed(ctx.scope, top.areaId)) return false
+  return (await descendantRecords(ctx, top.id)).every((row) => isAreaAllowed(ctx.scope, row.areaId))
 }
 
 export const assertActivityTreeInScope = async (ctx: McpServerContext, activityId: string) => {
   if (!(await isActivityTreeInScope(ctx, activityId))) {
     throw scopeForbidden(
       "Part of this activity's tree is in an area outside this token's scope.",
-      "Tell the user to make this change in the app."
+      "Tell the user to make this change in the app, or with a token that covers every area in the tree."
     )
   }
 }
 
-const isDailyNotePath = (folderId: string, byId: ReadonlyMap<string, FolderRow>) => {
+// A write that reaches a whole tree is refused before anything changes when any part of the
+// tree sits in an area this token can't see; returns everything under rootId.
+export const assertTreeInScope = async (ctx: McpServerContext, rootId: string) => {
+  await assertActivityTreeInScope(ctx, rootId)
+  return descendantRecords(ctx, rootId)
+}
+
+export const isDailyNotePath = (folderId: string, byId: ReadonlyMap<string, FolderRow>) => {
   const [first, second] = pathTo(folderId, byId)
   return first?.name === "Journal" && second?.name === "Daily"
 }
@@ -149,11 +174,24 @@ export type NotebookScope = {
   byId: ReadonlyMap<string, FolderRow>
   isOwnerAllowed: (ownerKey: OwnerKey) => boolean
   canSeeFolder: (folderId: string) => boolean
-  canSeeDocument: (document: Pick<DocumentRow, "id" | "folderId">) => Promise<boolean>
-  // Where new documents and folders may go: the folder must be visible, and the top of the
-  // notebook only on tokens that include it.
+  canSeeDocument: (document: Pick<DocumentRow, "id" | "folderId">) => boolean
+  // Whether a document with these owners, in a folder found in byId, would be in reach; for rows
+  // the live indexes don't hold, like a deleted document being restored.
+  canSeeWith: (
+    owners: readonly OwnerKey[],
+    folderId: string,
+    byId?: ReadonlyMap<string, FolderRow>
+  ) => boolean
+  // Where new documents and folders may go: a visible plain folder, and the top of the
+  // notebook only on tokens that include it. System folders are placed by the app.
   canPlaceIn: (folderId: string) => boolean
+  // A folder holding anything this token can't see is never renamed, moved or deleted from
+  // here: the change would reach those items too.
+  hasHiddenSubtree: (folderId: string) => boolean
 }
+
+const isPlainFolder = (folderId: string, byId: ReadonlyMap<string, FolderRow>) =>
+  (byId.get(folderId)?.role ?? "plain") === "plain"
 
 // Loaded once per tool call: documents and folders have no area of their own, so their
 // owners (entity folders up the tree, and attachments) decide what an area-scoped token sees.
@@ -168,13 +206,22 @@ export const loadNotebookScope = async (ctx: McpServerContext): Promise<Notebook
       byId,
       isOwnerAllowed: () => true,
       canSeeFolder: () => true,
-      canSeeDocument: async () => true,
-      canPlaceIn: () => true,
+      canSeeDocument: () => true,
+      canSeeWith: () => true,
+      canPlaceIn: (folderId) => folderId === ROOT_FOLDER_ID || isPlainFolder(folderId, byId),
+      hasHiddenSubtree: () => false,
     }
   }
-  const activityAreas = new Map(
-    (await repos.activities.list()).map((row) => [row.id, row.areaId])
-  )
+  const [activities, documents, attachments] = await Promise.all([
+    repos.activities.list(),
+    repos.documents.list(),
+    repos.attachments.list(),
+  ])
+  const activityAreas = new Map(activities.map((row) => [row.id, row.areaId]))
+  const attachedTo = new Map<string, OwnerKey[]>()
+  for (const row of attachments) {
+    attachedTo.set(row.documentId, [...(attachedTo.get(row.documentId) ?? []), row.ownerKey])
+  }
   const isOwnerAllowed = (ownerKey: OwnerKey) => {
     const owner = parseOwnerKey(ownerKey)
     if (!owner) return false
@@ -183,48 +230,52 @@ export const loadNotebookScope = async (ctx: McpServerContext): Promise<Notebook
     const areaId = activityAreas.get(owner.id)
     return areaId !== undefined && isAreaAllowed(scope, areaId)
   }
-  const decide = (owners: readonly OwnerKey[], folderId: string) => {
+  // The daily-note check comes first: a daily note attached to an activity in scope is still
+  // a daily note.
+  const decide = (
+    owners: readonly OwnerKey[],
+    folderId: string,
+    folderIndex: ReadonlyMap<string, FolderRow> = byId
+  ) => {
+    const dailyNote = isDailyNotePath(folderId, folderIndex)
+    if (dailyNote && !scope.includeDailyNotes) return false
     if (owners.some(isOwnerAllowed)) return true
     if (owners.length > 0) return false
-    if (isDailyNotePath(folderId, byId)) return scope.includeDailyNotes
-    return scope.includeNotebook
+    return dailyNote ? scope.includeDailyNotes : scope.includeNotebook
   }
-  const folderOwners = (folderId: string) => {
-    const owner = ownerOfFolder(folderId, byId)
+  const folderOwners = (folderId: string, folderIndex: ReadonlyMap<string, FolderRow> = byId) => {
+    const owner = ownerOfFolder(folderId, folderIndex)
     return owner ? [owner] : []
   }
-  const canSeeFolder = (folderId: string) =>
-    folderId === ROOT_FOLDER_ID ? scope.includeNotebook : decide(folderOwners(folderId), folderId)
+  const canSeeFolder = (folderId: string) => {
+    if (folderId === ROOT_FOLDER_ID) return scope.includeNotebook
+    const role = byId.get(folderId)?.role
+    if (role === "areas") return scope.areaIds !== "all" && scope.areaIds.length > 0
+    if (role === "goals") return scope.includeGoals
+    return decide(folderOwners(folderId), folderId)
+  }
+  const canSeeDocument = (document: Pick<DocumentRow, "id" | "folderId">) =>
+    decide(
+      [...folderOwners(document.folderId), ...(attachedTo.get(document.id) ?? [])],
+      document.folderId
+    )
+  const hasHiddenSubtree = (folderId: string) => {
+    const inside = new Set(subtreeFolderIds(folderId, folders))
+    if ([...inside].some((id) => !canSeeFolder(id))) return true
+    return documents.some((document) => inside.has(document.folderId) && !canSeeDocument(document))
+  }
   return {
     folders,
     byId,
     isOwnerAllowed,
     canSeeFolder,
-    canSeeDocument: async (document) => {
-      const attached = (await repos.attachments.forDocument(document.id)).map(
-        (row) => row.ownerKey
-      )
-      return decide([...folderOwners(document.folderId), ...attached], document.folderId)
-    },
+    canSeeDocument,
+    canSeeWith: (owners, folderId, folderIndex = byId) =>
+      decide([...folderOwners(folderId, folderIndex), ...owners], folderId, folderIndex),
     canPlaceIn: (folderId) =>
-      folderId === ROOT_FOLDER_ID ? scope.includeNotebook : canSeeFolder(folderId),
-  }
-}
-
-// Renaming, moving or trashing a folder carries everything under it, and the daily-note
-// rule reads folder names, so it needs every folder and document below in reach.
-export const assertFolderTreeInScope = async (
-  ctx: McpServerContext,
-  notebook: NotebookScope,
-  folderId: string
-) => {
-  const ids = subtreeFolderIds(folderId, notebook.folders)
-  const documents = await ctx.useCaseContext.repos.documents.inFolders(ids)
-  const documentsSeen = await Promise.all(documents.map(notebook.canSeeDocument))
-  if (ids.some((id) => !notebook.canSeeFolder(id)) || documentsSeen.includes(false)) {
-    throw scopeForbidden(
-      "This folder holds notes outside this token's scope.",
-      "Tell the user to make this change in the app."
-    )
+      folderId === ROOT_FOLDER_ID
+        ? scope.includeNotebook
+        : isPlainFolder(folderId, byId) && canSeeFolder(folderId),
+    hasHiddenSubtree,
   }
 }

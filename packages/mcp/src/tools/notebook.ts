@@ -2,6 +2,7 @@ import { z } from "zod"
 import {
   attachDocument,
   buildTree,
+  compareSortKeys,
   contentHeadOf,
   createDocument,
   createDocumentForOwner,
@@ -31,14 +32,9 @@ import { hasContentEdit, readContent, writeContent } from "../content-bridge"
 import type { ToolRegistrar } from "../define-tool"
 import { McpToolError, scopeForbidden } from "../errors"
 import { listItem, paginate, urls } from "../format"
+import { assertDailyNotesAllowed, loadNotebookScope, type NotebookScope } from "../policy"
 import {
-  assertDailyNotesAllowed,
-  assertFolderTreeInScope,
-  loadNotebookScope,
-  type NotebookScope,
-} from "../policy"
-import {
-  documentPath,
+  documentLocation,
   resolveActivity,
   resolveArea,
   resolveCivilDate,
@@ -50,6 +46,7 @@ import {
 import {
   contentEditShape,
   documentRef,
+  MAX_BODY_LENGTH,
   folderRef,
   ownerRefSchema,
   pageShape,
@@ -70,8 +67,7 @@ const resolveOwner = async (ctx: McpServerContext, input: z.infer<typeof ownerRe
 export const documentOut = (ctx: McpServerContext, document: DocumentRow, notebook: NotebookScope) => ({
   id: document.id,
   title: document.title,
-  path: documentPath(document, notebook).join(" / ") || "/",
-  folderId: document.folderId,
+  ...documentLocation(document, notebook),
   icon: document.icon,
   excerpt: document.excerpt || undefined,
   updatedAt: document.updatedAt,
@@ -87,13 +83,39 @@ const assertPlaceable = (notebook: NotebookScope, folderId: string) => {
   }
 }
 
-const visibleDocuments = async (ctx: McpServerContext, notebook: NotebookScope) => {
-  const visible: DocumentRow[] = []
-  for (const document of await ctx.useCaseContext.repos.documents.list()) {
-    if (await notebook.canSeeDocument(document)) visible.push(document)
+// Reached only through an attachment: its body can be read and edited, but where it sits
+// belongs to another owner, so it is never moved, copied or deleted from here.
+export const assertNotAttachedOnly = (notebook: NotebookScope, document: Pick<DocumentRow, "folderId">) => {
+  if (!notebook.canSeeFolder(document.folderId)) {
+    throw scopeForbidden(
+      "This document is only attached to something in this token's scope; it lives outside it.",
+      "Edit its body if needed, but tell the user to move, copy or delete it in the app."
+    )
   }
-  return visible
 }
+
+const SYSTEM_FOLDER =
+  "Areas, Goals and the folders the app makes for entities are kept by the app."
+
+// Renaming, moving or deleting a folder reaches everything under it.
+export const assertFolderChangeable = (
+  notebook: NotebookScope,
+  folderId: string,
+  options: { subtree: boolean }
+) => {
+  if ((notebook.byId.get(folderId)?.role ?? "plain") !== "plain") {
+    throw scopeForbidden(`That folder can't be changed. ${SYSTEM_FOLDER}`, "Tell the user to change it in the app.")
+  }
+  if (options.subtree && notebook.hasHiddenSubtree(folderId)) {
+    throw scopeForbidden(
+      "That folder holds items outside this token's scope.",
+      "Tell the user to change this folder in the app, or with a token that covers everything in it."
+    )
+  }
+}
+
+const inScopeDocuments = async (ctx: McpServerContext, notebook: NotebookScope) =>
+  (await ctx.useCaseContext.repos.documents.list()).filter((document) => notebook.canSeeDocument(document))
 
 type TreeOut = { folder?: string; id: string; title?: string; children?: TreeOut[] }
 
@@ -149,17 +171,23 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
     },
     run: async (args, ctx) => {
       const notebook = await loadNotebookScope(ctx)
-      const documents = await visibleDocuments(ctx, notebook)
+      const documents = (await inScopeDocuments(ctx, notebook)).filter((document) =>
+        notebook.canSeeFolder(document.folderId)
+      )
       const keep = new Set<string>()
+      // A visible folder brings its visible ancestors; Areas and Goals show only to hold one.
       const keepPath = (folderId: string) => {
         let current = notebook.byId.get(folderId)
-        while (current && !keep.has(current.id)) {
+        while (current && !keep.has(current.id) && notebook.canSeeFolder(current.id)) {
           keep.add(current.id)
           current = notebook.byId.get(current.parentId)
         }
       }
-      for (const folder of notebook.folders) if (notebook.canSeeFolder(folder.id)) keepPath(folder.id)
-      for (const document of documents) keepPath(document.folderId)
+      for (const folder of notebook.folders) {
+        if (folder.role === "plain" || folder.role === "area-activities") {
+          if (notebook.canSeeFolder(folder.id)) keepPath(folder.id)
+        }
+      }
       const folders = notebook.folders.filter((folder) => keep.has(folder.id))
       const start = args.folder ? await resolveFolder(ctx, args.folder, notebook) : null
       const inside =
@@ -199,7 +227,7 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
     },
     run: async (args, ctx) => {
       const notebook = await loadNotebookScope(ctx)
-      let documents = await visibleDocuments(ctx, notebook)
+      let documents = await inScopeDocuments(ctx, notebook)
       if (args.folder) {
         const folder = await resolveFolder(ctx, args.folder, notebook)
         if (folder.id !== ROOT_FOLDER_ID) {
@@ -263,7 +291,7 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
       const backlinks = []
       for (const source of details?.mentionedIn ?? []) {
         if (source.kind === "document") {
-          if (await notebook.canSeeDocument(source.document)) {
+          if (notebook.canSeeDocument(source.document)) {
             backlinks.push({ kind: "document", id: source.document.id, title: source.document.title })
           }
         } else if (notebook.isOwnerAllowed(source.owner.ownerKey)) {
@@ -306,9 +334,12 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
         if (args.document) {
           const document = await resolveDocument(tctx, args.document, notebook)
           id = document.id
+          if (folder && folder.id !== document.folderId) {
+            assertNotAttachedOnly(notebook, document)
+            assertPlaceable(notebook, folder.id)
+          }
           if (args.title !== undefined) await renameDocument(uc, { id, title: args.title })
           if (folder && folder.id !== document.folderId) {
-            assertPlaceable(notebook, folder.id)
             moved = await moveDocument(uc, { documentId: id, folderId: folder.id })
           }
         } else if (owner && !folder) {
@@ -316,7 +347,7 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
           if (args.title) await renameDocument(uc, { id, title: args.title })
         } else {
           const folderId = folder?.id ?? ROOT_FOLDER_ID
-          if (!owner) assertPlaceable(notebook, folderId)
+          assertPlaceable(notebook, folderId)
           id = (await createDocument(uc, { folderId, title: args.title })).id
         }
         if (owner) await attachDocument(uc, { documentId: id, ownerKey: ownerKeyOf(owner) })
@@ -329,7 +360,10 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
           document: documentOut(tctx, saved, await loadNotebookScope(tctx)),
           contentHead: content?.contentHead ?? (await contentHeadOf(uc.repos, { kind: "document", id })),
           movedTo: moved?.targetLabel,
-          keptAttachedTo: moved?.attachedLabel,
+          keptAttachedTo:
+            moved?.move.attachedOwner && notebook.isOwnerAllowed(moved.move.attachedOwner)
+              ? moved.attachedLabel
+              : undefined,
         }
       }),
   })
@@ -341,11 +375,10 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
       "The daily note for a date, created if missing. append adds Markdown at the end and patch[] edits it in the same call. Returns the body.",
     access: "write",
     domain: "notebook",
-    idempotent: true,
     available: (ctx) => ctx.scope.includeDailyNotes,
     input: {
       date: z.string().optional(),
-      append: z.string().optional(),
+      append: z.string().max(MAX_BODY_LENGTH).optional(),
       patch: contentEditShape.patch,
       expectedHead: contentEditShape.expectedHead,
       allowDeletingRichBlocks: contentEditShape.allowDeletingRichBlocks,
@@ -356,6 +389,10 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
       const format = await ctx.getDailyNoteFormat()
       return atomically(ctx, async (tctx) => {
         const note = await ensureDailyNote(tctx.useCaseContext, { date, format })
+        const notebook = await loadNotebookScope(tctx)
+        if (!notebook.canSeeDocument(note)) {
+          throw scopeForbidden("That daily note is outside this token's scope.")
+        }
         const patch = [...(args.patch ?? []), ...(args.append ? [{ op: "append" as const, text: args.append }] : [])]
         if (patch.length > 0) {
           await writeContent(
@@ -364,7 +401,6 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
             { patch, expectedHead: args.expectedHead, allowDeletingRichBlocks: args.allowDeletingRichBlocks }
           )
         }
-        const notebook = await loadNotebookScope(tctx)
         return { date, ...(await documentWithContent(tctx, await reloadDocument(tctx, note.id), notebook)) }
       })
     },
@@ -382,6 +418,7 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
       atomically(ctx, async (tctx) => {
         const notebook = await loadNotebookScope(tctx)
         const document = await resolveDocument(tctx, args.document, notebook)
+        assertNotAttachedOnly(notebook, document)
         const copy = await duplicateDocument(tctx.useCaseContext, { id: document.id })
         if (!copy) throw new McpToolError("DOCUMENT_NOT_FOUND", "The document is gone.")
         if (args.title !== undefined) await renameDocument(tctx.useCaseContext, { id: copy.id, title: args.title })
@@ -404,59 +441,59 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
       after: folderRef.optional(),
       before: folderRef.optional(),
     },
-    run: async (args, ctx) => {
-      const uc = ctx.useCaseContext
-      const notebook = await loadNotebookScope(ctx)
-      const out = (folder: FolderRow | null) =>
-        folder ? { id: folder.id, name: folder.name, parentId: folder.parentId } : null
-      const needFolder = async () => {
-        if (!args.folder) throw new McpToolError("INVALID_ARGUMENTS", `${args.action} needs folder.`)
-        const folder = await resolveFolder(ctx, args.folder, notebook)
-        if (folder.id === ROOT_FOLDER_ID) {
-          throw new McpToolError("INVALID_REQUEST", "The top of the notebook can't be changed.")
+    run: async (args, ctx) =>
+      atomically(ctx, async (tctx) => {
+        const uc = tctx.useCaseContext
+        const notebook = await loadNotebookScope(tctx)
+        const out = (folder: FolderRow | null) =>
+          folder ? { id: folder.id, name: folder.name, parentId: folder.parentId } : null
+        const needFolder = async (options: { subtree: boolean }) => {
+          if (!args.folder) throw new McpToolError("INVALID_ARGUMENTS", `${args.action} needs folder.`)
+          const folder = await resolveFolder(tctx, args.folder, notebook)
+          if (folder.id === ROOT_FOLDER_ID) {
+            throw new McpToolError("INVALID_REQUEST", "The top of the notebook can't be changed.")
+          }
+          assertFolderChangeable(notebook, folder.id, options)
+          return folder
         }
-        return folder
-      }
-      switch (args.action) {
-        case "create": {
-          const parent = args.parent ? await resolveFolder(ctx, args.parent, notebook) : { id: ROOT_FOLDER_ID }
-          assertPlaceable(notebook, parent.id)
-          return { folder: out(await createFolder(uc, { parentId: parent.id, name: args.name ?? "" })) }
+        switch (args.action) {
+          case "create": {
+            const parent = args.parent ? await resolveFolder(tctx, args.parent, notebook) : { id: ROOT_FOLDER_ID }
+            assertPlaceable(notebook, parent.id)
+            return { folder: out(await createFolder(uc, { parentId: parent.id, name: args.name ?? "" })) }
+          }
+          case "rename": {
+            const folder = await needFolder({ subtree: true })
+            if (!args.name?.trim()) throw new McpToolError("INVALID_ARGUMENTS", "rename needs name.")
+            return { folder: out(await renameFolder(uc, { id: folder.id, name: args.name })) }
+          }
+          case "move": {
+            const folder = await needFolder({ subtree: true })
+            if (!args.parent) throw new McpToolError("INVALID_ARGUMENTS", "move needs parent.")
+            const parent = await resolveFolder(tctx, args.parent, notebook)
+            assertPlaceable(notebook, parent.id)
+            const moved = await moveFolder(uc, { folderId: folder.id, parentId: parent.id })
+            return { folder: out(await uc.repos.folders.byId(folder.id)), movedTo: moved?.targetLabel }
+          }
+          case "reorder": {
+            const folder = await needFolder({ subtree: false })
+            const row = await uc.repos.folders.byId(folder.id)
+            if (!row) throw new McpToolError("FOLDER_NOT_FOUND", "The folder is gone.")
+            const siblings = (await uc.repos.folders.children(row.parentId))
+              .filter((each) => each.id !== row.id)
+              .sort((a, b) => compareSortKeys(a.sortKey, b.sortKey))
+            const anchorRef = args.after ?? args.before
+            if (!anchorRef) throw new McpToolError("INVALID_ARGUMENTS", "reorder needs after or before.")
+            const anchor = await resolveFolder(tctx, anchorRef, notebook)
+            const index = siblings.findIndex((each) => each.id === anchor.id)
+            if (index === -1) throw new McpToolError("INVALID_REQUEST", "after/before must be a sibling folder.")
+            const sortKey = args.after
+              ? keyBetween(siblings[index]!.sortKey, siblings[index + 1]?.sortKey ?? null)
+              : keyBetween(siblings[index - 1]?.sortKey ?? null, siblings[index]!.sortKey)
+            return { folder: out(await reorderFolder(uc, { id: row.id, sortKey })) }
+          }
         }
-        case "rename": {
-          const folder = await needFolder()
-          await assertFolderTreeInScope(ctx, notebook, folder.id)
-          if (!args.name?.trim()) throw new McpToolError("INVALID_ARGUMENTS", "rename needs name.")
-          return { folder: out(await renameFolder(uc, { id: folder.id, name: args.name })) }
-        }
-        case "move": {
-          const folder = await needFolder()
-          await assertFolderTreeInScope(ctx, notebook, folder.id)
-          if (!args.parent) throw new McpToolError("INVALID_ARGUMENTS", "move needs parent.")
-          const parent = await resolveFolder(ctx, args.parent, notebook)
-          assertPlaceable(notebook, parent.id)
-          const moved = await moveFolder(uc, { folderId: folder.id, parentId: parent.id })
-          return { folder: out(await uc.repos.folders.byId(folder.id)), movedTo: moved?.targetLabel }
-        }
-        case "reorder": {
-          const folder = await needFolder()
-          const row = await uc.repos.folders.byId(folder.id)
-          if (!row) throw new McpToolError("FOLDER_NOT_FOUND", "The folder is gone.")
-          const siblings = (await uc.repos.folders.children(row.parentId))
-            .filter((each) => each.id !== row.id)
-            .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
-          const anchorRef = args.after ?? args.before
-          if (!anchorRef) throw new McpToolError("INVALID_ARGUMENTS", "reorder needs after or before.")
-          const anchor = await resolveFolder(ctx, anchorRef, notebook)
-          const index = siblings.findIndex((each) => each.id === anchor.id)
-          if (index === -1) throw new McpToolError("INVALID_REQUEST", "after/before must be a sibling folder.")
-          const sortKey = args.after
-            ? keyBetween(siblings[index]!.sortKey, siblings[index + 1]?.sortKey ?? null)
-            : keyBetween(siblings[index - 1]?.sortKey ?? null, siblings[index]!.sortKey)
-          return { folder: out(await reorderFolder(uc, { id: row.id, sortKey })) }
-        }
-      }
-    },
+      }),
   })
 
   register({

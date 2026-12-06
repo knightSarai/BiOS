@@ -81,7 +81,10 @@ export const parseIsoInstant = (value: string): UtcDatetime => {
   const mi = Number(minute)
   const s = Number(second)
   const ms = fraction ? Number(fraction.slice(0, 3).padEnd(3, "0")) : 0
-  const wallClock = new Date(Date.UTC(y, mo - 1, d, h, mi, s, ms))
+  // Date.UTC reads years 0-99 as 1900-1999; setUTCFullYear takes them as written.
+  const wallClock = new Date(0)
+  wallClock.setUTCFullYear(y, mo - 1, d)
+  wallClock.setUTCHours(h, mi, s, ms)
   if (
     wallClock.getUTCFullYear() !== y ||
     wallClock.getUTCMonth() !== mo - 1 ||

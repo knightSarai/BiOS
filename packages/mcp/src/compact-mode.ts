@@ -26,9 +26,16 @@ export const CORE_TOOLS = [
 
 type MetaTool = { tool: Tool; handler: (args: Record<string, unknown>) => Promise<CallToolResult> }
 
+const MAX_DESCRIBED_TOOLS = 32
+const MAX_DESCRIBED_DOMAINS = 10
+
+const unique = <T>(values: readonly T[]) => [...new Set(values)]
+
 const describeInput = z.strictObject({
-  domain: z.union([z.enum(TOOL_DOMAINS), z.array(z.enum(TOOL_DOMAINS))]).optional(),
-  tool: z.union([z.string(), z.array(z.string())]).optional(),
+  domain: z
+    .union([z.enum(TOOL_DOMAINS), z.array(z.enum(TOOL_DOMAINS)).max(MAX_DESCRIBED_DOMAINS).transform(unique)])
+    .optional(),
+  tool: z.union([z.string(), z.array(z.string()).max(MAX_DESCRIBED_TOOLS).transform(unique)]).optional(),
 })
 
 const dispatchInput = z.strictObject({

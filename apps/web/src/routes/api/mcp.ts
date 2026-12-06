@@ -10,6 +10,7 @@ export const Route = createFileRoute("/api/mcp")({
       GET: handle,
       POST: handle,
       DELETE: handle,
+      OPTIONS: handle,
     },
   },
 })

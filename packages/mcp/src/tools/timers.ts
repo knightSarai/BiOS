@@ -1,5 +1,14 @@
 import { z } from "zod"
-import { addSeconds, now, parseUtc, secondsBetween, toLocalDate, type UtcDatetime } from "@knight-os/core/datetime"
+import {
+  addCivilDays,
+  addSeconds,
+  now,
+  parseUtc,
+  secondsBetween,
+  startOfDayUtc,
+  toLocalDate,
+  type UtcDatetime,
+} from "@knight-os/core/datetime"
 import {
   activityKey,
   applyRoutineAction,
@@ -7,7 +16,6 @@ import {
   faceOf,
   getActiveRoutine,
   getRoutineState,
-  listSubActivities,
   logActivityTime,
   nextOpenAfter,
   nodesOf,
@@ -21,15 +29,15 @@ import {
 } from "@knight-os/data"
 import { atomically, timezoneOf, type McpServerContext } from "../context"
 import type { ToolRegistrar } from "../define-tool"
-import { McpToolError } from "../errors"
 import { keyOfActivity, loadDirectory, toTable, type Directory } from "../format"
+import { McpToolError, scopeForbidden } from "../errors"
 import {
-  activityIdsInScope,
   allowedAreaSet,
   assertActivityTreeInScope,
   assertNoTimerOutsideScope,
-  hasTimerOutsideScope,
+  descendantRecords,
   isActivityTreeInScope,
+  isAreaAllowed,
 } from "../policy"
 import {
   loadSchemaLookups,
@@ -58,15 +66,26 @@ const statusIn = (run: Run, id: string) => {
 
 type Keys = ReadonlyMap<string, string>
 
-const keysOf = async (ctx: McpServerContext, root: RoutineNode): Promise<Keys> => {
+// A routine's keys, and which of its steps sit in the token's areas: steps in other areas are
+// left out of every view of it.
+type RoutineView = { keys: Keys; inScope: (id: string) => boolean }
+
+const viewOf = async (ctx: McpServerContext, root: RoutineNode): Promise<RoutineView> => {
   const { repos } = ctx.useCaseContext
   const [rows, areas] = await Promise.all([
     repos.activities.byIds(nodesOf(root).map((node) => node.id)),
     repos.areas.list(),
   ])
   const areaKeys = new Map(areas.map((area) => [area.id, area.key]))
-  return new Map(rows.map((row) => [row.id, activityKey(areaKeys.get(row.areaId) ?? "?", row.number)]))
+  const allowed = new Set(rows.filter((row) => isAreaAllowed(ctx.scope, row.areaId)).map((row) => row.id))
+  return {
+    keys: new Map(rows.map((row) => [row.id, activityKey(areaKeys.get(row.areaId) ?? "?", row.number)])),
+    inScope: (id) => allowed.has(id),
+  }
 }
+
+const isWholeRoutineInScope = (root: RoutineNode, view: RoutineView) =>
+  nodesOf(root).every((node) => view.inScope(node.id))
 
 const stepOut = (node: RoutineNode, run: Run, at: number, keys: Keys) => {
   const face = faceOf(node, run, at)
@@ -82,52 +101,65 @@ const stepOut = (node: RoutineNode, run: Run, at: number, keys: Keys) => {
   }
 }
 
-export const sessionSnapshot = (session: Session, keys: Keys) => {
+export const sessionSnapshot = (session: Session, view: RoutineView) => {
+  const { keys, inScope } = view
   const upcoming: { id: string; key: string | undefined; title: string }[] = []
   let leaf = session.next
   while (leaf && upcoming.length < UPCOMING) {
-    upcoming.push({ id: leaf.node.id, key: keys.get(leaf.node.id), title: leaf.node.title })
+    if (inScope(leaf.node.id)) {
+      upcoming.push({ id: leaf.node.id, key: keys.get(leaf.node.id), title: leaf.node.title })
+    }
     leaf = nextOpenAfter(session.scoped, session.run, leaf.node.id)
   }
+  const leaves = session.leaves.filter((each) => inScope(each.node.id))
+  const current = session.current && inScope(session.current.node.id) ? session.current : null
   return {
     phase: session.phase,
     root: { id: session.root.id, key: keys.get(session.root.id), title: session.root.title },
-    scope: session.scope ? { id: session.scope.id, key: keys.get(session.scope.id), title: session.scope.title } : null,
-    current: session.current ? stepOut(session.current.node, session.run, session.now, keys) : null,
-    position: session.position,
-    totalSteps: session.leaves.length,
+    scope:
+      session.scope && inScope(session.scope.id)
+        ? { id: session.scope.id, key: keys.get(session.scope.id), title: session.scope.title }
+        : null,
+    current: current ? stepOut(current.node, session.run, session.now, keys) : null,
+    position: current ? leaves.indexOf(current) + 1 : leaves.length,
+    totalSteps: leaves.length,
     upcoming,
   }
 }
 
-export const activeTimerSummary = async (ctx: McpServerContext) => {
-  const active = await getActiveRoutine(ctx.useCaseContext)
-  if (active && (await isActivityTreeInScope(ctx, active.root.id))) {
-    const session = sessionOf(active.root, active.run, nowSeconds(), uuidV7)
-    return { active: true, ...sessionSnapshot(session, await keysOf(ctx, session.root)) }
-  }
-  return (await hasTimerOutsideScope(ctx))
-    ? { active: false, runningInOtherArea: true }
-    : { active: false }
+const isRootAllowed = async (ctx: McpServerContext, rootId: string) => {
+  const allowed = allowedAreaSet(ctx.scope)
+  if (allowed === null) return true
+  const row = await ctx.useCaseContext.repos.activities.byId(rootId)
+  return row !== null && allowed.has(row.areaId)
 }
 
-const treeOut = (node: RoutineNode, run: Run, at: number, keys: Keys): Record<string, unknown> => ({
-  ...stepOut(node, run, at, keys),
-  ...(node.children.length > 0
-    ? { children: node.children.map((child) => treeOut(child, run, at, keys)) }
-    : {}),
-})
+// A timer running in an area this token can't see reads as no timer at all.
+export const activeTimerSummary = async (ctx: McpServerContext) => {
+  const active = await getActiveRoutine(ctx.useCaseContext)
+  if (!active || !(await isActivityTreeInScope(ctx, active.root.id))) return { active: false }
+  const session = sessionOf(active.root, active.run, nowSeconds(), uuidV7)
+  return { active: true, ...sessionSnapshot(session, await viewOf(ctx, session.root)) }
+}
+
+const treeOut = (node: RoutineNode, run: Run, at: number, view: RoutineView): Record<string, unknown> => {
+  const children = node.children.filter((child) => view.inScope(child.id))
+  return {
+    ...stepOut(node, run, at, view.keys),
+    ...(children.length > 0 ? { children: children.map((child) => treeOut(child, run, at, view)) } : {}),
+  }
+}
 
 export const routineStateOf = async (ctx: McpServerContext, activityId: string) => {
   await assertActivityTreeInScope(ctx, activityId)
   const state = await getRoutineState(ctx.useCaseContext, { activityId })
-  if (!state) return null
+  if (!state || !(await isRootAllowed(ctx, state.root.id))) return null
   const session = sessionOf(state.root, state.run, nowSeconds(), uuidV7)
-  const keys = await keysOf(ctx, session.root)
+  const view = await viewOf(ctx, session.root)
   return {
-    ...sessionSnapshot(session, keys),
-    tree: treeOut(session.root, session.run, session.now, keys),
-    stepCount: nodesOf(session.root).length,
+    ...sessionSnapshot(session, view),
+    tree: treeOut(session.root, session.run, session.now, view),
+    stepCount: nodesOf(session.root).filter((node) => view.inScope(node.id)).length,
   }
 }
 
@@ -213,15 +245,43 @@ const entrySeconds = (entry: TimeEntryRow, at: UtcDatetime, from?: UtcDatetime, 
   return Math.max(0, secondsBetween(start, stop))
 }
 
+// The activity and its sub-activities in the token's areas.
+const idsInScopeUnder = async (ctx: McpServerContext, activityId: string) => [
+  activityId,
+  ...(await descendantRecords(ctx, activityId))
+    .filter((row) => isAreaAllowed(ctx.scope, row.areaId))
+    .map((row) => row.id),
+]
+
 export const recordedTimerSeconds = async (ctx: McpServerContext, activityId: string) => {
-  const ids = [
-    activityId,
-    ...(await listSubActivities(ctx.useCaseContext, { parentId: activityId })).map((row) => row.id),
-  ]
+  const ids = await idsInScopeUnder(ctx, activityId)
   const at = parseUtc(now())
   return (await ctx.useCaseContext.repos.timeEntries.listForActivities(ids))
     .filter((entry) => entry.source === "timer" && entry.recording === "recorded")
     .reduce((sum, entry) => sum + entrySeconds(entry, at), 0)
+}
+
+// An entry's time inside [from, to], cut at each midnight in the workspace's zone, so a
+// session across midnight counts toward both days, and a DST day keeps its 23 or 25 hours.
+export const splitByLocalDay = (
+  entry: Pick<TimeEntryRow, "startedAt" | "endedAt" | "reconciledEnd">,
+  at: UtcDatetime,
+  from: UtcDatetime,
+  to: UtcDatetime,
+  zone: string
+) => {
+  const end = effectiveEndOf(entry) ?? at
+  const stop = end > to ? to : end
+  let cursor = entry.startedAt < from ? from : entry.startedAt
+  const parts: { day: string; seconds: number }[] = []
+  while (cursor < stop) {
+    const day = toLocalDate(cursor, zone)
+    const nextMidnight = parseUtc(startOfDayUtc(addCivilDays(day, 1), zone))
+    const segmentEnd = nextMidnight < stop ? nextMidnight : stop
+    parts.push({ day, seconds: secondsBetween(cursor, segmentEnd) })
+    cursor = segmentEnd
+  }
+  return parts
 }
 
 const countsTowardTotals = (entry: TimeEntryRow) =>
@@ -296,21 +356,29 @@ export const registerTimerTools = (register: ToolRegistrar) => {
       within: activityRef.optional().describe("Play only this part."),
       reopen: activityRef.optional().describe("A done activity to reopen."),
     },
-    run: async (args, ctx) => {
-      const activity = await resolveActivity(ctx, args.activity)
-      await assertActivityTreeInScope(ctx, activity.id)
-      const step = args.step ? await resolveActivity(ctx, args.step) : null
-      const within = args.within ? await resolveActivity(ctx, args.within) : null
-      const reopen = args.reopen ? await resolveActivity(ctx, args.reopen) : null
-      if (STARTS_TIMER.has(args.action) || reopen) await assertNoTimerOutsideScope(ctx)
-      const session = await applyRoutineAction(ctx.useCaseContext, {
-        activityId: activity.id,
-        action: toAction(args.action, step?.id ?? null),
-        within: within?.id ?? null,
-        reopen: reopen?.id ?? null,
-      })
-      return sessionSnapshot(session, await keysOf(ctx, session.root))
-    },
+    run: async (args, ctx) =>
+      atomically(ctx, async (tctx) => {
+        const activity = await resolveActivity(tctx, args.activity)
+        await assertActivityTreeInScope(tctx, activity.id)
+        const step = args.step ? await resolveActivity(tctx, args.step) : null
+        const within = args.within ? await resolveActivity(tctx, args.within) : null
+        const reopen = args.reopen ? await resolveActivity(tctx, args.reopen) : null
+        const state = await getRoutineState(tctx.useCaseContext, { activityId: activity.id })
+        if (state && !isWholeRoutineInScope(state.root, await viewOf(tctx, state.root))) {
+          throw scopeForbidden(
+            "Part of this routine is in an area outside this token's scope.",
+            "Tell the user to run this routine's timer in the app."
+          )
+        }
+        if (STARTS_TIMER.has(args.action) || reopen) await assertNoTimerOutsideScope(tctx)
+        const session = await applyRoutineAction(tctx.useCaseContext, {
+          activityId: activity.id,
+          action: toAction(args.action, step?.id ?? null),
+          within: within?.id ?? null,
+          reopen: reopen?.id ?? null,
+        })
+        return sessionSnapshot(session, await viewOf(tctx, session.root))
+      }),
   })
 
   register({
@@ -338,12 +406,7 @@ export const registerTimerTools = (register: ToolRegistrar) => {
       const at = parseUtc(now())
       if (args.activity) {
         const activity = await resolveActivity(ctx, args.activity)
-        const subActivityIds =
-          args.includeSubActivities === false
-            ? []
-            : (await listSubActivities(ctx.useCaseContext, { parentId: activity.id })).map((row) => row.id)
-        const inScope = await activityIdsInScope(ctx, subActivityIds)
-        const ids = [activity.id, ...subActivityIds.filter((id) => inScope.has(id))]
+        const ids = args.includeSubActivities === false ? [activity.id] : await idsInScopeUnder(ctx, activity.id)
         const [entries, rows] = await Promise.all([
           ctx.useCaseContext.repos.timeEntries.listForActivities(ids),
           ctx.useCaseContext.repos.activities.byIds(ids),
@@ -416,9 +479,19 @@ export const registerTimerTools = (register: ToolRegistrar) => {
       const found = await entriesInRange(ctx, { from, to, area: args.area, goal: args.goal, type: args.type })
       const groups = new Map<string, { key: string; label: string; seconds: number; entries: number }>()
       const zone = timezoneOf(ctx)
+      const add = (key: string, label: string, seconds: number) => {
+        const group = groups.get(key) ?? { key, label, seconds: 0, entries: 0 }
+        group.seconds += seconds
+        group.entries += 1
+        groups.set(key, group)
+      }
       for (const entry of found.entries) {
         if (!countsTowardTotals(entry)) continue
         const activity = found.byId.get(entry.activityId)!
+        if (groupBy === "day") {
+          for (const part of splitByLocalDay(entry, found.at, from, to, zone)) add(part.day, part.day, part.seconds)
+          continue
+        }
         const [key, label] = ((): [string, string] => {
           switch (groupBy) {
             case "area":
@@ -433,16 +506,9 @@ export const registerTimerTools = (register: ToolRegistrar) => {
                 : ["none", "No type"]
             case "activity":
               return [activity.id, `${keyOfActivity(directory, activity)} ${activity.title}`]
-            case "day": {
-              const day = toLocalDate(entry.startedAt, zone)
-              return [day, day]
-            }
           }
         })()
-        const group = groups.get(key) ?? { key, label, seconds: 0, entries: 0 }
-        group.seconds += entrySeconds(entry, found.at, from, to)
-        group.entries += 1
-        groups.set(key, group)
+        add(key, label, entrySeconds(entry, found.at, from, to))
       }
       const sorted = [...groups.values()].sort((a, b) =>
         groupBy === "day" ? a.key.localeCompare(b.key) : b.seconds - a.seconds

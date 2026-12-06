@@ -78,6 +78,7 @@ describe("createMcpApiKey + verifyMcpApiKey", () => {
       workspace: { id: workspace.id, name: workspace.name, slug: workspace.slug },
       role: "owner",
       scope: created.scope,
+      user: expect.objectContaining({ id: user.id, email: user.email }),
     })
   })
 
@@ -343,5 +344,21 @@ describe("API-key HTTP endpoints", () => {
     ])
     expect(await verifyMcpApiKey(existing.key, deps)).not.toBeNull()
     expect(await revokeMcpApiKey({ userId: user.id, workspaceId: workspace.id, keyId: existing.id }, deps)).toBe(true)
+  })
+
+  it("does not turn an API key into a session", async () => {
+    const { deps, user, workspace } = await setup()
+    const { key } = await createMcpApiKey(
+      {
+        userId: user.id,
+        name: "Not a session",
+        scope: { workspaceId: workspace.id, permission: "write", areaIds: "all" },
+      },
+      deps
+    )
+    const session = await deps.authInstance.api.getSession({
+      headers: new Headers({ "x-api-key": key }),
+    })
+    expect(session).toBeNull()
   })
 })

@@ -8,6 +8,7 @@ import { betterAuth } from "better-auth"
 import type { AuthUser } from "@knight-os/auth"
 import { buildAuthOptions } from "@knight-os/auth"
 import { findUserById } from "@knight-os/auth/data-access"
+import { MAX_MCP_REQUEST_BYTES } from "@knight-os/mcp"
 import { createAuthDb } from "@knight-os/auth/db"
 import { migrateAuthDb } from "@knight-os/auth/db/migrate"
 import {
@@ -27,7 +28,41 @@ import {
   type WorkspaceMcpDeps,
 } from "./index"
 
-type Json = Record<string, any>
+type Json = Record<string, unknown>
+
+const isJson = (value: unknown): value is Json =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
+const parseJson = (text: string): Json => {
+  const parsed: unknown = JSON.parse(text)
+  if (!isJson(parsed)) throw new Error(`Expected a JSON object, got ${text}`)
+  return parsed
+}
+
+const rows = (value: unknown): Json[] => {
+  if (!Array.isArray(value)) throw new Error(`Expected an array, got ${JSON.stringify(value)}`)
+  return value.map((each) => {
+    if (!isJson(each)) throw new Error(`Expected an object, got ${JSON.stringify(each)}`)
+    return each
+  })
+}
+
+const at = (value: unknown, ...path: string[]): unknown => {
+  let current = value
+  for (const key of path) {
+    if (!isJson(current)) return undefined
+    current = current[key]
+  }
+  return current
+}
+
+const bodyOf = async (response: Response) => parseJson(await response.text())
+
+const telemetryLines = () =>
+  readFileSync(telemetryPath, "utf8")
+    .trim()
+    .split("\n")
+    .map(parseJson)
 
 const ENDPOINT = "http://localhost:3000/api/mcp"
 const TIMEZONE = "Pacific/Kiritimati"
@@ -63,7 +98,6 @@ const telemetry: McpTelemetryRecord[] = []
 
 const deps: WorkspaceMcpDeps = {
   verifyKey: (key) => verifyMcpApiKey(key, keyDeps),
-  findUser: (id) => findUserById(id, authDb),
   registry: countingRegistry,
   appBaseUrl: "https://bios.example",
   allowedOrigins: "https://agent.example",
@@ -82,7 +116,14 @@ const clients: Client[] = []
 const mint = async (name: string, scope: Omit<McpKeyScopeInput, "workspaceId">) =>
   createMcpApiKey({ userId: user.id, name, scope: { workspaceId, ...scope } }, keyDeps)
 
-const post = (headers: Record<string, string>, endpoint = ENDPOINT) =>
+const TOOLS_LIST = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })
+
+const post = (
+  headers: Record<string, string>,
+  endpoint = ENDPOINT,
+  body: string = TOOLS_LIST,
+  overrides: Partial<WorkspaceMcpDeps> = {}
+) =>
   handleWorkspaceMcpRequest(
     new Request(endpoint, {
       method: "POST",
@@ -91,10 +132,12 @@ const post = (headers: Record<string, string>, endpoint = ENDPOINT) =>
         accept: "application/json, text/event-stream",
         ...headers,
       },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      body,
     }),
-    deps
+    { ...deps, ...overrides }
   )
+
+const toolCount = async (response: Response) => rows(at(await bodyOf(response), "result", "tools")).length
 
 const connect = async (key: string, headers: Record<string, string> = {}, endpoint = ENDPOINT) => {
   const transport = new StreamableHTTPClientTransport(new URL(endpoint), {
@@ -111,7 +154,7 @@ const call = async (client: Client, name: string, args: Json = {}) => {
   const result = await client.callTool({ name, arguments: args })
   const content = (result as { content?: { text?: string }[] }).content ?? []
   const text = content.map((item) => item.text ?? "").join("")
-  return { ok: result.isError !== true, data: JSON.parse(text) as Json, text }
+  return { ok: result.isError !== true, data: parseJson(text), text }
 }
 
 const ok = async (client: Client, name: string, args: Json = {}) => {
@@ -207,9 +250,129 @@ describe("/api/mcp auth and origin guards", () => {
         ...(origin ? { Origin: origin } : {}),
       })
       expect(response.status, origin ?? "no origin").toBe(200)
-      const body = (await response.json()) as Json
-      expect(body.result.tools.length).toBeGreaterThan(20)
+      expect(await toolCount(response)).toBeGreaterThan(20)
     }
+    expect(activeLeases).toBe(0)
+  })
+
+  it("rejects a host the app isn't served from, with or without an origin", async () => {
+    const rebound = await post({ Authorization: `Bearer ${fullKey}` }, "http://rebind.evil.example/api/mcp")
+    expect(rebound.status).toBe(403)
+    expect(await rebound.json()).toEqual({ error: "FORBIDDEN_HOST", message: "Host not allowed." })
+    const mismatched = await post({ Authorization: `Bearer ${fullKey}`, host: "rebind.evil.example" })
+    expect(mismatched.status).toBe(403)
+    const appHost = await post({ Authorization: `Bearer ${fullKey}` }, "https://bios.example/api/mcp")
+    expect(appHost.status).toBe(200)
+    await appHost.body?.cancel()
+    const configured = await post(
+      { Authorization: `Bearer ${fullKey}` },
+      "https://mcp.example/api/mcp",
+      TOOLS_LIST,
+      { allowedHosts: "mcp.example" }
+    )
+    expect(configured.status).toBe(200)
+    await configured.body?.cancel()
+    expect(activeLeases).toBe(0)
+  })
+
+  it("refuses loopback origins and hosts in production unless the app is on loopback", async () => {
+    const production = { production: true }
+    const loopbackOrigin = await post(
+      { Authorization: `Bearer ${fullKey}`, Origin: "http://localhost:3000" },
+      "https://bios.example/api/mcp",
+      TOOLS_LIST,
+      production
+    )
+    expect(loopbackOrigin.status).toBe(403)
+    expect(await loopbackOrigin.json()).toMatchObject({ error: "FORBIDDEN_ORIGIN" })
+    const loopbackHost = await post({ Authorization: `Bearer ${fullKey}` }, ENDPOINT, TOOLS_LIST, production)
+    expect(loopbackHost.status).toBe(403)
+    expect(await loopbackHost.json()).toMatchObject({ error: "FORBIDDEN_HOST" })
+    const appOrigin = await post(
+      { Authorization: `Bearer ${fullKey}`, Origin: "https://bios.example" },
+      "https://bios.example/api/mcp",
+      TOOLS_LIST,
+      production
+    )
+    expect(appOrigin.status).toBe(200)
+    await appOrigin.body?.cancel()
+    const localApp = await post(
+      { Authorization: `Bearer ${fullKey}`, Origin: "http://127.0.0.1:5173" },
+      ENDPOINT,
+      TOOLS_LIST,
+      { production: true, appBaseUrl: "http://localhost:3000" }
+    )
+    expect(localApp.status).toBe(200)
+    await localApp.body?.cancel()
+    expect(activeLeases).toBe(0)
+  })
+
+  it("answers CORS preflight for allowed origins and adds CORS headers to responses", async () => {
+    const preflight = await handleWorkspaceMcpRequest(
+      new Request(ENDPOINT, {
+        method: "OPTIONS",
+        headers: {
+          Origin: "https://agent.example",
+          "Access-Control-Request-Method": "POST",
+          "Access-Control-Request-Headers": "authorization, content-type",
+        },
+      }),
+      deps
+    )
+    expect(preflight.status).toBe(204)
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("https://agent.example")
+    expect(preflight.headers.get("access-control-allow-methods")).toContain("POST")
+    expect(preflight.headers.get("access-control-allow-headers")).toContain("authorization")
+    expect(preflight.headers.get("vary")).toBe("Origin")
+
+    const deniedPreflight = await handleWorkspaceMcpRequest(
+      new Request(ENDPOINT, { method: "OPTIONS", headers: { Origin: "https://evil.example" } }),
+      deps
+    )
+    expect(deniedPreflight.status).toBe(403)
+    expect(deniedPreflight.headers.get("access-control-allow-origin")).toBeNull()
+
+    const response = await post({ Authorization: `Bearer ${fullKey}`, Origin: "https://agent.example" })
+    expect(response.status).toBe(200)
+    expect(response.headers.get("access-control-allow-origin")).toBe("https://agent.example")
+    expect(response.headers.get("vary")).toBe("Origin")
+    await response.body?.cancel()
+    const unauthorized = await post({ Origin: "https://agent.example" })
+    expect(unauthorized.status).toBe(401)
+    expect(unauthorized.headers.get("access-control-allow-origin")).toBe("https://agent.example")
+    expect(activeLeases).toBe(0)
+  })
+})
+
+describe("/api/mcp request bodies", () => {
+  it("refuses an oversized body before taking a workspace lease", async () => {
+    const declared = await post(
+      { Authorization: `Bearer ${fullKey}`, "content-length": String(MAX_MCP_REQUEST_BYTES + 1) },
+      ENDPOINT,
+      TOOLS_LIST
+    )
+    expect(declared.status).toBe(413)
+    const padded = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { pad: "x".repeat(4096) } })
+    const streamed = await post({ Authorization: `Bearer ${fullKey}` }, ENDPOINT, padded, { maxRequestBytes: 1024 })
+    expect(streamed.status).toBe(413)
+    expect(await streamed.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32000 } })
+    expect(activeLeases).toBe(0)
+  })
+
+  it("refuses JSON-RPC batches and invalid JSON cleanly", async () => {
+    const batch = await post(
+      { Authorization: `Bearer ${fullKey}` },
+      ENDPOINT,
+      JSON.stringify([
+        { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+        { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } },
+      ])
+    )
+    expect(batch.status).toBe(400)
+    expect(await batch.json()).toMatchObject({ error: { code: -32600 } })
+    const invalid = await post({ Authorization: `Bearer ${fullKey}` }, ENDPOINT, "{not json")
+    expect(invalid.status).toBe(400)
+    expect(await invalid.json()).toMatchObject({ error: { code: -32700 } })
     expect(activeLeases).toBe(0)
   })
 })
@@ -229,29 +392,25 @@ describe("/api/mcp client round trip", () => {
       today: toLocalDate(now(), TIMEZONE),
     })
     expect(me.scope).toMatchObject({ permission: "write", areas: "all" })
-    expect(me.areas.map((area: Json) => area.key).sort()).toEqual(["FIT", "WORK"])
+    expect(rows(me.areas).map((area) => area.key).sort()).toEqual(["FIT", "WORK"])
 
     const saved = await ok(client, "save_activity", { title: "Morning run", area: "Fitness", dueDate: "today" })
-    expect(saved.activity.key).toBe("FIT-1")
+    expect(at(saved, "activity", "key")).toBe("FIT-1")
     const today = toLocalDate(now(), TIMEZONE)
-    expect(saved.activity.dueDate).toBe(today)
+    expect(at(saved, "activity", "dueDate")).toBe(today)
 
     const detail = await ok(client, "get_activity", { activity: "fit-1" })
-    expect(detail.activity.title).toBe("Morning run")
+    expect(at(detail, "activity", "title")).toBe("Morning run")
 
     const note = await ok(client, "get_or_create_daily_note", { date: "today" })
     expect(note.date).toBe(today)
-    expect(note.document.title).toBe(formatCivilDate(today, { order: "DMY", separator: "." }))
+    expect(at(note, "document", "title")).toBe(formatCivilDate(today, { order: "DMY", separator: "." }))
 
     expect(activeLeases).toBe(0)
   })
 
   it("writes one JSONL telemetry line per tool call with the scenario header", async () => {
-    const lines = readFileSync(telemetryPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as Json)
-    const roundTrip = lines.filter((line) => line.scenario === "round-trip")
+    const roundTrip = telemetryLines().filter((line) => line.scenario === "round-trip")
     expect(roundTrip.map((line) => line.tool)).toEqual([
       "get_workspace_overview",
       "save_activity",
@@ -262,8 +421,27 @@ describe("/api/mcp client round trip", () => {
       expect(line).toMatchObject({ ok: true, mode: "full", workspaceId, userId: user.id })
       expect(line.responseBytes).toBeGreaterThan(0)
       expect(JSON.stringify(line)).not.toContain(fullKey)
+      expect(line).not.toHaveProperty("args")
+      expect(line.argKeys).toEqual(expect.any(Array))
     }
+    expect(roundTrip[1]?.argKeys).toEqual(["title", "area", "dueDate"])
     expect(telemetry.filter((record) => record.scenario === "round-trip")).toHaveLength(4)
+  })
+
+  it("never writes argument values such as note bodies to the telemetry file", async () => {
+    const secret = "SECRET-BODY-correct-horse-7781"
+    const client = await connect(fullKey, { "x-mcp-scenario": "pii" })
+    await ok(client, "save_document", { title: "Private journal", content: `Today I learned ${secret}` })
+    await ok(client, "get_or_create_daily_note", { date: "today", append: `Note ${secret}` })
+    const raw = readFileSync(telemetryPath, "utf8")
+    expect(raw).not.toContain(secret)
+    expect(raw).not.toContain("Private journal")
+    const pii = telemetryLines().filter((line) => line.scenario === "pii")
+    expect(pii.map((line) => [line.tool, line.argKeys])).toEqual([
+      ["save_document", ["title", "content"]],
+      ["get_or_create_daily_note", ["date", "append"]],
+    ])
+    expect(activeLeases).toBe(0)
   })
 
   it("keeps an area-scoped key inside its area over HTTP", async () => {
@@ -272,7 +450,7 @@ describe("/api/mcp client round trip", () => {
     ).key
     const full = await connect(fullKey)
     const work = await ok(full, "save_activity", { title: "Quarterly board report", area: "Work" })
-    expect(work.activity.key).toBe("WORK-1")
+    expect(at(work, "activity", "key")).toBe("WORK-1")
 
     const fitness = await connect(fitnessKey, { "x-mcp-scenario": "fitness-scope" })
     const names = (await fitness.listTools()).tools.map((tool) => tool.name)
@@ -280,10 +458,10 @@ describe("/api/mcp client round trip", () => {
     expect(names).not.toContain("get_or_create_daily_note")
 
     const areas = await ok(fitness, "get_workspace_overview")
-    expect(areas.areas.map((area: Json) => area.key)).toEqual(["FIT"])
-    const listed = await ok(fitness, "list_activities", { includeDone: true })
-    expect(listed.items.length).toBeGreaterThan(0)
-    expect(listed.items.every((item: Json) => item.area === "Fitness")).toBe(true)
+    expect(rows(areas.areas).map((area) => area.key)).toEqual(["FIT"])
+    const listed = rows((await ok(fitness, "list_activities", { includeDone: true })).items)
+    expect(listed.length).toBeGreaterThan(0)
+    expect(listed.every((item) => item.area === "Fitness")).toBe(true)
 
     const denied = await call(fitness, "get_activity", { activity: "WORK-1" })
     expect(denied.ok).toBe(false)
@@ -313,15 +491,11 @@ describe("/api/mcp?mode=compact", () => {
       "bios_write",
     ])
     const index = await ok(client, "bios_describe")
-    expect(index.domains.goals.map((tool: Json) => tool.name)).toContain("list_goals")
+    expect(rows(at(index, "domains", "goals")).map((tool) => tool.name)).toContain("list_goals")
     const schema = await ok(client, "bios_read", { tool: "get_activity_schema" })
     expect(schema.types).toBeDefined()
 
-    const lines = readFileSync(telemetryPath, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as Json)
-      .filter((line) => line.scenario === "compact-http")
+    const lines = telemetryLines().filter((line) => line.scenario === "compact-http")
     expect(lines.map((line) => [line.tool, line.mode])).toEqual([
       ["bios_describe", "compact"],
       ["get_activity_schema", "compact"],
@@ -334,7 +508,8 @@ describe("/api/mcp?mode=compact", () => {
     expect(response.status).toBe(400)
     expect(await response.json()).toEqual({ error: "INVALID_MODE", message: 'mode must be "full" or "compact".' })
     const full = await post({ Authorization: `Bearer ${fullKey}` }, `${ENDPOINT}?mode=full`)
-    expect(((await full.json()) as Json).result.tools.length).toBeGreaterThan(20)
+    expect(await toolCount(full)).toBeGreaterThan(20)
+
     expect(activeLeases).toBe(0)
   })
 })

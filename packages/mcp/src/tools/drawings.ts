@@ -36,7 +36,7 @@ import {
   UnsupportedSchemaVersionError,
   type ContentPatchOp,
 } from "@knight-os/editor-core"
-import type { McpServerContext } from "../context"
+import { atomically, type McpServerContext } from "../context"
 import { assertExpectedHead, labelResolvers, loadDoc } from "../content-bridge"
 import type { ToolRegistrar } from "../define-tool"
 import { McpToolError } from "../errors"
@@ -53,6 +53,12 @@ const LAYOUT_GAP = 80
 const GRID_COLUMNS = 3
 
 const drawingOwnerSchema = z.strictObject({ kind: z.enum(["document", "activity"]), ref })
+
+const DRAWING_ID = /^[A-Za-z0-9_-]{1,64}$/
+
+const drawingIdSchema = nonEmpty.refine((value) => DRAWING_ID.test(value), "A drawing id from get_drawing.")
+
+const MAX_PEN_POINTS_IN = 2_000
 
 // Checked by refines rather than tuples, enums and minimums, so each of the three shape lists
 // in save_drawing's schema stays small; the tool description names the allowed values.
@@ -78,7 +84,7 @@ const shapeFields = {
   h: positive.optional(),
   from: endSchema.optional(),
   to: endSchema.optional(),
-  points: z.array(point).optional(),
+  points: z.array(point).max(MAX_PEN_POINTS_IN).optional(),
   size: z.enum(["s", "m", "l"]).optional(),
   stroke: colorSchema.optional(),
   fill: colorSchema.nullable().optional(),
@@ -156,9 +162,9 @@ const invalidShape = (id: string, kind: ShapeKind, reason: string) =>
 
 const assertFields = (id: string, kind: ShapeKind, input: Partial<Record<ShapeField, unknown>>) => {
   const allowed: readonly string[] = KIND_FIELDS[kind]
-  const stray = (Object.keys(input) as ShapeField[]).filter(
-    (key) => key in shapeFields && input[key] !== undefined && !allowed.includes(key)
-  )
+  const stray = Object.entries(input)
+    .filter(([key, value]) => key in shapeFields && value !== undefined && !allowed.includes(key))
+    .map(([key]) => key)
   if (stray.length > 0) throw invalidShape(id, kind, `doesn't take ${stray.join(", ")}`)
 }
 
@@ -268,7 +274,7 @@ type Edge = { from: string; to: string }
 // parent. A cycle is broken at its first box in input order, so every box gets a column.
 const flowColumns = (boxes: readonly BoxShape[], edges: readonly Edge[]) => {
   const ids = boxes.map((box) => box.id)
-  const outgoing = new Map(ids.map((id) => [id, [] as string[]]))
+  const outgoing = new Map<string, string[]>(ids.map((id) => [id, []]))
   const indegree = new Map(ids.map((id) => [id, 0]))
   for (const edge of edges) {
     if (edge.from === edge.to || !outgoing.has(edge.from) || !outgoing.has(edge.to)) continue
@@ -519,8 +525,9 @@ const changesBetween = (before: readonly Shape[], after: readonly Shape[]): Shap
       continue
     }
     const fields: Record<string, unknown> = {}
+    const previousFields = new Map(Object.entries(old))
     for (const [key, value] of Object.entries(shape)) {
-      if (JSON.stringify(old[key as keyof typeof old]) !== JSON.stringify(value)) fields[key] = value
+      if (JSON.stringify(previousFields.get(key)) !== JSON.stringify(value)) fields[key] = value
     }
     if (Object.keys(fields).length > 0) changes.push({ type: "update", id: shape.id, fields })
   }
@@ -660,7 +667,7 @@ export const registerDrawingTools = (register: ToolRegistrar) => {
       "Drawings in a document's or activity's body: without drawingId, each one's id, shapeCount and bounds; with it, its shapes (arrows give from/to box ids and end points).",
     access: "read",
     domain: "drawings",
-    input: { owner: drawingOwnerSchema, drawingId: nonEmpty.optional() },
+    input: { owner: drawingOwnerSchema, drawingId: drawingIdSchema.optional() },
     run: async (args, ctx) => {
       const owner = await resolveDrawingOwner(ctx, args.owner)
       const { ydoc, head } = await loadDoc(ctx, owner)
@@ -714,7 +721,7 @@ Colours: ${DRAWING_COLORS.join("|")}. width 1|2|4, dashed, and rough: true for a
     domain: "drawings",
     input: {
       owner: drawingOwnerSchema,
-      drawingId: nonEmpty.optional(),
+      drawingId: drawingIdSchema.optional(),
       position: positionSchema.optional(),
       layout: z.enum(LAYOUTS).optional(),
       shapes: z.array(shapeEntrySchema).max(200).optional().describe("Replaces every shape."),
@@ -735,63 +742,73 @@ Colours: ${DRAWING_COLORS.join("|")}. width 1|2|4, dashed, and rough: true for a
           nextStep: "Pass shapes (a whole diagram) or add/update/remove.",
         })
       }
-      const owner = await resolveDrawingOwner(ctx, args.owner)
-      const [{ ydoc, head }, resolvers] = await Promise.all([loadDoc(ctx, owner), labelResolvers(ctx)])
-      try {
-        assertExpectedHead(ydoc, head, args.expectedHead, resolvers)
-        if (isNewerSchemaVersion(ydoc, SCHEMA_VERSION)) throw new UnsupportedSchemaVersionError()
-        const drawingId = args.drawingId ?? newDrawingId()
-        const block = drawingBlocks(ydoc).find((each) => each.drawingId === drawingId)
-        const existing = args.drawingId === undefined ? [] : shapesOf(ydoc, drawingId, block)
-        const final = planShapes(existing, {
-          shapes: args.shapes?.map(toShapeInput),
-          add: args.add?.map(toShapeInput),
-          update: args.update?.map(toShapeUpdate),
-          remove: args.remove,
-          layout: args.layout,
-        })
-        const changes = changesBetween(existing, final)
-        const updates: Uint8Array[] = []
-        const collect = (update: Uint8Array) => updates.push(update)
-        ydoc.on("updateV2", collect)
+      return atomically(ctx, async (tctx) => {
+        const owner = await resolveDrawingOwner(tctx, args.owner)
+        const { ydoc, head } = await loadDoc(tctx, owner)
         try {
-          // One transaction: nested transacts (the body patch, restoreDrawing) join it.
-          ydoc.transact(() => {
-            if (block?.snapshot && !drawingOf(ydoc, drawingId)) restoreDrawing(ydoc, drawingId, block.snapshot)
-            applyChanges(ensureDrawing(ydoc, drawingId), changes, null)
-            if (!block) {
-              patchYDocBody(ydoc, [insertOp(args.position ?? "append", drawingId)], resolvers)
-            }
-            const snapshot = JSON.stringify(final)
-            for (const each of drawingBlocks(ydoc)) {
-              if (each.drawingId !== drawingId) continue
-              if (!block || each.snapshot !== null) each.element.setAttribute("snapshot", snapshot)
-            }
-            stampSchemaVersion(ydoc, SCHEMA_VERSION)
+          const resolvers = await labelResolvers(tctx, ydoc)
+          assertExpectedHead(ydoc, head, args.expectedHead, resolvers)
+          if (isNewerSchemaVersion(ydoc, SCHEMA_VERSION)) throw new UnsupportedSchemaVersionError()
+          const blocks = drawingBlocks(ydoc)
+          if (args.drawingId !== undefined && !blocks.some((each) => each.drawingId === args.drawingId)) {
+            throw new McpToolError("DRAWING_NOT_FOUND", `No drawing ${args.drawingId} in this body.`, {
+              nextStep: "Omit drawingId to create a new drawing, or call get_drawing to list the drawings here.",
+              details: { availableDrawingIds: blocks.map((each) => each.drawingId) },
+            })
+          }
+          const drawingId = args.drawingId ?? newDrawingId()
+          const block = blocks.find((each) => each.drawingId === drawingId)
+          const existing = args.drawingId === undefined ? [] : shapesOf(ydoc, drawingId, block)
+          const final = planShapes(existing, {
+            shapes: args.shapes?.map(toShapeInput),
+            add: args.add?.map(toShapeInput),
+            update: args.update?.map(toShapeUpdate),
+            remove: args.remove,
+            layout: args.layout,
           })
+          const changes = changesBetween(existing, final)
+          const updates: Uint8Array[] = []
+          const collect = (update: Uint8Array) => updates.push(update)
+          ydoc.on("updateV2", collect)
+          try {
+            // One transaction: nested transacts (the body patch, restoreDrawing) join it.
+            ydoc.transact(() => {
+              if (block?.snapshot && !drawingOf(ydoc, drawingId)) restoreDrawing(ydoc, drawingId, block.snapshot)
+              applyChanges(ensureDrawing(ydoc, drawingId), changes, null)
+              if (!block) {
+                patchYDocBody(ydoc, [insertOp(args.position ?? "append", drawingId)], resolvers)
+              }
+              const snapshot = JSON.stringify(final)
+              for (const each of drawingBlocks(ydoc)) {
+                if (each.drawingId !== drawingId) continue
+                if (!block || each.snapshot !== null) each.element.setAttribute("snapshot", snapshot)
+              }
+              stampSchemaVersion(ydoc, SCHEMA_VERSION)
+            })
+          } finally {
+            ydoc.off("updateV2", collect)
+          }
+          const contentHead =
+            updates.length === 0
+              ? head
+              : (
+                  await appendContent(tctx.useCaseContext, {
+                    id: uuidV7(),
+                    owner: { kind: owner.kind, id: owner.id },
+                    update: bytesToBase64(Y.mergeUpdatesV2(updates)),
+                  })
+                ).head
+          return {
+            drawingId,
+            owner: { kind: owner.kind, id: owner.id, title: owner.title },
+            created: block ? undefined : true,
+            contentHead,
+            ...drawingOut(final),
+          }
         } finally {
-          ydoc.off("updateV2", collect)
+          ydoc.destroy()
         }
-        const contentHead =
-          updates.length === 0
-            ? head
-            : (
-                await appendContent(ctx.useCaseContext, {
-                  id: uuidV7(),
-                  owner: { kind: owner.kind, id: owner.id },
-                  update: bytesToBase64(Y.mergeUpdatesV2(updates)),
-                })
-              ).head
-        return {
-          drawingId,
-          owner: { kind: owner.kind, id: owner.id, title: owner.title },
-          created: block ? undefined : true,
-          contentHead,
-          ...drawingOut(final),
-        }
-      } finally {
-        ydoc.destroy()
-      }
+      })
     },
   })
 }

@@ -242,6 +242,18 @@ const documentNotFound = (ref: string) =>
 export const documentPath = (document: Pick<DocumentRow, "folderId">, notebook: NotebookScope) =>
   pathTo(document.folderId, notebook.byId).map((folder) => folder.name)
 
+export const ATTACHED_PATH = "(attached)"
+
+// A document reached only through an attachment keeps the folder it sits in to itself: its
+// name and id belong to whatever owns that folder.
+export const documentLocation = (
+  document: Pick<DocumentRow, "folderId">,
+  notebook: NotebookScope
+): { path: string; folderId?: string } =>
+  notebook.canSeeFolder(document.folderId)
+    ? { path: documentPath(document, notebook).join(" / ") || "/", folderId: document.folderId }
+    : { path: ATTACHED_PATH }
+
 export const resolveDocument = async (
   ctx: McpServerContext,
   ref: string,
@@ -251,13 +263,12 @@ export const resolveDocument = async (
   const { repos } = ctx.useCaseContext
   const byId = await repos.documents.byId(ref)
   if (byId) {
-    if (await scope.canSeeDocument(byId)) return byId
+    if (scope.canSeeDocument(byId)) return byId
     throw documentNotFound(ref)
   }
-  const matches: DocumentRow[] = []
-  for (const document of await repos.documents.list()) {
-    if (same(document.title, ref) && (await scope.canSeeDocument(document))) matches.push(document)
-  }
+  const matches = (await repos.documents.list()).filter(
+    (document) => same(document.title, ref) && scope.canSeeDocument(document)
+  )
   const [only] = matches
   if (matches.length === 1 && only) return only
   if (matches.length > 1) {
@@ -267,7 +278,7 @@ export const resolveDocument = async (
         candidates: matches.map((document) => ({
           id: document.id,
           title: document.title,
-          path: documentPath(document, scope).join(" / "),
+          path: documentLocation(document, scope).path,
         })),
       },
     })
@@ -313,7 +324,7 @@ export const resolveFolder = async (
   })
 }
 
-const RELATIVE_DAYS = /^([+-])P(\d+)([DW])$/i
+const RELATIVE_DAYS = /^([+-])P(\d{1,5})([DW])$/i
 
 export const todayIn = (ctx: McpServerContext) => toLocalDate(now(), timezoneOf(ctx))
 
@@ -334,7 +345,9 @@ export const resolveCivilDate = (ctx: McpServerContext, input: string) => {
   })
 }
 
-const RELATIVE_DURATION = /^([+-])P(?:(\d+)W)?(?:(\d+)D)?(?:T?(?:(\d+)H)?(?:(\d+)M)?)?$/i
+const RELATIVE_DURATION = /^([+-])P(?:(\d{1,5})W)?(?:(\d{1,5})D)?(?:T(?:(\d{1,5})H)?(?:(\d{1,5})M)?)?$/i
+
+const LOOKS_LIKE_DURATION = /^[+-]P/i
 
 const durationSeconds = (match: RegExpExecArray) => {
   const [, , weeks, days, hours, minutes] = match
@@ -357,12 +370,18 @@ export const resolveUtcBound = (
 ): UtcDatetime => {
   const value = input.trim()
   if (value.toLowerCase() === "now") return parseUtc(now())
-  const relative = RELATIVE_DURATION.exec(value)
-  if (relative && /\d/.test(value)) {
-    const seconds = durationSeconds(relative)
-    return utcPlusSeconds(relative[1] === "-" ? -seconds : seconds)
-  }
   const zone = timezoneOf(ctx)
+  if (LOOKS_LIKE_DURATION.test(value)) {
+    const relative = RELATIVE_DURATION.exec(value)
+    if (relative && /\d/.test(value)) {
+      const seconds = durationSeconds(relative)
+      return utcPlusSeconds(relative[1] === "-" ? -seconds : seconds)
+    }
+    throw new McpToolError("INVALID_TIME", `"${input}" is not an offset.`, {
+      nextStep:
+        "Write offsets as -P7D, -P2W or -PT2H30M: days and weeks before T, hours and minutes after it, at most 5 digits each. -P1M is not a month; use a YYYY-MM-DD date instead.",
+    })
+  }
   if (isCivilDate(value) || ["today", "yesterday", "tomorrow"].includes(value.toLowerCase())) {
     const date = resolveCivilDate(ctx, value)
     return parseUtc(edge === "start" ? startOfDayUtc(date, zone) : endOfDayUtc(date, zone))

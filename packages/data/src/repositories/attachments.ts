@@ -26,11 +26,26 @@ export const createAttachmentsRepo = (db: DataDb, workspaceId: string) => {
     and(eq(attachments.id, attachmentId(documentId, ownerKey)), inWorkspace)
 
   return {
+    list: (): Promise<AttachmentRow[]> =>
+      db
+        .select()
+        .from(attachments)
+        .where(and(inWorkspace, documentIsLive))
+        .orderBy(asc(attachments.createdAt), asc(attachments.id)),
+
     forDocument: (documentId: string): Promise<AttachmentRow[]> =>
       db
         .select()
         .from(attachments)
         .where(and(inWorkspace, eq(attachments.documentId, documentId), documentIsLive))
+        .orderBy(asc(attachments.createdAt), asc(attachments.id)),
+
+    // A deleted document's links, so a restore can check who it belongs to before bringing it back.
+    forDocumentIncludingDeleted: (documentId: string): Promise<AttachmentRow[]> =>
+      db
+        .select()
+        .from(attachments)
+        .where(and(inWorkspace, eq(attachments.documentId, documentId)))
         .orderBy(asc(attachments.createdAt), asc(attachments.id)),
 
     forOwner: (ownerKey: OwnerKey): Promise<AttachmentRow[]> =>

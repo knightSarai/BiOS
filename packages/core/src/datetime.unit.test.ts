@@ -348,6 +348,12 @@ describe("parseIsoInstant", () => {
     expect(parseIsoInstant("2026-12-06t09:30:00z")).toBe("2026-12-06T09:30:00.000Z")
   })
 
+  it("reads years 0-99 as written, not as 19xx", () => {
+    expect(parseIsoInstant("0050-03-01T12:00:00Z")).toBe("0050-03-01T12:00:00.000Z")
+    expect(parseIsoInstant("0000-01-01T00:00:00Z")).toBe("0000-01-01T00:00:00.000Z")
+    expect(parseIsoInstant("0099-12-31T23:30:00-01:00")).toBe("0100-01-01T00:30:00.000Z")
+  })
+
   it("keeps milliseconds and truncates finer fractions", () => {
     expect(parseIsoInstant("2026-12-06T09:30:00.5+01:00")).toBe("2026-12-06T08:30:00.500Z")
     expect(parseIsoInstant("2026-12-06T09:30:00.123456Z")).toBe("2026-12-06T09:30:00.123Z")

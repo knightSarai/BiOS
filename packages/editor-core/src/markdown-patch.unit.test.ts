@@ -727,3 +727,258 @@ describe("replaceYDocBody", () => {
     expect(textsOf(ydoc)).toEqual(["Only text"])
   })
 })
+
+const expectBlocksRoundTrip = (blocks: readonly Node[]) => {
+  docOf(blocks).check()
+  expect(topLevelShape(roundTripBlocks(blocks))).toEqual(topLevelShape(blocks))
+}
+
+describe("lossless markdown", () => {
+  it("keeps a hard break inside a list item", () => {
+    expectBlocksRoundTrip([
+      s.node("bullet_list", { id: "ul" }, [
+        item("li1", p("li1p", t("first line"), s.node("hard_break"), t("second line"))),
+        item("li2", p("li2p", t("next"))),
+      ]),
+      s.node("ordered_list", { id: "ol", order: 1 }, [
+        item("oli", p("olip", t("a"), s.node("hard_break"), s.node("hard_break"), t("b"))),
+      ]),
+    ])
+  })
+
+  it("keeps a hard break that carries marks", () => {
+    expectInlineRoundTrip(
+      t("bold", strong),
+      s.node("hard_break", null, undefined, [strong]),
+      t("still bold", strong)
+    )
+    expectInlineRoundTrip(t("a", em), s.node("hard_break", null, undefined, [em]), t("b"))
+  })
+
+  it("keeps tabs in fenced code, top level and nested", () => {
+    const makefile = "all:\n\tgo build ./...\n\t\techo done\n\n\t"
+    expectBlocksRoundTrip([
+      s.node("code_block", { id: "mk", language: "make" }, [t(makefile)]),
+      s.node("bullet_list", { id: "ul" }, [
+        item(
+          "li",
+          p("lip", t("Makefile")),
+          s.node("code_block", { id: "nc", language: "" }, [t("x:\n\ty\n  \n\tz")])
+        ),
+      ]),
+    ])
+  })
+
+  it("keeps entity-like text in link destinations", () => {
+    expectInlineRoundTrip(
+      t("query", link("https://x.test/?a=1&amp;b=2&lt;3")),
+      t(" and "),
+      t("plain", link("https://x.test/?a=1&b=2"))
+    )
+  })
+
+  it("keeps a code block whose language is mermaid apart from a mermaid block", () => {
+    expectBlocksRoundTrip([
+      s.node("code_block", { id: "c1", language: "mermaid" }, [t("graph TD; A-->B")]),
+      s.node("mermaid", { id: "m1" }, [t("graph TD; A-->B")]),
+      s.node("code_block", { id: "c2", language: "a`b\\c&amp;" }, [t("x")]),
+    ])
+  })
+
+  it("keeps carriage returns, newlines in code marks and long ordered list numbers", () => {
+    expectInlineRoundTrip(t("a\rb "), t("x\ny", code), t(" c\r\n", em))
+    expectBlocksRoundTrip([
+      s.node("ordered_list", { id: "ol", order: 123456789012 }, [
+        item("oli", p("olip", t("big"))),
+      ]),
+    ])
+  })
+
+  it("leaves a list item with a hard break alone when appending", () => {
+    const blocks = [
+      s.node("bullet_list", { id: "ul" }, [
+        item("li1", p("li1p", t("one"), s.node("hard_break"), t("two"))),
+      ]),
+    ]
+    const ydoc = ydocOf(blocks)
+    const listBefore = ydoc.getXmlFragment(DOCUMENT_FRAGMENT).get(1)
+    patchYDocBody(ydoc, [{ op: "append", text: "tail" }], { generateBlockId: counter("a") })
+    const after = readBlocks(ydoc).blocks
+    expect(after.map((block) => block.toJSON())).toEqual([
+      blocks[0]?.toJSON(),
+      p("a1", t("tail")).toJSON(),
+    ])
+    expect(ydoc.getXmlFragment(DOCUMENT_FRAGMENT).get(1)).toBe(listBefore)
+  })
+})
+
+const mulberry32 = (seed: number) => {
+  let state = seed >>> 0
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let value = state
+    value = Math.imul(value ^ (value >>> 15), value | 1)
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61)
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+const fuzzBlocks = (random: () => number) => {
+  const pick = <T,>(values: readonly T[]): T => {
+    const value = values[Math.floor(random() * values.length)]
+    if (value === undefined) throw new Error("empty pick")
+    return value
+  }
+  const chance = (p: number) => random() < p
+  const ids = counter("f")
+  const chars = ["a", "b", "z", " ", "\t", "*", "_", "`", "&", "&amp;", "<", ">", "[", "]", "\\", "#", "-", "1.", "~", "|", "!", "("]
+  const word = () => {
+    let value = ""
+    const length = 1 + Math.floor(random() * 6)
+    for (let index = 0; index < length; index += 1) value += pick(chars)
+    return value
+  }
+  const markSets: readonly Mark[][] = [[], [], [strong], [em], [strike], [strong, em], [link("https://x.test/?q=1&amp;r=(2)")]]
+  const inline = () => {
+    const content: Node[] = []
+    const count = 1 + Math.floor(random() * 5)
+    for (let index = 0; index < count; index += 1) {
+      const marks = pick(markSets)
+      if (chance(0.15)) content.push(s.node("hard_break", null, undefined, chance(0.5) ? marks : []))
+      else if (chance(0.1)) content.push(t(word().replace(/\n/g, ""), code))
+      else content.push(t(word(), ...marks))
+    }
+    return content
+  }
+  const paragraph = () => p(ids(), ...inline())
+  const codeBlock = () =>
+    s.node("code_block", { id: ids(), language: pick(["", "make", "mermaid", "ts"]) }, [
+      t(`${word()}\n\t${word()}\n\n\t\t${word()}`),
+    ])
+  const list = (depth: number): Node => {
+    const kind = pick(["bullet_list", "ordered_list"] as const)
+    const items: Node[] = []
+    const count = 1 + Math.floor(random() * 3)
+    for (let index = 0; index < count; index += 1) {
+      const content: Node[] = [paragraph()]
+      if (chance(0.3)) content.push(codeBlock())
+      if (depth < 2 && chance(0.3)) content.push(list(depth + 1))
+      items.push(item(ids(), ...content))
+    }
+    return kind === "ordered_list"
+      ? s.node(kind, { id: ids(), order: 1 + Math.floor(random() * 20) }, items)
+      : s.node(kind, { id: ids() }, items)
+  }
+  const block = (): Node =>
+    pick([
+      paragraph,
+      paragraph,
+      codeBlock,
+      () => list(0),
+      () => s.node("heading", { id: ids(), level: 1 + Math.floor(random() * 6) }, inline().filter((node) => node.type.name !== "hard_break")),
+      () => s.node("blockquote", { id: ids() }, [paragraph(), paragraph()]),
+      () => s.node("drawing", { id: ids(), drawingId: `draw-${ids()}`, snapshot: "{}" }),
+      () => s.node("mermaid", { id: ids() }, [t(`graph TD; ${word()}`)]),
+      () => s.node("horizontal_rule", { id: ids() }),
+    ])()
+  const blocks: Node[] = []
+  const count = 1 + Math.floor(random() * 6)
+  for (let index = 0; index < count; index += 1) blocks.push(block())
+  return blocks
+}
+
+describe("markdown fuzz round-trip", () => {
+  it("round-trips seeded random documents", () => {
+    for (let seed = 1; seed <= 300; seed += 1) {
+      const blocks = fuzzBlocks(mulberry32(seed))
+      const markdown = serializeBodyToMarkdown(docOf(blocks), { includeBlockIds: true })
+      const back = parseMarkdownToBlocks(markdown, {
+        existingDrawings: drawingsOf(blocks),
+        generateBlockId: counter("gen-"),
+      })
+      expect({ seed, blocks: topLevelShape(back) }).toEqual({ seed, blocks: topLevelShape(blocks) })
+    }
+  })
+})
+
+describe("same-paragraph collaboration", () => {
+  it("merges a client edit and an agent patch inside one paragraph", () => {
+    const server = ydocOf(baseBlocks())
+    const client = new Y.Doc()
+    Y.applyUpdateV2(client, snapshotOf(server))
+    const clientUpdates: Uint8Array[] = []
+    client.on("updateV2", (update: Uint8Array) => clientUpdates.push(update))
+    const clientParagraph = client.getXmlFragment(DOCUMENT_FRAGMENT).get(1)
+    if (!(clientParagraph instanceof Y.XmlElement)) throw new Error("no paragraph")
+    const clientText = clientParagraph.get(0)
+    if (!(clientText instanceof Y.XmlText)) throw new Error("no text")
+    clientText.insert(0, "Client: ")
+
+    const agentDelta = patchYDocBody(server, [
+      { op: "replace", oldText: "Alpha paragraph", newText: "Alpha paragraph, edited" },
+    ])
+    Y.applyUpdateV2(server, Y.mergeUpdatesV2(clientUpdates))
+    Y.applyUpdateV2(client, agentDelta)
+
+    for (const ydoc of [server, client]) {
+      const { blocks } = readBlocks(ydoc)
+      expect(blocks[0]?.textContent).toBe("Client: Alpha paragraph, edited")
+      expect(blocks[0]?.attrs.id).toBe("p1")
+    }
+    expect(snapshotOf(server)).toEqual(snapshotOf(client))
+  })
+
+  it("keeps the paragraph's Yjs items so relative positions survive", () => {
+    const ydoc = ydocOf(baseBlocks())
+    const paragraph = ydoc.getXmlFragment(DOCUMENT_FRAGMENT).get(1)
+    if (!(paragraph instanceof Y.XmlElement)) throw new Error("no paragraph")
+    const text = paragraph.get(0)
+    if (!(text instanceof Y.XmlText)) throw new Error("no text")
+    const cursor = Y.createRelativePositionFromTypeIndex(text, "Alpha ".length)
+
+    patchYDocBody(ydoc, [{ op: "replace", oldText: "Alpha", newText: "Omega" }])
+
+    expect(ydoc.getXmlFragment(DOCUMENT_FRAGMENT).get(1)).toBe(paragraph)
+    expect(paragraph.get(0)).toBe(text)
+    expect(text.toString()).toBe("Omega paragraph")
+    const resolved = Y.createAbsolutePositionFromRelativePosition(cursor, ydoc)
+    expect(resolved?.type).toBe(text)
+    expect(resolved?.index).toBe("Omega ".length)
+  })
+
+  it("updates block attributes in place", () => {
+    const ydoc = ydocOf([s.node("heading", { id: "h", level: 2 }, [t("Title")])])
+    const heading = ydoc.getXmlFragment(DOCUMENT_FRAGMENT).get(1)
+    patchYDocBody(ydoc, [{ op: "replace_block", blockId: "h", markdown: "### Title" }])
+    expect(ydoc.getXmlFragment(DOCUMENT_FRAGMENT).get(1)).toBe(heading)
+    expect(readBlocks(ydoc).blocks[0]?.attrs).toEqual({ id: "h", level: 3 })
+  })
+
+  it("emits a single update when seeding a fresh doc", () => {
+    for (const write of [
+      (ydoc: Y.Doc) => patchYDocBody(ydoc, [{ op: "append", text: "First" }]),
+      (ydoc: Y.Doc) => replaceYDocBody(ydoc, "First\n\nSecond"),
+    ]) {
+      const ydoc = new Y.Doc()
+      const updates: Uint8Array[] = []
+      ydoc.on("updateV2", (update: Uint8Array) => updates.push(update))
+      const delta = write(ydoc)
+      expect(updates).toHaveLength(1)
+      const replica = new Y.Doc()
+      Y.applyUpdateV2(replica, delta)
+      expect(textsOf(replica)).toEqual(textsOf(ydoc))
+    }
+  })
+
+  it("falls back to a linear diff on very large documents", () => {
+    const many = Array.from({ length: 700 }, (_, index) => p(`b${index}`, t(`line ${index}`)))
+    const ydoc = ydocOf(many)
+    const markdown = serializeBodyToMarkdown(docOf(many), { includeBlockIds: true })
+      .replace("line 350", "line 350 changed")
+    replaceYDocBody(ydoc, markdown)
+    const texts = textsOf(ydoc)
+    expect(texts).toHaveLength(700)
+    expect(texts[350]).toBe("line 350 changed")
+    expect(readBlocks(ydoc).blocks[350]?.attrs.id).toBe("b350")
+  })
+})

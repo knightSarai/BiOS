@@ -71,7 +71,6 @@ export const assertDailyNotesAllowed = (scope: NormalizedMcpKeyScope) => {
   }
 }
 
-// Every activity under rootId, with its area, however deep.
 export const descendantRecords = async (ctx: McpServerContext, rootId: string) => {
   const { repos } = ctx.useCaseContext
   const found = new Map<string, Awaited<ReturnType<typeof repos.activities.children>>[number]>()

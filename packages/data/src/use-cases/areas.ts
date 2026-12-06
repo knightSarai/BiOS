@@ -115,6 +115,26 @@ const isEmptyFolder = async (repos: Repos, folderId: string) => {
   return children.length === 0 && documents.length === 0
 }
 
+// Everything deleting the area reaches, by id, so a confirmation can be bound to exactly this set.
+export const areaDeletionImpact = async (ctx: UseCaseContext, input: { id: string }) => {
+  const { repos } = ctx
+  const ownerKey = ownerKeyOf({ kind: "area", id: input.id })
+  const [activities, areaFolder, attachments] = await Promise.all([
+    repos.activities.list({ areaId: input.id }),
+    repos.folders.byOwner(ownerKey),
+    repos.attachments.forOwner(ownerKey),
+  ])
+  const folderIds = areaFolder ? subtreeFolderIds(areaFolder.id, await repos.folders.list()) : []
+  const documents = folderIds.length > 0 ? await repos.documents.inFolders(folderIds) : []
+  const sorted = (ids: readonly string[]) => [...new Set(ids)].sort()
+  return {
+    activityIds: sorted(activities.map((row) => row.id)),
+    folderIds: sorted(folderIds),
+    documentIds: sorted(documents.map((row) => row.id)),
+    attachedDocumentIds: sorted(attachments.map((row) => row.documentId)),
+  }
+}
+
 // Activities and the area's own documents go to the other area; documents only attached
 // to it stay where they are. A folder the user moved or renamed stays where they put it,
 // so nothing written is lost. The derived folder ids are released so the area's id is free.

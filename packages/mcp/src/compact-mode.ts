@@ -136,6 +136,9 @@ const describe = (registry: ToolRegistry, direct: ReadonlySet<string>, input: z.
 export const createCompactTools = (ctx: McpServerContext, registry: ToolRegistry) => {
   const direct = new Set<string>(CORE_TOOLS.filter((name) => registry.tools.has(name)))
   const meta = new Map<string, MetaTool>()
+  registry.inputKeys.set("bios_describe", Object.keys(describeInput.shape))
+  registry.inputKeys.set("bios_read", Object.keys(dispatchInput.shape))
+  registry.inputKeys.set("bios_write", Object.keys(dispatchInput.shape))
   meta.set("bios_describe", {
     tool: {
       name: "bios_describe",

@@ -177,7 +177,6 @@ const optionIdFor = (field: ActivityFieldRow, ref: string) => {
   )
 }
 
-// Choice values are given by label or id and stored as option ids.
 export const toStoredFieldValue = (field: ActivityFieldRow, value: unknown): unknown => {
   if (value === null || value === undefined) return null
   if (field.kind === "choice" && typeof value === "string") return optionIdFor(field, value)
@@ -195,7 +194,6 @@ export const toReadableFieldValue = (field: ActivityFieldRow, value: FieldValue)
   return value
 }
 
-// Field values keyed by field id or name, as the model writes them, to stored values by id.
 export const resolveFieldValues = async (
   ctx: McpServerContext,
   typeId: string | null,

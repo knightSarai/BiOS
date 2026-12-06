@@ -51,6 +51,7 @@ export const runTool = async (
     tool,
     mode: modeOf(ctx),
     args,
+    argKeys: Object.keys(args),
     ok,
     ...(errorCode ? { errorCode } : {}),
     responseBytes: byteLength(text),

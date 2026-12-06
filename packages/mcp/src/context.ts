@@ -1,8 +1,6 @@
 import type { NormalizedMcpKeyScope } from "@knight-os/auth/services"
 import type { DailyNoteFormat, UseCaseContext } from "@knight-os/data"
 
-// full lists every tool; compact lists the core ones plus bios_describe, bios_read and
-// bios_write, which reach the rest.
 export type McpToolMode = "full" | "compact"
 
 export type McpTelemetryEvent = {
@@ -10,6 +8,8 @@ export type McpTelemetryEvent = {
   tool: string
   mode: McpToolMode
   args: Record<string, unknown>
+  // The argument names the tool accepts that this call passed; safe to log, unlike args.
+  argKeys: string[]
   ok: boolean
   errorCode?: string
   responseBytes: number
@@ -31,11 +31,13 @@ export type McpServerContext = {
   timezone?: string
   keyId?: string
   mode?: McpToolMode
+  // Signs delete_permanently confirmations; without it nothing can be deleted for good.
+  confirmationSecret?: string
   onTelemetry?: (event: McpTelemetryEvent) => void | Promise<void>
 }
 
-// Several use cases in one write: every call shares the outer transaction's repos, so the
-// whole tool call lands or none of it does.
+// Every use case inside shares the outer transaction's repos, so the tool call lands whole
+// or not at all.
 export const atomically = <T>(
   ctx: McpServerContext,
   fn: (inner: McpServerContext) => Promise<T>

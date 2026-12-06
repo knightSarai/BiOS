@@ -124,7 +124,6 @@ const editedOptions = (field: ActivityFieldRow, edit: OptionsEdit) => {
   return options
 }
 
-// Links an existing field, or creates and links a new one, for the inline fields[] of a type.
 const linkInlineField = async (
   ctx: McpServerContext,
   typeId: string,

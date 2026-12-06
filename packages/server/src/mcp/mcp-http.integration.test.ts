@@ -513,3 +513,101 @@ describe("/api/mcp?mode=compact", () => {
     expect(activeLeases).toBe(0)
   })
 })
+
+describe("/api/mcp deadlines and leases", () => {
+  const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  const tracked = () => {
+    const events: string[] = []
+    const trackingRegistry = {
+      acquire: async (id: string): Promise<WorkspaceLease> => {
+        const lease = await countingRegistry.acquire(id)
+        events.push("acquire")
+        return {
+          database: lease.database,
+          release: () => {
+            events.push("release")
+            lease.release()
+          },
+        }
+      },
+    }
+    const slowTelemetry = async () => {
+      await settle(150)
+      events.push("tool settled")
+    }
+    return { events, trackingRegistry, slowTelemetry }
+  }
+
+  const TOOL_CALL = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: { name: "get_workspace_overview", arguments: {} },
+  })
+
+  it("times out a body that never finishes uploading, without taking a lease", async () => {
+    let cancelled = false
+    const body = new ReadableStream<Uint8Array>({
+      start: (controller) => controller.enqueue(new TextEncoder().encode('{"jsonrpc":"2.0",')),
+      cancel: () => {
+        cancelled = true
+      },
+    })
+    const { events, trackingRegistry } = tracked()
+    const response = await handleWorkspaceMcpRequest(
+      new Request(ENDPOINT, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: `Bearer ${fullKey}` },
+        body,
+        duplex: "half",
+      }),
+      { ...deps, registry: trackingRegistry, timeoutMs: 100 }
+    )
+    expect(response.status).toBe(504)
+    expect(await response.json()).toMatchObject({ error: { code: -32001, message: "The request took too long." } })
+    expect(cancelled).toBe(true)
+    expect(events).toEqual([])
+    expect(activeLeases).toBe(0)
+  })
+
+  it("waits for a tool past the deadline, then releases the lease once and says it may have landed", async () => {
+    const { events, trackingRegistry, slowTelemetry } = tracked()
+    const response = await post({ Authorization: `Bearer ${fullKey}` }, ENDPOINT, TOOL_CALL, {
+      registry: trackingRegistry,
+      onTelemetry: slowTelemetry,
+      timeoutMs: 50,
+    })
+    expect(response.status).toBe(504)
+    const error = at(await bodyOf(response), "error", "message")
+    expect(error).toContain("may have completed")
+    expect(error).toContain("Re-read")
+    expect(events).toEqual(["acquire", "tool settled", "release"])
+    expect(activeLeases).toBe(0)
+  })
+
+  it("releases the lease once the tool settles when the client goes away", async () => {
+    const { events, trackingRegistry, slowTelemetry } = tracked()
+    const controller = new AbortController()
+    const pending = handleWorkspaceMcpRequest(
+      new Request(ENDPOINT, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${fullKey}`,
+        },
+        body: TOOL_CALL,
+        signal: controller.signal,
+      }),
+      { ...deps, registry: trackingRegistry, onTelemetry: slowTelemetry }
+    )
+    while (!events.includes("acquire")) await settle(5)
+    await settle(20)
+    controller.abort()
+    const response = await pending
+    expect(response.status).toBe(400)
+    expect(events).toEqual(["acquire", "tool settled", "release"])
+    expect(activeLeases).toBe(0)
+  })
+})

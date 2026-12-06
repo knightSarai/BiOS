@@ -106,6 +106,7 @@ const contextFor = (
   appBaseUrl: "https://bios.test",
   getDailyNoteFormat: async () => ({ dateOrder: "YMD", dateSeparator: "-" }),
   keyId: "key-1",
+  confirmationSecret: "test-confirmation-secret",
   onTelemetry: (event) => {
     telemetry.push(event)
   },
@@ -1207,13 +1208,17 @@ describe("bios MCP server", () => {
     expect(activityDocs.text).not.toContain("Private stash")
     expect((await call(fitness, "get_notebook_tree")).text).not.toContain("Private stash")
     await ok(fitness, "save_document", { document: secretId, content: "Edited through the activity" })
+    const iconBefore = (await useCaseContext.repos.documents.byId(secretId))?.icon
     for (const [tool, args] of [
       ["save_document", { document: secretId, folder: "/" }],
+      ["save_document", { document: secretId, title: "Renamed through the activity" }],
+      ["save_document", { document: secretId, icon: "🔥" }],
       ["duplicate_document", { document: secretId }],
       ["trash_item", { kind: "document", ref: secretId, action: "delete" }],
     ] as const) {
       expect((await call(fitness, tool, args)).data.error).toBe("SCOPE_FORBIDDEN")
     }
+    expect(await useCaseContext.repos.documents.byId(secretId)).toMatchObject({ title: "Stashed plan", icon: iconBefore })
 
     const note = await ok(full, "get_or_create_daily_note", { date: "today" })
     const noteId = str(at(note, "document", "id"))
@@ -1261,11 +1266,13 @@ describe("bios MCP server", () => {
     await ok(client, "list_activities", { area: "Fitness" })
     await call(client, "save_activity", { title: "Telemetry book", area: "Fitness", type: "Book" })
     await call(client, "save_activity", { title: "Telemetry typo", aera: "Fitness" })
+    await call(client, "make_coffee_with_private_name", { "secret note": "x" })
     expect(events.map((event) => event.tool)).toEqual([
       "get_workspace_overview",
       "list_activities",
       "save_activity",
       "save_activity",
+      "unknown",
     ])
     for (const event of events) {
       expect(event.workspaceId).toBe(WORKSPACE_ID)
@@ -1277,7 +1284,8 @@ describe("bios MCP server", () => {
     }
     expect(events[0]).toMatchObject({ ok: true })
     expect(events[2]).toMatchObject({ ok: false, errorCode: "ACTIVITY_TYPE_NOT_FOUND", args: { type: "Book" } })
-    expect(events[3]).toMatchObject({ ok: false, errorCode: "INVALID_ARGUMENTS" })
+    expect(events[3]).toMatchObject({ ok: false, errorCode: "INVALID_ARGUMENTS", argKeys: ["title"] })
+    expect(events[4]).toMatchObject({ ok: false, errorCode: "TOOL_NOT_AVAILABLE", argKeys: [] })
 
   })
 })
@@ -1560,5 +1568,160 @@ describe("folders holding what a key can't see", () => {
     expect((await ok(notebookOnly, "trash_item", { kind: "folder", ref: openId, action: "delete" })).deleted).toBe(
       openId
     )
+  })
+})
+
+describe("restoring with an area-scoped key", () => {
+  const fitnessOnly = (overrides: Partial<NormalizedMcpKeyScope> = {}): NormalizedMcpKeyScope => ({
+    ...fullScope,
+    areaIds: [fitnessId],
+    includeGoals: false,
+    includeDailyNotes: false,
+    includeNotebook: true,
+    manageSchema: false,
+    ...overrides,
+  })
+
+  it("refuses an activity whose restored tree reaches another area, restoring nothing", async () => {
+    const full = await connect()
+    const fitness = await connect(fitnessOnly())
+    const root = obj((await ok(full, "save_activity", { title: "Split routine", area: "Fitness" })).activity)
+    const [hidden] = await createActivities(useCaseContext, {
+      activities: [{ areaId: workId, title: "Hidden expense step", status: "todo", parentId: str(root.id) }],
+    })
+    await ok(full, "trash_item", { kind: "activity", ref: str(root.id), action: "delete" })
+
+    const refused = await call(fitness, "trash_item", { kind: "activity", ref: str(root.id), action: "restore" })
+    expect(refused.data.error).toBe("SCOPE_FORBIDDEN")
+    expect(refused.text).not.toContain("Hidden expense")
+    expect(await useCaseContext.repos.activities.byId(str(root.id))).toBeNull()
+    expect(await useCaseContext.repos.activities.byId(hidden!.id)).toBeNull()
+  })
+
+  it("refuses an activity that would rejoin a parent in another area, leaving the parent's routine alone", async () => {
+    const full = await connect()
+    const fitness = await connect(fitnessOnly())
+    const parent = obj((await ok(full, "save_activity", { title: "Office circuit", area: "Work" })).activity)
+    const [child, sibling] = await createActivities(useCaseContext, {
+      activities: [
+        { areaId: fitnessId, title: "Desk stretch", status: "todo", parentId: str(parent.id) },
+        { areaId: workId, title: "Desk tidy", status: "todo", parentId: str(parent.id) },
+      ],
+    })
+    await ok(full, "control_timer", { activity: parent.key, action: "play" })
+    await ok(full, "control_timer", { activity: parent.key, action: "pause" })
+    await ok(full, "trash_item", { kind: "activity", ref: child!.id, action: "delete" })
+    const runBefore = await useCaseContext.repos.routineRuns.byIdIncludingDeleted(str(parent.id))
+    expect(runBefore).not.toBeNull()
+
+    const refused = await call(fitness, "trash_item", { kind: "activity", ref: child!.id, action: "restore" })
+    expect(refused.data.error).toBe("SCOPE_FORBIDDEN")
+    expect(refused.text).not.toContain("Office circuit")
+    expect(await useCaseContext.repos.activities.byId(child!.id)).toBeNull()
+    expect(await useCaseContext.repos.activities.byId(sibling!.id)).not.toBeNull()
+    expect(await useCaseContext.repos.routineRuns.byIdIncludingDeleted(str(parent.id))).toEqual(runBefore)
+  })
+
+  it("never restores a document or folder whose owner is outside the key's areas", async () => {
+    const full = await connect()
+    const fitness = await connect(fitnessOnly())
+    const workDoc = str(
+      at(await ok(full, "save_document", { title: "Budget memo", owner: { kind: "area", ref: "Work" } }), "document", "id")
+    )
+    await ok(full, "trash_item", { kind: "document", ref: workDoc, action: "delete" })
+    const doc = await call(fitness, "trash_item", { kind: "document", ref: workDoc, action: "restore" })
+    expect(doc.data.error).toBe("DOCUMENT_NOT_FOUND")
+    expect(doc.text).not.toContain("Budget memo")
+    expect(await useCaseContext.repos.documents.byId(workDoc)).toBeNull()
+
+    const inWork = str(at(await ok(full, "manage_folder", { action: "create", name: "Payroll", parent: "Areas/Work" }), "folder", "id"))
+    await ok(full, "trash_item", { kind: "folder", ref: inWork, action: "delete" })
+    expect((await call(fitness, "trash_item", { kind: "folder", ref: inWork, action: "restore" })).data.error).toBe(
+      "FOLDER_NOT_FOUND"
+    )
+    expect(await useCaseContext.repos.folders.byId(inWork)).toBeNull()
+
+    const shelf = str(at(await ok(full, "manage_folder", { action: "create", name: "Shelf" }), "folder", "id"))
+    const linked = str(at(await ok(full, "save_document", { title: "Invoice notes", folder: shelf }), "document", "id"))
+    await ok(full, "link_document", { action: "attach", document: linked, owner: { kind: "area", ref: "Work" } })
+    await ok(full, "trash_item", { kind: "folder", ref: shelf, action: "delete" })
+    expect((await call(fitness, "trash_item", { kind: "folder", ref: shelf, action: "restore" })).data.error).toBe(
+      "SCOPE_FORBIDDEN"
+    )
+    expect(await useCaseContext.repos.folders.byId(shelf)).toBeNull()
+    await ok(full, "trash_item", { kind: "folder", ref: shelf, action: "restore" })
+    expect(await useCaseContext.repos.documents.byId(linked)).not.toBeNull()
+  })
+})
+
+describe("folders an area, activity or goal owns", () => {
+  it("can be renamed but not moved or trashed from here", async () => {
+    const full = await connect()
+    await ok(full, "save_document", { title: "Fitness log", owner: { kind: "area", ref: "Fitness" } })
+    const folder = await ok(full, "list_documents", { folder: "Areas/Fitness" })
+    expect(folder.items).toBeDefined()
+    const trashed = await call(full, "trash_item", { kind: "folder", ref: "Areas/Fitness", action: "delete" })
+    expect(trashed.data.error).toBe("SCOPE_FORBIDDEN")
+    expect(trashed.data.message).toContain("belongs to an area, activity or goal")
+    const moved = await call(full, "manage_folder", { action: "move", folder: "Areas/Fitness", parent: "/" })
+    expect(moved.data.error).toBe("SCOPE_FORBIDDEN")
+    const renamed = await ok(full, "manage_folder", { action: "rename", folder: "Areas/Fitness", name: "Training" })
+    expect(at(renamed, "folder", "name")).toBe("Training")
+    await ok(full, "manage_folder", { action: "rename", folder: "Areas/Training", name: "Fitness" })
+  })
+})
+
+describe("permanently deleting an area", () => {
+  it("binds the confirmation to the exact notes, folders and activities it reaches", async () => {
+    const full = await connect()
+    await createArea(useCaseContext, { name: "Scratch", key: "SCR", color: "chart-3" })
+    const first = str(at(await ok(full, "save_document", { title: "Scratch idea one" }), "document", "id"))
+    const second = str(at(await ok(full, "save_document", { title: "Scratch idea two" }), "document", "id"))
+    await ok(full, "link_document", { action: "attach", document: first, owner: { kind: "area", ref: "Scratch" } })
+    const preview = await call(full, "delete_permanently", { kind: "area", ref: "Scratch", intoArea: "Fitness" })
+    expect(preview.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(preview.data.impact).toEqual({ activities: 0, folders: 0, documents: 0, attachedDocuments: 1, into: "Fitness" })
+    expect(preview.data.nextStep).toContain("1 attached note will lose the link to Scratch")
+
+    await ok(full, "link_document", { action: "detach", document: first, owner: { kind: "area", ref: "Scratch" } })
+    await ok(full, "link_document", { action: "attach", document: second, owner: { kind: "area", ref: "Scratch" } })
+    const swapped = await call(full, "delete_permanently", {
+      kind: "area",
+      ref: "Scratch",
+      intoArea: "Fitness",
+      confirm: true,
+      confirmationToken: str(preview.data.confirmationToken),
+    })
+    expect(swapped.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect(swapped.data.impact).toEqual(preview.data.impact)
+    expect((await useCaseContext.repos.areas.list()).map((area) => area.key)).toContain("SCR")
+
+    const deleted = await ok(full, "delete_permanently", {
+      kind: "area",
+      ref: "Scratch",
+      intoArea: "Fitness",
+      confirm: true,
+      confirmationToken: str(swapped.data.confirmationToken),
+    })
+    expect(deleted).toMatchObject({ name: "Scratch", into: "Fitness" })
+    expect((await useCaseContext.repos.areas.list()).map((area) => area.key)).not.toContain("SCR")
+  })
+
+  it("refuses to confirm without a signing secret, and a token signed with another secret", async () => {
+    const unsigned = await connect(fullScope, { confirmationSecret: undefined })
+    const refused = await call(unsigned, "delete_permanently", { kind: "activity_type", ref: "Task" })
+    expect(refused.data.error).toBe("CONFIRMATION_UNAVAILABLE")
+
+    const other = await connect(fullScope, { confirmationSecret: "another-secret" })
+    const preview = await call(other, "delete_permanently", { kind: "activity_type", ref: "Task" })
+    const full = await connect()
+    const crossed = await call(full, "delete_permanently", {
+      kind: "activity_type",
+      ref: "Task",
+      confirm: true,
+      confirmationToken: str(preview.data.confirmationToken),
+    })
+    expect(crossed.data.error).toBe("CONFIRMATION_REQUIRED")
+    expect((await useCaseContext.repos.activityTypes.list()).map((type) => type.name)).toContain("Task")
   })
 })

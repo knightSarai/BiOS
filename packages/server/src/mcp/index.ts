@@ -10,6 +10,7 @@ import {
 import { createUseCaseContext } from "@knight-os/data"
 import {
   handleMcpHttpRequest,
+  mcpRequestDeadline,
   readMcpRequestBody,
   type McpServerContext,
   type McpTelemetryEvent,
@@ -22,12 +23,11 @@ import {
 } from "#db/workspace-registry"
 import { WorkspaceSettingsRepository } from "#data-access/workspace-settings"
 import { logger } from "#services"
-import { releaseAfterResponse } from "#trpc/data-context"
 
 export type McpTelemetryRecord = McpTelemetryEvent & { scenario?: string }
 
 // What goes to the JSONL file: argument names only, never their values.
-export type McpTelemetryLine = Omit<McpTelemetryRecord, "args"> & { argKeys: string[] }
+export type McpTelemetryLine = Omit<McpTelemetryRecord, "args">
 
 export type WorkspaceMcpDeps = {
   verifyKey?: typeof verifyMcpApiKey
@@ -43,6 +43,8 @@ export type WorkspaceMcpDeps = {
   telemetryPath?: string
   onTelemetry?: (record: McpTelemetryRecord) => void | Promise<void>
   maxRequestBytes?: number
+  timeoutMs?: number
+  confirmationSecret?: string
 }
 
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"])
@@ -171,8 +173,8 @@ const invalidMode = () =>
 // Args stay out of the log and the telemetry file: they carry note bodies and other
 // workspace content.
 const withoutArgs = (record: McpTelemetryRecord): McpTelemetryLine => {
-  const { args, ...rest } = record
-  return { ...rest, argKeys: Object.keys(args) }
+  const { args: _args, ...rest } = record
+  return rest
 }
 
 const appendTelemetryLine = async (path: string, record: McpTelemetryRecord) => {
@@ -202,7 +204,10 @@ export const handleWorkspaceMcpRequest = async (
     telemetryPath = process.env.MCP_TELEMETRY_LOG,
     onTelemetry,
     maxRequestBytes,
+    timeoutMs,
+    confirmationSecret = process.env.BETTER_AUTH_SECRET?.trim() || undefined,
   } = deps
+  const deadline = mcpRequestDeadline(request, timeoutMs)
   const appBaseUrl = deps.appBaseUrl ?? getAppBaseUrl()
   const appUrl = urlOf(appBaseUrl)
   const guard: Guard = {
@@ -234,7 +239,7 @@ export const handleWorkspaceMcpRequest = async (
 
   let parsedBody: unknown
   if (request.method === "POST") {
-    const read = await readMcpRequestBody(request, maxRequestBytes)
+    const read = await readMcpRequestBody(request, { maxBytes: maxRequestBytes, signal: deadline })
     if (!read.ok) return respond(read.response)
     parsedBody = read.body
   }
@@ -255,6 +260,7 @@ export const handleWorkspaceMcpRequest = async (
       mode,
       appBaseUrl,
       timezone: general.timezone,
+      confirmationSecret,
       getDailyNoteFormat: async () => ({
         dateOrder: general.dateOrder,
         dateSeparator: general.dateSeparator,
@@ -271,10 +277,8 @@ export const handleWorkspaceMcpRequest = async (
         await onTelemetry?.(record)
       },
     }
-    const response = await handleMcpHttpRequest(request, ctx, { parsedBody })
-    return releaseAfterResponse(respond(response), release)
-  } catch (error) {
+    return respond(await handleMcpHttpRequest(request, ctx, { parsedBody, signal: deadline }))
+  } finally {
     release()
-    throw error
   }
 }

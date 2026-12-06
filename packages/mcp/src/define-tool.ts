@@ -6,8 +6,7 @@ import { inlineCheapDefinitions, stripSchemaNoise } from "./json-schema"
 import { assertWrite, canWrite } from "./policy"
 import { runTool } from "./telemetry"
 
-// read: never changes data. write: changes it, Undo-able or additive. destructive: removes
-// something for good, or replaces content.
+// write: Undo-able or additive. destructive: removes something for good, or replaces content.
 export type ToolAccess = "read" | "write" | "destructive"
 
 export const TOOL_DOMAINS = [
@@ -46,13 +45,14 @@ export type RegisteredTool = {
 }
 
 export type ToolRegistry = {
-  // Every tool this token may use, in registration order.
   tools: Map<string, RegisteredTool>
   // Tools left out, with why, so a call to one still gets a useful answer.
   hidden: Map<string, string>
+  // Every real tool name, hidden ones included, with its argument names; telemetry logs nothing else.
+  inputKeys: Map<string, readonly string[]>
 }
 
-export const createToolRegistry = (): ToolRegistry => ({ tools: new Map(), hidden: new Map() })
+export const createToolRegistry = (): ToolRegistry => ({ tools: new Map(), hidden: new Map(), inputKeys: new Map() })
 
 export type ToolRegistrar = <Shape extends z.ZodRawShape>(definition: ToolDefinition<Shape>) => void
 
@@ -86,6 +86,7 @@ export const inputJsonSchema = (schema: z.ZodObject) => {
 export const createToolRegistrar =
   (ctx: McpServerContext, registry: ToolRegistry): ToolRegistrar =>
   (definition) => {
+    registry.inputKeys.set(definition.name, Object.keys(definition.input))
     if (definition.access !== "read" && !canWrite(ctx.scope)) {
       registry.hidden.set(definition.name, "This token is read-only.")
       return

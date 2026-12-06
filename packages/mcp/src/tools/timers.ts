@@ -245,7 +245,6 @@ const entrySeconds = (entry: TimeEntryRow, at: UtcDatetime, from?: UtcDatetime, 
   return Math.max(0, secondsBetween(start, stop))
 }
 
-// The activity and its sub-activities in the token's areas.
 const idsInScopeUnder = async (ctx: McpServerContext, activityId: string) => [
   activityId,
   ...(await descendantRecords(ctx, activityId))

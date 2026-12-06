@@ -60,6 +60,10 @@ The empty `TURSO_*` values keep workspace data in local files even if `.env` has
 
 Browser clients must send an `Origin` of the app URL or localhost. Add other origins with `MCP_ALLOWED_ORIGINS=https://a.example,https://b.example`.
 
+Every request's `Host` (and the request URL's host) must also be the host of `BETTER_AUTH_URL`, or a 403 `FORBIDDEN_HOST` comes back; this stops DNS rebinding. Outside production, `localhost`, `127.0.0.1` and `[::1]` always pass. In production they pass only when the app itself is served on loopback. Behind a reverse proxy or tunnel that forwards a different `Host` (an internal name, or a second public name for the MCP endpoint), list each one with `MCP_ALLOWED_HOSTS=mcp.example.com,bios-internal:3000`. Prefer making the proxy keep the original `Host`.
+
+Mint keys for a real workspace with `pnpm --filter @knight-os/auth mint-mcp-key` (`--expires-in <days>` for a key that runs out, 1 to 365), and revoke one with `pnpm --filter @knight-os/auth revoke-mcp-key --email <email> --workspace <slug> --key <key id>`. `delete_permanently` confirmations are signed with a key derived from `BETTER_AUTH_SECRET`; without it permanent deletes are refused.
+
 Run each scenario in `scenarios.json` in a fresh chat, using the key it names. Send `prompt`, then `followUp` if there is one. Grade the reply against `expect.pass` and `expect.fail`. Set `x-mcp-scenario` to the scenario id, or restart the client with a new header per scenario. Some scenarios change the data (timer-lifecycle needs a workout due today), so run them in order or reseed between runs.
 
 ## 4. Summarize

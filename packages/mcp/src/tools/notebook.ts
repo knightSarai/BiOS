@@ -83,30 +83,37 @@ const assertPlaceable = (notebook: NotebookScope, folderId: string) => {
   }
 }
 
-// Reached only through an attachment: its body can be read and edited, but where it sits
-// belongs to another owner, so it is never moved, copied or deleted from here.
+// Reached only through an attachment: its body can be read and edited, but the document
+// belongs to another owner, so it is never renamed, moved, copied or deleted from here.
 export const assertNotAttachedOnly = (notebook: NotebookScope, document: Pick<DocumentRow, "folderId">) => {
   if (!notebook.canSeeFolder(document.folderId)) {
     throw scopeForbidden(
-      "This document is only attached to something in this token's scope; it lives outside it.",
-      "Edit its body if needed, but tell the user to move, copy or delete it in the app."
+      "This document is only attached to something in this token's scope; it lives outside it, so only its body can be edited.",
+      "Edit its body if needed, but tell the user to rename, move, copy or delete it in the app."
     )
   }
 }
 
-const SYSTEM_FOLDER =
-  "Areas, Goals and the folders the app makes for entities are kept by the app."
+type FolderChange = "rename" | "move" | "reorder" | "delete"
 
-// Renaming, moving or deleting a folder reaches everything under it.
-export const assertFolderChangeable = (
-  notebook: NotebookScope,
-  folderId: string,
-  options: { subtree: boolean }
-) => {
-  if ((notebook.byId.get(folderId)?.role ?? "plain") !== "plain") {
-    throw scopeForbidden(`That folder can't be changed. ${SYSTEM_FOLDER}`, "Tell the user to change it in the app.")
+// Renaming, moving or deleting a folder reaches everything under it. A folder an area,
+// activity or goal owns may be renamed here, as in the app, but it moves and goes with its
+// owner, so that stays in the app.
+export const assertFolderChangeable = (notebook: NotebookScope, folderId: string, change: FolderChange) => {
+  const folder = notebook.byId.get(folderId)
+  if ((folder?.role ?? "plain") !== "plain") {
+    throw scopeForbidden(
+      "The Areas, Goals and Activities folders are kept by the app and can't be changed.",
+      "Tell the user to change it in the app."
+    )
   }
-  if (options.subtree && notebook.hasHiddenSubtree(folderId)) {
+  if (folder?.ownerKey && (change === "move" || change === "delete")) {
+    throw scopeForbidden(
+      `That folder belongs to an area, activity or goal, so it can't be ${change === "move" ? "moved" : "deleted"} from here.`,
+      "Tell the user to do it in the app."
+    )
+  }
+  if (change !== "reorder" && notebook.hasHiddenSubtree(folderId)) {
     throw scopeForbidden(
       "That folder holds items outside this token's scope.",
       "Tell the user to change this folder in the app, or with a token that covers everything in it."
@@ -330,14 +337,11 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
         if (args.document) {
           const document = await resolveDocument(tctx, args.document, notebook)
           id = document.id
-          if (folder && folder.id !== document.folderId) {
-            assertNotAttachedOnly(notebook, document)
-            assertPlaceable(notebook, folder.id)
-          }
+          const moving = folder !== null && folder.id !== document.folderId
+          if (moving || args.title !== undefined || args.icon !== undefined) assertNotAttachedOnly(notebook, document)
+          if (moving) assertPlaceable(notebook, folder.id)
           if (args.title !== undefined) await renameDocument(uc, { id, title: args.title })
-          if (folder && folder.id !== document.folderId) {
-            moved = await moveDocument(uc, { documentId: id, folderId: folder.id })
-          }
+          if (moving) moved = await moveDocument(uc, { documentId: id, folderId: folder.id })
         } else if (owner && !folder) {
           id = (await createDocumentForOwner(uc, { owner })).id
           if (args.title) await renameDocument(uc, { id, title: args.title })
@@ -440,13 +444,13 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
         const notebook = await loadNotebookScope(tctx)
         const out = (folder: FolderRow | null) =>
           folder ? { id: folder.id, name: folder.name, parentId: folder.parentId } : null
-        const needFolder = async (options: { subtree: boolean }) => {
+        const needFolder = async (change: FolderChange) => {
           if (!args.folder) throw new McpToolError("INVALID_ARGUMENTS", `${args.action} needs folder.`)
           const folder = await resolveFolder(tctx, args.folder, notebook)
           if (folder.id === ROOT_FOLDER_ID) {
             throw new McpToolError("INVALID_REQUEST", "The top of the notebook can't be changed.")
           }
-          assertFolderChangeable(notebook, folder.id, options)
+          assertFolderChangeable(notebook, folder.id, change)
           return folder
         }
         switch (args.action) {
@@ -456,12 +460,12 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
             return { folder: out(await createFolder(uc, { parentId: parent.id, name: args.name ?? "" })) }
           }
           case "rename": {
-            const folder = await needFolder({ subtree: true })
+            const folder = await needFolder("rename")
             if (!args.name?.trim()) throw new McpToolError("INVALID_ARGUMENTS", "rename needs name.")
             return { folder: out(await renameFolder(uc, { id: folder.id, name: args.name })) }
           }
           case "move": {
-            const folder = await needFolder({ subtree: true })
+            const folder = await needFolder("move")
             if (!args.parent) throw new McpToolError("INVALID_ARGUMENTS", "move needs parent.")
             const parent = await resolveFolder(tctx, args.parent, notebook)
             assertPlaceable(notebook, parent.id)
@@ -469,7 +473,7 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
             return { folder: out(await uc.repos.folders.byId(folder.id)), movedTo: moved?.targetLabel }
           }
           case "reorder": {
-            const folder = await needFolder({ subtree: false })
+            const folder = await needFolder("reorder")
             const row = await uc.repos.folders.byId(folder.id)
             if (!row) throw new McpToolError("FOLDER_NOT_FOUND", "The folder is gone.")
             const siblings = (await uc.repos.folders.children(row.parentId))

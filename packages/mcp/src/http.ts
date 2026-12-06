@@ -8,28 +8,63 @@ export const MCP_REQUEST_TIMEOUT_MS = 120_000
 const jsonRpcError = (status: number, code: number, message: string) =>
   Response.json({ jsonrpc: "2.0", error: { code, message }, id: null }, { status })
 
+// One clock for the whole request, the body upload included, that also stops when the client
+// goes away.
+export const mcpRequestDeadline = (request: Request, timeoutMs = MCP_REQUEST_TIMEOUT_MS) =>
+  AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)])
+
+const isTimeout = (signal: AbortSignal) =>
+  signal.reason instanceof DOMException && signal.reason.name === "TimeoutError"
+
+// A tool still running when the clock ran out is waited for, so its write may well have landed.
+const stoppedResponse = (signal: AbortSignal, toolWasRunning: boolean) => {
+  if (!isTimeout(signal)) return jsonRpcError(400, -32001, "The client closed the request.")
+  return jsonRpcError(
+    504,
+    -32001,
+    toolWasRunning
+      ? "The request took too long, but the tool call kept running and may have completed. Re-read what it changes before retrying."
+      : "The request took too long."
+  )
+}
+
 export type McpRequestBody = { ok: true; body: unknown } | { ok: false; response: Response }
 
-const readCapped = async (request: Request, maxBytes: number) => {
-  if (request.body === null) return ""
+type ReadResult = { kind: "text"; text: string } | { kind: "too-large" } | { kind: "stopped" }
+
+const readCapped = async (request: Request, maxBytes: number, signal: AbortSignal): Promise<ReadResult> => {
+  if (request.body === null) return { kind: "text", text: "" }
   const reader = request.body.getReader()
+  const cancel = () => void reader.cancel(signal.reason).catch(() => undefined)
+  signal.addEventListener("abort", cancel, { once: true })
+  if (signal.aborted) cancel()
   const decoder = new TextDecoder()
   let received = 0
   let text = ""
   try {
     for (;;) {
-      const { done, value } = await reader.read()
-      if (done) return text + decoder.decode()
-      received += value.byteLength
+      const chunk = await reader.read().catch((error: unknown) => {
+        if (signal.aborted) return null
+        throw error
+      })
+      if (chunk === null || signal.aborted) return { kind: "stopped" }
+      if (chunk.done) return { kind: "text", text: text + decoder.decode() }
+      received += chunk.value.byteLength
       if (received > maxBytes) {
         await reader.cancel()
-        return null
+        return { kind: "too-large" }
       }
-      text += decoder.decode(value, { stream: true })
+      text += decoder.decode(chunk.value, { stream: true })
     }
   } finally {
+    signal.removeEventListener("abort", cancel)
     reader.releaseLock()
   }
+}
+
+export type McpRequestBodyOptions = {
+  maxBytes?: number
+  signal?: AbortSignal
 }
 
 // Read once, before any workspace lease is taken: an oversized body or a batch never reaches
@@ -37,16 +72,17 @@ const readCapped = async (request: Request, maxBytes: number) => {
 // cancelled inside the same batch never gets its response and would hold the lease.
 export const readMcpRequestBody = async (
   request: Request,
-  maxBytes = MAX_MCP_REQUEST_BYTES
+  { maxBytes = MAX_MCP_REQUEST_BYTES, signal = mcpRequestDeadline(request) }: McpRequestBodyOptions = {}
 ): Promise<McpRequestBody> => {
   const tooLarge = () =>
     jsonRpcError(413, -32000, `The request body is larger than ${maxBytes} bytes.`)
   if (Number(request.headers.get("content-length")) > maxBytes) return { ok: false, response: tooLarge() }
-  const text = await readCapped(request, maxBytes)
-  if (text === null) return { ok: false, response: tooLarge() }
+  const read = await readCapped(request, maxBytes, signal)
+  if (read.kind === "too-large") return { ok: false, response: tooLarge() }
+  if (read.kind === "stopped") return { ok: false, response: stoppedResponse(signal, false) }
   let body: unknown
   try {
-    body = JSON.parse(text)
+    body = JSON.parse(read.text)
   } catch {
     return { ok: false, response: jsonRpcError(400, -32700, "Parse error: Invalid JSON") }
   }
@@ -60,24 +96,25 @@ export const readMcpRequestBody = async (
 }
 
 export type McpHttpOptions = {
-  // Already read with readMcpRequestBody; read here when absent.
   parsedBody?: unknown
   maxBytes?: number
   timeoutMs?: number
+  signal?: AbortSignal
 }
 
 // Stateless Streamable HTTP: a fresh server and transport per request, answered as plain
 // JSON, so nothing outlives the request's workspace lease. When the client goes away or the
-// request runs too long, the transport closes at once, but the response waits for any tool
-// call already running, so its database work ends before the lease is released.
+// deadline passes, the transport closes at once, but this only returns once every tool call
+// already running has settled, so the caller can release the lease straight after.
 export const handleMcpHttpRequest = async (
   request: Request,
   ctx: McpServerContext,
   options: McpHttpOptions = {}
 ) => {
+  const signal = options.signal ?? mcpRequestDeadline(request, options.timeoutMs)
   let parsedBody = options.parsedBody
   if (request.method === "POST" && parsedBody === undefined) {
-    const read = await readMcpRequestBody(request, options.maxBytes)
+    const read = await readMcpRequestBody(request, { maxBytes: options.maxBytes, signal })
     if (!read.ok) return read.response
     parsedBody = read.body
   }
@@ -92,23 +129,18 @@ export const handleMcpHttpRequest = async (
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
   })
-  let timer: ReturnType<typeof setTimeout> | undefined
   let onAbort: (() => void) | undefined
-  const stopped = new Promise<Response>((resolve) => {
-    timer = setTimeout(
-      () => resolve(jsonRpcError(504, -32001, "The request took too long.")),
-      options.timeoutMs ?? MCP_REQUEST_TIMEOUT_MS
-    )
-    onAbort = () => resolve(jsonRpcError(400, -32001, "The client closed the request."))
-    if (request.signal.aborted) onAbort()
-    else request.signal.addEventListener("abort", onAbort, { once: true })
+  const stopped = new Promise<"stopped">((resolve) => {
+    onAbort = () => resolve("stopped")
+    if (signal.aborted) onAbort()
+    else signal.addEventListener("abort", onAbort, { once: true })
   })
   try {
     await server.connect(transport)
-    return await Promise.race([transport.handleRequest(request, { parsedBody }), stopped])
+    const first = await Promise.race([transport.handleRequest(request, { parsedBody }), stopped])
+    return first === "stopped" ? stoppedResponse(signal, inFlight.size > 0) : first
   } finally {
-    clearTimeout(timer)
-    if (onAbort) request.signal.removeEventListener("abort", onAbort)
+    if (onAbort) signal.removeEventListener("abort", onAbort)
     await transport.close()
     await server.close()
     await Promise.allSettled([...inFlight])

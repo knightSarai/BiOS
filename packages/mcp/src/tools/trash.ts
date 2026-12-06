@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { now, parseUtc, utcPlusSeconds } from "@knight-os/core/datetime"
 import {
+  areaDeletionImpact,
   deleteActivity,
   deleteActivityField,
   deleteActivityType,
@@ -23,6 +24,7 @@ import type { ToolRegistrar } from "../define-tool"
 import { McpToolError, scopeForbidden } from "../errors"
 import { activitySummary, loadDirectory } from "../format"
 import {
+  assertActivityTreeInScope,
   assertAllAreas,
   assertCanManageSchema,
   assertGoalsAllowed,
@@ -83,7 +85,7 @@ const trash = async (ctx: McpServerContext, kind: TrashKind, itemRef: string) =>
       if (folder.id === ROOT_FOLDER_ID) {
         throw new McpToolError("INVALID_REQUEST", "The top of the notebook can't be deleted.")
       }
-      assertFolderChangeable(notebook, folder.id, { subtree: true })
+      assertFolderChangeable(notebook, folder.id, "delete")
       await deleteFolder(uc, { id: folder.id })
       return { deleted: folder.id, title: folder.name }
     }
@@ -120,8 +122,11 @@ const untrash = async (ctx: McpServerContext, kind: TrashKind, id: string) => {
   switch (kind) {
     case "activity": {
       await resolveDeletedActivity(ctx, id)
-      const restored = await restoreActivity(uc, { id })
-      const row = restored ? await hydrateActivity(uc.repos, await uc.repos.activities.byId(id)) : null
+      if (!(await restoreActivity(uc, { id }))) throw notInBin(kind)
+      // Checked once it's back: the restore revives the whole subtree and may rejoin a live
+      // parent's tree, and a refusal here rolls all of it back.
+      await assertActivityTreeInScope(ctx, id)
+      const row = await hydrateActivity(uc.repos, await uc.repos.activities.byId(id))
       if (!row) throw notInBin(kind)
       const directory = await loadDirectory(ctx, await loadSchemaLookups(ctx))
       return { restored: true, activity: activitySummary(ctx, directory, row) }
@@ -189,15 +194,25 @@ const CONFIRMATION_TTL_SECONDS = 300
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
-// Without BETTER_AUTH_SECRET tokens still work, but only until the process restarts.
-const FALLBACK_SECRET = crypto.getRandomValues(new Uint8Array(32))
+const CONFIRMATION_KEY_INFO = encoder.encode("bios-mcp/delete-confirmation")
 
-const confirmationKey = () => {
-  const secret = process.env.BETTER_AUTH_SECRET
-  return crypto.subtle.importKey(
-    "raw",
-    secret ? encoder.encode(secret) : FALLBACK_SECRET,
-    { name: "HMAC", hash: "SHA-256" },
+// Derived for this one purpose, so a token signed here can never pass as anything the
+// server signs with the same secret.
+const confirmationKey = async (ctx: McpServerContext) => {
+  if (!ctx.confirmationSecret) {
+    throw new McpToolError(
+      "CONFIRMATION_UNAVAILABLE",
+      "Permanent deletes can't be confirmed here: the server has no signing secret.",
+      { nextStep: "Tell the user to delete it in the app." }
+    )
+  }
+  const material = await crypto.subtle.importKey("raw", encoder.encode(ctx.confirmationSecret), "HKDF", false, [
+    "deriveKey",
+  ])
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(), info: CONFIRMATION_KEY_INFO },
+    material,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
     false,
     ["sign", "verify"]
   )
@@ -219,6 +234,7 @@ type ConfirmationClaims = {
   targetId: string
   intoAreaId: string | null
   impact: Record<string, unknown>
+  affected: readonly string[]
 }
 
 const claimsBytes = (claims: ConfirmationClaims, expiresAt: string) =>
@@ -230,17 +246,22 @@ const claimsBytes = (claims: ConfirmationClaims, expiresAt: string) =>
       claims.targetId,
       claims.intoAreaId,
       claims.impact,
+      claims.affected,
       expiresAt,
     ])
   )
 
-const issueConfirmationToken = async (claims: ConfirmationClaims) => {
+const issueConfirmationToken = async (key: CryptoKey, claims: ConfirmationClaims) => {
   const expiresAt = utcPlusSeconds(CONFIRMATION_TTL_SECONDS)
-  const signature = await crypto.subtle.sign("HMAC", await confirmationKey(), claimsBytes(claims, expiresAt))
+  const signature = await crypto.subtle.sign("HMAC", key, claimsBytes(claims, expiresAt))
   return `${toHex(encoder.encode(expiresAt))}.${toHex(new Uint8Array(signature))}`
 }
 
-const isConfirmationTokenValid = async (token: string | undefined, claims: ConfirmationClaims) => {
+const isConfirmationTokenValid = async (
+  key: CryptoKey,
+  token: string | undefined,
+  claims: ConfirmationClaims
+) => {
   if (!token) return false
   const [encodedExpiry, encodedSignature, ...rest] = token.split(".")
   const expiry = fromHex(encodedExpiry ?? "")
@@ -252,7 +273,7 @@ const isConfirmationTokenValid = async (token: string | undefined, claims: Confi
   } catch {
     return false
   }
-  return crypto.subtle.verify("HMAC", await confirmationKey(), signature, claimsBytes(claims, expiresAt))
+  return crypto.subtle.verify("HMAC", key, signature, claimsBytes(claims, expiresAt))
 }
 
 type DeletionPlan = {
@@ -261,6 +282,8 @@ type DeletionPlan = {
   targetId: string
   intoAreaId: string | null
   impact: Record<string, unknown>
+  // Every id the delete reaches; a change to the set voids the token even when counts match.
+  affected?: readonly string[]
   run: () => Promise<Record<string, unknown>>
 }
 
@@ -274,6 +297,8 @@ const assertCanDeleteSchema = (ctx: McpServerContext) => {
   assertCanManageSchema(ctx.scope)
 }
 
+const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
+
 const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<DeletionPlan> => {
   const uc = ctx.useCaseContext
   switch (input.kind) {
@@ -285,13 +310,28 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
         })
       }
       const [area, into] = await Promise.all([resolveArea(ctx, input.ref), resolveArea(ctx, input.intoArea)])
-      const activities = (await uc.repos.activities.list({ areaId: area.id })).length
+      const reach = await areaDeletionImpact(uc, { id: area.id })
+      const activities = reach.activityIds.length
+      const documents = reach.documentIds.length
+      const detached = reach.attachedDocumentIds.length
       return {
         what: area.name,
-        consequence: `${activities} ${activities === 1 ? "activity" : "activities"} will move to ${into.name}.`,
+        consequence: `${count(activities, "activity", "activities")} and ${count(documents, "document", "documents")} will move to ${into.name}; ${count(detached, "attached note", "attached notes")} will lose the link to ${area.name}.`,
         targetId: area.id,
         intoAreaId: into.id,
-        impact: { activities, into: into.name },
+        impact: {
+          activities,
+          folders: reach.folderIds.length,
+          documents,
+          attachedDocuments: detached,
+          into: into.name,
+        },
+        affected: [
+          ...reach.activityIds.map((id) => `activity:${id}`),
+          ...reach.folderIds.map((id) => `folder:${id}`),
+          ...reach.documentIds.map((id) => `document:${id}`),
+          ...reach.attachedDocumentIds.map((id) => `attached:${id}`),
+        ],
         run: async () => {
           const result = await deleteArea(uc, { id: area.id, intoAreaId: into.id })
           return { deleted: area.id, name: area.name, movedActivities: result.moved, into: result.into.name }
@@ -347,10 +387,12 @@ const deletePermanently = (ctx: McpServerContext, input: DeleteInput) =>
       targetId: plan.targetId,
       intoAreaId: plan.intoAreaId,
       impact: plan.impact,
+      affected: plan.affected ?? [],
     }
-    if (input.confirm && (await isConfirmationTokenValid(input.confirmationToken, claims))) return plan.run()
+    const key = await confirmationKey(tctx)
+    if (input.confirm && (await isConfirmationTokenValid(key, input.confirmationToken, claims))) return plan.run()
     const stale = input.confirm === true
-    const confirmationToken = await issueConfirmationToken(claims)
+    const confirmationToken = await issueConfirmationToken(key, claims)
     throw new McpToolError(
       "CONFIRMATION_REQUIRED",
       stale

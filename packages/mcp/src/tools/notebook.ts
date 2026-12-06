@@ -160,9 +160,8 @@ const FOLDER_ACTIONS = ["create", "rename", "move", "reorder"] as const
 export const registerNotebookTools = (register: ToolRegistrar) => {
   register({
     name: "get_notebook_tree",
-    title: "Get notebook tree",
     description:
-      "Folders and document titles in reach, nested from folder down to depth.",
+      "Folders and document titles in reach, from folder down to depth.",
     access: "read",
     domain: "notebook",
     input: {
@@ -212,9 +211,8 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
 
   register({
     name: "list_documents",
-    title: "List documents",
     description:
-      "Find documents by query, folder (with subfolders), owner or updatedAfter. Newest first.",
+      "Find documents by query, folder (with subfolders), owner or updatedAfter, newest first.",
     access: "read",
     domain: "notebook",
     input: {
@@ -271,9 +269,8 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
 
   register({
     name: "get_document",
-    title: "Get document",
     description:
-      "A document's body with contentHead (includeBlockIds for block patches), owner, attachments and backlinks.",
+      "A document's body with contentHead (includeBlockIds for block patches), owner, attachments, backlinks.",
     access: "read",
     domain: "notebook",
     input: { document: documentRef, includeBlockIds: z.boolean().optional() },
@@ -310,9 +307,8 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
 
   register({
     name: "save_document",
-    title: "Save document",
     description:
-      "Create (omit document) or update a document: title, folder (moves an existing one), owner (create in and attach to an area, activity or goal), icon, body via content or patch[].",
+      "Create (omit document) or update a document: title, folder (moves it), owner (create in and attach to an area, activity or goal), icon, body via content or patch[].",
     access: "write",
     domain: "notebook",
     input: {
@@ -370,9 +366,8 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
 
   register({
     name: "get_or_create_daily_note",
-    title: "Get or create daily note",
     description:
-      "The daily note for a date, created if missing. append adds Markdown at the end and patch[] edits it in the same call. Returns the body.",
+      "The daily note for a date, created if missing; append adds Markdown at the end, patch[] edits it. Returns the body.",
     access: "write",
     domain: "notebook",
     available: (ctx) => ctx.scope.includeDailyNotes,
@@ -408,7 +403,6 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
 
   register({
     name: "duplicate_document",
-    title: "Duplicate document",
     description:
       "Copy a document, body and mentions included.",
     access: "write",
@@ -428,9 +422,8 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
 
   register({
     name: "manage_folder",
-    title: "Manage folder",
     description:
-      "Notebook folders: create (name, parent), rename (name), move (parent), reorder (after or before a sibling). Delete with trash_item.",
+      "Notebook folders: create (name, parent), rename (name), move (parent), reorder (after/before a sibling). Delete via trash_item.",
     access: "write",
     domain: "notebook",
     input: {
@@ -498,7 +491,6 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
 
   register({
     name: "link_document",
-    title: "Link document",
     description:
       "Attach a document to, or detach it from, an area, activity or goal without moving it.",
     access: "write",

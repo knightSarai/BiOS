@@ -121,7 +121,7 @@ export const pageShape = {
 }
 
 export const projectionShape = {
-  fields: z.array(z.string()).optional().describe("Keys to return per item."),
+  fields: z.array(z.string()).optional().describe("Keys per item."),
 }
 
 export const compactShape = {

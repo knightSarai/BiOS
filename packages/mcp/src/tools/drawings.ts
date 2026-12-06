@@ -662,9 +662,8 @@ const newDrawingId = () => uuidV7().replaceAll("-", "").slice(-16)
 export const registerDrawingTools = (register: ToolRegistrar) => {
   register({
     name: "get_drawing",
-    title: "Get drawing",
     description:
-      "Drawings in a document's or activity's body: without drawingId, each one's id, shapeCount and bounds; with it, its shapes (arrows give from/to box ids and end points).",
+      "Drawings in a document's or activity's body: without drawingId, each id, shapeCount and bounds; with it, its shapes (arrows give bound box ids and ends).",
     access: "read",
     domain: "drawings",
     input: { owner: drawingOwnerSchema, drawingId: drawingIdSchema.optional() },
@@ -711,12 +710,11 @@ export const registerDrawingTools = (register: ToolRegistrar) => {
 
   register({
     name: "save_drawing",
-    title: "Save drawing",
-    description: `Draw diagrams (flowcharts, architecture, concept maps, sketches) in a document's or activity's body. Omit drawingId to create one at position; pass it to edit.
-shapes[] replaces all shapes; add[], update[] and remove[] change some.
-Kinds: rect|ellipse|diamond {id, label, x, y, w, h, fill}; arrow {from, to, label}; text {text, x, y, size s|m|l}; pen {points}.
-Boxes without x/y are laid out by layout (flow|row|column|grid; flow, the default with arrows, branches along them) and sized to their label. Arrow from/to: a box id (stays bound) or [x, y].
-Colours: ${DRAWING_COLORS.join("|")}. width 1|2|4, dashed, and rough: true for a hand-drawn look.`,
+    description: `Draw diagrams (flowcharts, architecture, concept maps) in a document's or activity's body. No drawingId: create at position; with one: edit.
+shapes[] replaces all; add[], update[], remove[] change some.
+Kinds: rect|ellipse|diamond {id, label, x, y, w, h, fill}; arrow {from, to, label}; text {text, x, y, size}; pen {points}.
+Boxes without x/y are placed by layout (flow, the default with arrows, follows them) and sized to fit. Arrow from/to: box id (stays bound) or [x, y].
+Colours: ${DRAWING_COLORS.join("|")}. rough: true looks hand-drawn.`,
     access: "write",
     domain: "drawings",
     input: {

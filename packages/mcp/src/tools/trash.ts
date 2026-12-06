@@ -366,9 +366,8 @@ const deletePermanently = (ctx: McpServerContext, input: DeleteInput) =>
 export const registerTrashTools = (register: ToolRegistrar) => {
   register({
     name: "delete_permanently",
-    title: "Delete permanently",
     description:
-      "Permanently delete an area (its activities and documents move to intoArea), an activity type (its activities become untyped) or a custom field with its values. The first call reports the impact and a confirmationToken; call again with confirm: true and that token once the user agrees.",
+      "Permanently delete an area (activities and documents move to intoArea), activity type (activities become untyped) or custom field and its values. The first call returns the impact and a confirmationToken; once the user agrees, call again with confirm: true and that token.",
     access: "destructive",
     domain: "trash",
     available: (ctx) => isAllAreas(ctx.scope),
@@ -383,9 +382,8 @@ export const registerTrashTools = (register: ToolRegistrar) => {
 
   register({
     name: "trash_item",
-    title: "Trash or restore item",
     description:
-      "Move an activity (with sub-activities), goal, document or folder to the bin, or restore it by id.",
+      "Bin an activity (with sub-activities), goal, document or folder, or restore one by id.",
     access: "write",
     domain: "trash",
     input: {

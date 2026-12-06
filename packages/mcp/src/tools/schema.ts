@@ -179,9 +179,8 @@ export const countsInScope = async (ctx: McpServerContext, types: readonly Activ
 export const registerSchemaTools = (register: ToolRegistrar) => {
   register({
     name: "save_activity_type",
-    title: "Save activity type",
     description:
-      "Create (name) or update an activity type, only when the user asked. fields[] links existing fields or creates new ones (name + kind).",
+      "Create (name) or update an activity type, only when the user asked. fields[] links existing fields or creates them (name + kind).",
     access: "write",
     domain: "schema",
     available: (ctx) => ctx.scope.manageSchema,
@@ -246,9 +245,8 @@ export const registerSchemaTools = (register: ToolRegistrar) => {
 
   register({
     name: "get_activity_schema",
-    title: "Get activity schema",
     description:
-      "Activity types (parent, color, icon, renamed statuses, default timer, activity count, fields) and every custom field (kind, options, types, value count).",
+      "Activity types (parent, color, icon, status names, default timer, counts, fields) and all custom fields (kind, options, types, value count).",
     access: "read",
     domain: "schema",
     input: {},
@@ -270,9 +268,8 @@ export const registerSchemaTools = (register: ToolRegistrar) => {
 
   register({
     name: "save_activity_field",
-    title: "Save activity field",
     description:
-      "Create (name, kind, options; rating is 1-5) or update a custom field (rename, options edits, linkTypes/unlinkTypes), only when the user asked.",
+      "Create (name, kind, options; rating is 1-5) or update a custom field (rename, options, linkTypes/unlinkTypes), only when the user asked.",
     access: "write",
     domain: "schema",
     available: (ctx) => ctx.scope.manageSchema,

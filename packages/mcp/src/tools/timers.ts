@@ -329,9 +329,8 @@ const entriesInRange = async (ctx: McpServerContext, filter: RangeFilter) => {
 export const registerTimerTools = (register: ToolRegistrar) => {
   register({
     name: "get_routine_state",
-    title: "Get routine state",
     description:
-      "Without activity: the running or paused timer, its current and upcoming steps. With activity: its routine's step tree with per-step timers and phase.",
+      "No activity: the running or paused timer with current and upcoming steps. With activity: its routine's step tree, timers and phase.",
     access: "read",
     domain: "timers",
     input: { activity: activityRef.optional() },
@@ -344,9 +343,8 @@ export const registerTimerTools = (register: ToolRegistrar) => {
 
   register({
     name: "control_timer",
-    title: "Control timer",
     description:
-      "Drive an activity's routine timer. play/playAll start or resume; playOnly, jumpTo and toggleDone need step. Starting stops any other timer. Returns the live snapshot.",
+      "Drive an activity's routine timer. play/playAll start or resume; playOnly, jumpTo, toggleDone need step. Starting stops any other timer. Returns the snapshot.",
     access: "write",
     domain: "timers",
     input: {
@@ -383,9 +381,8 @@ export const registerTimerTools = (register: ToolRegistrar) => {
 
   register({
     name: "list_time_entries",
-    title: "List time entries",
     description:
-      "Time entries for an activity (and its sub-activities), or over from/to filtered by area, goal or type.",
+      "Time entries for an activity and its sub-activities, or over from/to by area, goal or type.",
     access: "read",
     domain: "timers",
     input: {
@@ -433,9 +430,8 @@ export const registerTimerTools = (register: ToolRegistrar) => {
 
   register({
     name: "log_time",
-    title: "Log time",
     description:
-      "Record sessions done without the live timer: durationMinutes (ending now or at endedAt), or startedAt with endedAt or durationMinutes.",
+      "Record sessions done without the live timer: durationMinutes (ending now or at endedAt), or startedAt plus endedAt or durationMinutes.",
     access: "write",
     domain: "timers",
     input: { sessions: z.array(SESSION_INPUT).min(1).max(50) },
@@ -457,7 +453,6 @@ export const registerTimerTools = (register: ToolRegistrar) => {
 
   register({
     name: "summarize_time",
-    title: "Summarize time",
     description:
       "Tracked minutes over from/to, grouped by area, goal, activity, type or day.",
     access: "read",

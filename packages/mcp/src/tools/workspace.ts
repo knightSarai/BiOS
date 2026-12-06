@@ -72,9 +72,8 @@ const goalsWithIds = async (ctx: McpServerContext) =>
 export const registerWorkspaceTools = (register: ToolRegistrar) => {
   register({
     name: "get_workspace_overview",
-    title: "Get workspace overview",
     description:
-      "Orientation in one call: user, workspace, token scope, areas with open counts, activity types with fields, the active timer, open goals.",
+      "Orientation in one call: user, workspace, token scope, areas with open counts, types with fields, active timer, open goals.",
     access: "read",
     domain: "workspace",
     input: {},
@@ -105,7 +104,6 @@ export const registerWorkspaceTools = (register: ToolRegistrar) => {
 
   register({
     name: "save_area",
-    title: "Save area",
     description:
       "Create (name, 2-5 letter key, color) or update an area (name, color).",
     access: "write",
@@ -145,7 +143,6 @@ export const registerWorkspaceTools = (register: ToolRegistrar) => {
 
   register({
     name: "list_goals",
-    title: "List goals",
     description:
       "Goals, newest first, by status or title query.",
     access: "read",
@@ -173,7 +170,6 @@ export const registerWorkspaceTools = (register: ToolRegistrar) => {
 
   register({
     name: "get_goal",
-    title: "Get goal",
     description:
       "A goal with its activities in reach and attached documents.",
     access: "read",
@@ -213,9 +209,8 @@ export const registerWorkspaceTools = (register: ToolRegistrar) => {
 
   register({
     name: "save_goal",
-    title: "Save goal",
     description:
-      "Create (title) or update a goal: title, status, targetMonth YYYY-MM, icon, description. null clears.",
+      "Create (title) or update a goal: status, targetMonth YYYY-MM, icon, description. null clears.",
     access: "write",
     domain: "goals",
     available: (ctx) => ctx.scope.includeGoals,

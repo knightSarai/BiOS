@@ -26,7 +26,6 @@ export type ToolDomain = (typeof TOOL_DOMAINS)[number]
 
 export type ToolDefinition<Shape extends z.ZodRawShape> = {
   name: string
-  title: string
   description: string
   access: ToolAccess
   domain: ToolDomain
@@ -99,7 +98,6 @@ export const createToolRegistrar =
     registry.tools.set(definition.name, {
       tool: {
         name: definition.name,
-        title: definition.title,
         description: definition.description,
         inputSchema: inputJsonSchema(schema),
         annotations: annotationsFor(definition.access, definition.idempotent),

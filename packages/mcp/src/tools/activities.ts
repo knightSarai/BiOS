@@ -97,7 +97,7 @@ const seriesSchema = z
     repeat: z.number().int().min(2).max(50),
     gap: gapSchema.optional(),
   })
-  .meta({ id: "series", description: "Numbered repeats (Bench Press 1..N) with rest gaps." })
+  .meta({ id: "series", description: "Repeats (Squat 1..N) with rest gaps." })
 
 const spanSchema = z.strictObject({
   startedAt: z.string().optional(),
@@ -394,9 +394,8 @@ const childOverrideSchema = z.strictObject({
 export const registerActivityTools = (register: ToolRegistrar) => {
   register({
     name: "list_activities",
-    title: "List activities",
     description:
-      "Find activities, top-level and open by default, by area, goal, type, status, parent, dates or title query. Check before creating to avoid duplicates.",
+      "Find activities (top-level, open by default) by area, goal, type, status, parent, dates or title. Check before creating to avoid duplicates.",
     access: "read",
     domain: "activities",
     input: {
@@ -458,9 +457,8 @@ export const registerActivityTools = (register: ToolRegistrar) => {
 
   register({
     name: "get_activity",
-    title: "Get activity",
     description:
-      "An activity: fields by name, Markdown body with contentHead, sub-activities (includeTree for all levels), documents and backlinks; includeRoutine adds timer state.",
+      "An activity: fields, Markdown body with contentHead, sub-activities (includeTree: all levels), documents, backlinks; includeRoutine adds timer state.",
     access: "read",
     domain: "activities",
     input: {
@@ -498,9 +496,8 @@ export const registerActivityTools = (register: ToolRegistrar) => {
 
   register({
     name: "save_activity",
-    title: "Save activity",
     description:
-      "Create (omit id) or update an activity; omitted fields stay, null clears. children[] adds sub-activities, each optionally a series {repeat, gap} of sets with rest timers. logged[] records time spent. Body via content or patch[].",
+      "Create (omit id) or update an activity; omitted fields stay, null clears. children[] adds sub-activities, optionally series of sets with rest timers. logged[]: past time. Body: content or patch[].",
     access: "write",
     domain: "activities",
     input: {
@@ -644,9 +641,8 @@ export const registerActivityTools = (register: ToolRegistrar) => {
 
   register({
     name: "add_activity_series",
-    title: "Add activity series",
     description:
-      "Add numbered repeats (Title 1..N) with optional rest gaps under an activity, like 3 sets of an exercise.",
+      "Add repeats (Title 1..N) with optional rest gaps under an activity, like 3 sets of an exercise.",
     access: "write",
     domain: "activities",
     input: {
@@ -698,9 +694,8 @@ export const registerActivityTools = (register: ToolRegistrar) => {
 
   register({
     name: "duplicate_activity",
-    title: "Duplicate activity",
     description:
-      "Copy an activity with its sub-activity tree, fields and timers, applying title, dueDate, area, goal, fields and childOverrides (tweak copied steps) in the same call.",
+      "Copy an activity with its sub-activities, fields and timers, setting title, dueDate, area, goal, fields and childOverrides (copied-step tweaks) in one call.",
     access: "write",
     domain: "activities",
     input: {
@@ -776,9 +771,8 @@ export const registerActivityTools = (register: ToolRegistrar) => {
 
   register({
     name: "move_activity",
-    title: "Move activity",
     description:
-      "Reparent an activity (parent null for top-level) and/or move it with its sub-activities to area; or move every activity out of moveAllFromArea into area.",
+      "Reparent an activity (parent null: top-level) and/or move it and its sub-activities to area; or move all of moveAllFromArea into area.",
     access: "write",
     domain: "activities",
     input: {
@@ -820,7 +814,6 @@ export const registerActivityTools = (register: ToolRegistrar) => {
 
   register({
     name: "complete_activity",
-    title: "Complete activity",
     description:
       "Set status (default done). recordTime: true keeps the live timer's pending time; otherwise it is discarded and returned for log_time.",
     access: "write",

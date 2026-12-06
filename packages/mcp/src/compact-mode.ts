@@ -139,7 +139,6 @@ export const createCompactTools = (ctx: McpServerContext, registry: ToolRegistry
   meta.set("bios_describe", {
     tool: {
       name: "bios_describe",
-      title: "Describe tools",
       description:
         "Tools beyond the listed ones. No arguments: an index by domain. domain: every tool in it with description and inputSchema. tool: that tool. Either takes a list.",
       inputSchema: inputJsonSchema(describeInput),
@@ -153,7 +152,6 @@ export const createCompactTools = (ctx: McpServerContext, registry: ToolRegistry
   meta.set("bios_read", {
     tool: {
       name: "bios_read",
-      title: "Run a read tool",
       description: "Run a read-only tool from bios_describe with its args.",
       inputSchema: inputJsonSchema(dispatchInput),
       annotations: annotationsFor("read", undefined),
@@ -164,7 +162,6 @@ export const createCompactTools = (ctx: McpServerContext, registry: ToolRegistry
     meta.set("bios_write", {
       tool: {
         name: "bios_write",
-        title: "Run a write tool",
         description: "Run a tool from bios_describe that changes data, with its args.",
         inputSchema: inputJsonSchema(dispatchInput),
         annotations: annotationsFor("destructive", undefined),

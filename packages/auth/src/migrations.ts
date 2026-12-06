@@ -144,7 +144,8 @@ export const assertNotLegacyControlPlane = async (query: MigrationQuery) => {
       `This control-plane database predates consolidation: auth and settings now share one database ` +
         `tracked by separate migration tables (__drizzle_migrations_auth / __drizzle_migrations_app), ` +
         `but it has "${packageTable}" tracked in ${LEGACY_MIGRATIONS_TABLE}. ` +
-        `Delete the legacy data/auth.db and data/app.db files, then restart.`
+        `Delete the legacy data/auth.db and data/app.db files (or recreate the <prefix>app database ` +
+        `on Turso Cloud), then restart.`
     )
   }
 }

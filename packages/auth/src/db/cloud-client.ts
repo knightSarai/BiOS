@@ -1,9 +1,10 @@
-import type {
-  InArgs,
-  InStatement,
-  ResultSet,
-  Transaction,
-  TransactionMode,
+import {
+  LibsqlError,
+  type InArgs,
+  type InStatement,
+  type ResultSet,
+  type Transaction,
+  type TransactionMode,
 } from "@tursodatabase/serverless/compat"
 import {
   beginFor,
@@ -13,12 +14,13 @@ import {
 } from "../sqlite"
 
 const STREAM_EXPIRED_PATTERN =
-  /stream.*expired|invalid baton|baton.*(expired|invalid|not found)|stream.*closed|already been used|STREAM_EXPIRED/i
+  /stream has expired|STREAM_EXPIRED|invalid baton|baton.*(expired|invalid|not found)|stream for this baton was closed/i
 const REJECTED_REQUEST_PATTERN = /HTTP error! status: (400|404)\b/i
 const SQL_ERROR_CODE_PATTERN = /^SQL(ITE)?_/
 const MAX_CAUSE_DEPTH = 5
 
 export const DEFAULT_IDLE_RESET_MS = 8_000
+export const DEFAULT_CLOSE_TIMEOUT_MS = 2_000
 
 export type CloudLibsqlClient = LibsqlClient & {
   executeMultiple?: (sql: string) => Promise<void>
@@ -29,11 +31,13 @@ export type CloudClient = LibsqlClient & { closeAsync: () => Promise<void> }
 
 export type EnforceForeignKeysOptions = {
   idleResetMs?: number
+  closeTimeoutMs?: number
   nowMs?: () => number
 }
 
 type CompatSession = {
   inTransaction?: unknown
+  baton?: unknown
   close?: () => Promise<void>
 }
 
@@ -68,11 +72,12 @@ const isSqlError = (error: unknown) =>
 // Hrana reports SQL errors inside a 200 response, so a 400/404 on a request that carried an
 // existing baton means the server refused that baton before running anything. Compat drops
 // the response body (pipeline) or keeps only a JSON `message` (cursor), so the status is often
-// all that is left of "invalid baton".
+// all that is left of "invalid baton". A SQL error may have already changed rows (a trigger
+// raising after an UPDATE), so its message never counts, whatever it says.
 const isPreExecutionBatonError = (error: unknown, carriedBaton: boolean) =>
-  isStreamExpiredError(error) ||
-  (carriedBaton &&
-    !isSqlError(error) &&
+  carriedBaton &&
+  !isSqlError(error) &&
+  (isStreamExpiredError(error) ||
     textsOf(error).some((text) => REJECTED_REQUEST_PATTERN.test(text)))
 
 const sessionOf = (client: CloudLibsqlClient): CompatSession | undefined => {
@@ -82,10 +87,19 @@ const sessionOf = (client: CloudLibsqlClient): CompatSession | undefined => {
     : undefined
 }
 
+// Compat keeps its baton through client-side errors that never reach the network, so its own
+// baton says whether a server stream is still held; clients without one rely on our tracking.
+const hasActiveBaton = (client: CloudLibsqlClient, hasLiveStream: boolean) => {
+  const session = sessionOf(client)
+  return session === undefined ? hasLiveStream : session.baton != null
+}
+
 // Compat clears the baton and reports autocommit when its follow-up `get_autocommit` request
-// fails, even while rethrowing the original SQL error.
-const transactionDropped = (client: CloudLibsqlClient) =>
-  sessionOf(client)?.inTransaction === false
+// fails, both while rethrowing a SQL error and while resolving a statement that succeeded.
+const transactionDropped = (client: CloudLibsqlClient) => {
+  const session = sessionOf(client)
+  return session !== undefined && (session.inTransaction === false || session.baton == null)
+}
 
 const readForeignKeys = async (client: LibsqlClient) => {
   const { rows } = await client.execute("PRAGMA foreign_keys")
@@ -122,6 +136,7 @@ export const enforceForeignKeys = async (
   client: CloudLibsqlClient,
   {
     idleResetMs = DEFAULT_IDLE_RESET_MS,
+    closeTimeoutMs = DEFAULT_CLOSE_TIMEOUT_MS,
     nowMs = () => performance.now(),
   }: EnforceForeignKeysOptions = {}
 ): Promise<CloudClient> => {
@@ -150,7 +165,7 @@ export const enforceForeignKeys = async (
 
   const resetIfIdle = () => {
     if (
-      hasLiveStream &&
+      hasActiveBaton(client, hasLiveStream) &&
       lastActivityAtMs !== null &&
       nowMs() - lastActivityAtMs >= idleResetMs
     ) {
@@ -158,10 +173,16 @@ export const enforceForeignKeys = async (
     }
   }
 
+  const assertClientOpen = () => {
+    if (clientClosed) throw new LibsqlError("Client is closed", "CLIENT_CLOSED")
+  }
+
   const withLock = async <T>(operation: () => Promise<T>): Promise<T> => {
     guard.assertOutsideOwnTransaction()
+    assertClientOpen()
     const release = await acquire()
     try {
+      assertClientOpen()
       return await operation()
     } finally {
       release()
@@ -170,7 +191,7 @@ export const enforceForeignKeys = async (
 
   const withForeignKeys = async <T>(operation: () => Promise<T>): Promise<T> => {
     resetIfIdle()
-    const carriedBaton = hasLiveStream
+    const carriedBaton = hasActiveBaton(client, hasLiveStream)
     const attempt = async () => {
       try {
         if (needsForeignKeys) {
@@ -218,12 +239,19 @@ export const enforceForeignKeys = async (
 
   const transaction = async (mode?: TransactionMode): Promise<Transaction> => {
     guard.assertOutsideOwnTransaction()
+    assertClientOpen()
     const release = await acquire()
     try {
+      assertClientOpen()
       await withForeignKeys(() => client.execute(beginFor(mode)))
     } catch (error) {
       release()
       throw error
+    }
+    if (transactionDropped(client)) {
+      forgetStream()
+      release()
+      throw new TransactionStreamLostError(new Error("Transaction stream was lost during BEGIN"))
     }
     const leave = guard.enter()
     const acquireTx = createLock()
@@ -245,22 +273,33 @@ export const enforceForeignKeys = async (
       if (lostWith) throw lostWith
     }
 
+    const loseStream = (cause: unknown) => {
+      needsForeignKeys = true
+      hasLiveStream = false
+      lastActivityAtMs = null
+      lostWith = new TransactionStreamLostError(cause)
+      return lostWith
+    }
+
     // Once the stream drops (or compat stops tracking the transaction) the server has rolled
-    // back, so later statements would autocommit on a fresh stream; they fail instead.
+    // back, so later statements would autocommit on a fresh stream; they fail instead. Compat
+    // can lose the stream after a statement succeeded (its autocommit probe and fallback both
+    // failed), so success is checked too, before the next queued statement may run.
     const runInTransaction = async <T>(operation: () => Promise<T>): Promise<T> => {
       assertOpen()
+      let result: T
       try {
-        const result = await operation()
-        markActive()
-        return result
+        result = await operation()
       } catch (error) {
         needsForeignKeys = true
-        if (!isSqlError(error) || transactionDropped(client)) {
-          hasLiveStream = false
-          lostWith = new TransactionStreamLostError(error)
-        }
+        if (!isSqlError(error) || transactionDropped(client)) loseStream(error)
         throw error
       }
+      if (transactionDropped(client)) {
+        throw loseStream(new Error("Transaction stream was lost after statement"))
+      }
+      markActive()
+      return result
     }
 
     const runMultiple = async (sql: string) => {
@@ -326,11 +365,31 @@ export const enforceForeignKeys = async (
     }
   }
 
+  // In-flight calls finish first so the baton closed is the latest one, not one already spent.
+  // A stalled request or close must not hold up shutdown, so the wait is bounded.
   const closeAsync = async () => {
     clientClosed = true
-    const session = sessionOf(client)
-    if (session?.close) await session.close().catch(() => undefined)
-    client.close()
+    const drainAndCloseSession = async () => {
+      const release = await acquire()
+      try {
+        await sessionOf(client)
+          ?.close?.()
+          .catch(() => undefined)
+      } finally {
+        release()
+      }
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timedOut = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, closeTimeoutMs)
+      timer.unref()
+    })
+    try {
+      await Promise.race([drainAndCloseSession(), timedOut])
+    } finally {
+      clearTimeout(timer)
+      client.close()
+    }
   }
 
   await withLock(() => withForeignKeys(async () => undefined))

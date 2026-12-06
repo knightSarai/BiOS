@@ -207,8 +207,7 @@ describe("enforceForeignKeys after the stream is replaced", () => {
   it("retries when re-enabling foreign keys itself meets an expired stream", async () => {
     const stream = fakeStream()
     const enforced = await enforceForeignKeys(stream.client)
-    stream.failOnce("select 1", transportError)
-    await expect(enforced.execute("select 1")).rejects.toThrow("status: 503")
+    await expect(enforced.execute("select * from missing")).rejects.toThrow("no such table")
     stream.failOnce(FOREIGN_KEYS_ON, expiredError)
 
     await enforced.batch(["select 2"])
@@ -389,6 +388,8 @@ const fakeHrana = () => {
   const pipelines: Array<{ baton: string | null; key: string }> = []
   const failures: Array<{ key: string; response: () => Response }> = []
   const sqlErrors: Array<{ sql: string; message: string; code: string }> = []
+  const probeErrors: string[] = []
+  const holds: Array<{ key: string; reached: () => void; released: Promise<void> }> = []
   const streams = new Map<string, HranaStream>()
   let batons = 0
 
@@ -412,24 +413,34 @@ const fakeHrana = () => {
     }
   }
 
-  const take = <T extends object>(queue: T[], matches: (entry: T) => boolean) => {
+  const take = <T>(queue: T[], matches: (entry: T) => boolean) => {
     const index = queue.findIndex(matches)
     if (index === -1) return undefined
     const [entry] = queue.splice(index, 1)
     return entry
   }
 
-  const probe = (stream: HranaStream) =>
-    stream.inTransaction
+  const probe = (stream: HranaStream, sql: string) =>
+    take(probeErrors, (entry) => entry === sql) !== undefined
+      ? [{ type: "step_error", step: 1, error: { message: "probe failed" } }]
+      : stream.inTransaction
       ? []
       : [
           { type: "step_begin", step: 1, cols: [] },
           { type: "step_end", step: 1, affected_row_count: 0 },
         ]
 
-  const cursor = (body: HranaBody) => {
+  const holdFor = async (key: string) => {
+    const hold = take(holds, (entry) => entry.key === key)
+    if (!hold) return
+    hold.reached()
+    await hold.released
+  }
+
+  const cursor = async (body: HranaBody) => {
     const sql = body.batch?.steps[0]?.stmt.sql ?? ""
     requests.push({ baton: body.baton, sql })
+    await holdFor(sql)
     const failure = take(failures, (entry) => entry.key === sql)
     if (failure) return failure.response()
     const stream = streamFor(body.baton)
@@ -444,7 +455,7 @@ const fakeHrana = () => {
           step: 0,
           error: { message: sqlError.message, code: sqlError.code },
         },
-        ...probe(stream),
+        ...probe(stream, sql),
       ])
     }
     apply(stream, sql)
@@ -452,14 +463,15 @@ const fakeHrana = () => {
       { baton, base_url: null },
       { type: "step_begin", step: 0, cols: [] },
       { type: "step_end", step: 0, affected_row_count: 0 },
-      ...probe(stream),
+      ...probe(stream, sql),
     ])
   }
 
-  const pipeline = (body: HranaBody) => {
+  const pipeline = async (body: HranaBody) => {
     const pipelineRequests = body.requests ?? []
     const key = `pipeline:${pipelineRequests[0]?.type ?? ""}`
     pipelines.push({ baton: body.baton, key })
+    await holdFor(key)
     const failure = take(failures, (entry) => entry.key === key)
     if (failure) return failure.response()
     const stream = streamFor(body.baton)
@@ -518,7 +530,24 @@ const fakeHrana = () => {
   const sqlErrorOnce = (sql: string, message: string, code: string) => {
     sqlErrors.push({ sql, message, code })
   }
-  return { fetchFake, requests, pipelines, failOnce, sqlErrorOnce }
+  const probeErrorOnce = (sql: string) => {
+    probeErrors.push(sql)
+  }
+  const holdOnce = (key: string) => {
+    const reached = Promise.withResolvers<void>()
+    const released = Promise.withResolvers<void>()
+    holds.push({ key, reached: reached.resolve, released: released.promise })
+    return { reached: reached.promise, release: released.resolve }
+  }
+  return {
+    fetchFake,
+    requests,
+    pipelines,
+    failOnce,
+    sqlErrorOnce,
+    probeErrorOnce,
+    holdOnce,
+  }
 }
 
 const unavailable = () => new Response("upstream unavailable", { status: 503 })
@@ -694,6 +723,114 @@ describe("enforceForeignKeys over the real compat client", () => {
       "insert into parent (id) values (2)"
     )
     enforced.close()
+  })
+
+  it("refuses queued statements when compat loses the stream after a statement succeeded", async () => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient())
+    const tx = await enforced.transaction("write")
+    hrana.probeErrorOnce("insert into parent (id) values (1)")
+    hrana.failOnce("pipeline:get_autocommit", unavailable)
+
+    const first = tx.execute("insert into parent (id) values (1)")
+    const second = tx.execute("insert into parent (id) values (2)")
+
+    await expect(first).rejects.toBeInstanceOf(TransactionStreamLostError)
+    await expect(second).rejects.toBeInstanceOf(TransactionStreamLostError)
+    await expect(tx.execute("insert into parent (id) values (2)")).rejects.toBeInstanceOf(
+      TransactionStreamLostError
+    )
+    await expect(tx.commit()).rejects.toBeInstanceOf(TransactionStreamLostError)
+    expect(hrana.requests.map(({ sql }) => sql)).not.toContain(
+      "insert into parent (id) values (2)"
+    )
+    expect(hrana.requests.map(({ sql }) => sql)).not.toContain("COMMIT")
+    enforced.close()
+  })
+
+  it.each([
+    "value has already been used",
+    "The stream has expired due to inactivity",
+  ])("never retries a SQL error whose message reads %j", async (message) => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient())
+    const update = "update parent set id = 2 where id = 1"
+    hrana.sqlErrorOnce(update, message, "SQLITE_CONSTRAINT")
+
+    await expect(enforced.execute(update)).rejects.toMatchObject({ code: "SQLITE_CONSTRAINT" })
+
+    expect(hrana.requests.filter(({ sql }) => sql === update)).toHaveLength(1)
+    enforced.close()
+  })
+
+  it("replaces an idle stream after a client-side error left compat's baton in place", async () => {
+    const hrana = stubHrana()
+    let clock = 0
+    const enforced = await enforceForeignKeys(compatClient(), { nowMs: () => clock })
+
+    clock = 1
+    await expect(enforced.execute("select ?", [Number.NaN])).rejects.toThrow("finite numbers")
+    clock += 8_000
+    await enforced.execute("select 2")
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-2", sql: "select 2" },
+    ])
+    expect(hrana.pipelines).toEqual([{ baton: "baton-1", key: "pipeline:close" }])
+    enforced.close()
+  })
+
+  it("closes the baton an in-flight call returns, and refuses new calls while closing", async () => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient())
+    const hold = hrana.holdOnce("select 1")
+    const inFlight = enforced.execute("select 1")
+    await hold.reached
+
+    const closing = enforced.closeAsync()
+    await expect(enforced.execute("select 2")).rejects.toMatchObject({ code: "CLIENT_CLOSED" })
+    await expect(enforced.transaction("write")).rejects.toMatchObject({ code: "CLIENT_CLOSED" })
+    expect(await notWithin(50, closing)).toBe("blocked")
+
+    hold.release()
+    await inFlight
+    await closing
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-1", sql: "select 1" },
+    ])
+    expect(hrana.pipelines).toEqual([{ baton: "baton-2", key: "pipeline:close" }])
+  })
+
+  it("stops waiting on a hung call after the close timeout", async () => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient(), { closeTimeoutMs: 50 })
+    const hold = hrana.holdOnce("select 1")
+    const inFlight = enforced.execute("select 1")
+    await hold.reached
+
+    const startedAt = performance.now()
+    await enforced.closeAsync()
+
+    expect(performance.now() - startedAt).toBeLessThan(500)
+    hold.release()
+    await inFlight
+  })
+
+  it("stops waiting on a hung remote close after the close timeout", async () => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient(), { closeTimeoutMs: 50 })
+    const hold = hrana.holdOnce("pipeline:close")
+
+    const startedAt = performance.now()
+    await enforced.closeAsync()
+
+    expect(performance.now() - startedAt).toBeLessThan(500)
+    expect(hrana.pipelines[0]).toEqual({ baton: "baton-1", key: "pipeline:close" })
+    hold.release()
   })
 
   it("refuses the next statement when compat drops the transaction after a SQL error", async () => {

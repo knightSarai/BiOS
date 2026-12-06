@@ -1,18 +1,22 @@
 type ShutdownHook = () => void | Promise<void>
 
 export type ShutdownSignalTarget = {
-  once: (signal: NodeJS.Signals, listener: () => void) => void
+  on: (signal: NodeJS.Signals, listener: () => void) => void
+  off: (signal: NodeJS.Signals, listener: () => void) => void
   listenerCount: (signal: NodeJS.Signals) => number
   kill: (signal: NodeJS.Signals) => void
 }
 
-export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000
 
 const SIGNALS: NodeJS.Signals[] = ["SIGTERM", "SIGINT"]
 
 const processTarget: ShutdownSignalTarget = {
-  once: (signal, listener) => {
-    process.once(signal, listener)
+  on: (signal, listener) => {
+    process.on(signal, listener)
+  },
+  off: (signal, listener) => {
+    process.off(signal, listener)
   },
   listenerCount: (signal) => process.listenerCount(signal),
   kill: (signal) => {
@@ -23,16 +27,23 @@ const processTarget: ShutdownSignalTarget = {
 const isTestRuntime =
   process.env.VITEST !== undefined || process.env.NODE_ENV === "test"
 
-// The first signal runs every hook once, bounded so a hung remote close cannot hold the
-// process until SIGKILL, then re-raises that signal so the default exit still happens when
-// nothing else listens for it. A later SIGINT/SIGTERM joins the same shutdown.
+// The first signal runs every hook once, bounded well inside Docker's 10s SIGKILL grace so a
+// hung remote close cannot hold the process until SIGKILL, then re-raises that signal so the
+// default exit still happens when nothing else listens for it. Listeners stay installed until
+// the hooks settle, so a repeated SIGINT/SIGTERM joins the same shutdown instead of killing
+// the process mid-close.
 export const createShutdownCoordinator = ({
   timeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS,
   target = processTarget,
 }: { timeoutMs?: number; target?: ShutdownSignalTarget } = {}) => {
   const hooks: ShutdownHook[] = []
-  let listening = false
+  const listeners = new Map<NodeJS.Signals, () => void>()
   let shuttingDown: Promise<void> | null = null
+
+  const removeListeners = () => {
+    for (const [signal, listener] of listeners) target.off(signal, listener)
+    listeners.clear()
+  }
 
   const runHooks = async () => {
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -49,6 +60,7 @@ export const createShutdownCoordinator = ({
 
   const shutdown = (signal: NodeJS.Signals) => {
     shuttingDown ??= runHooks().then(() => {
+      removeListeners()
       if (target.listenerCount(signal) === 0) target.kill(signal)
     })
     return shuttingDown
@@ -56,12 +68,13 @@ export const createShutdownCoordinator = ({
 
   const add = (...hooksToAdd: ShutdownHook[]) => {
     hooks.push(...hooksToAdd)
-    if (listening) return
-    listening = true
+    if (listeners.size > 0 || shuttingDown) return
     for (const signal of SIGNALS) {
-      target.once(signal, () => {
+      const listener = () => {
         void shutdown(signal)
-      })
+      }
+      listeners.set(signal, listener)
+      target.on(signal, listener)
     }
   }
 

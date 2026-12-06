@@ -26,6 +26,7 @@ import { Route as AuthenticatedAdminUsersRouteRouteImport } from './routes/_auth
 import { Route as AuthenticatedAdminWorkspacesRouteRouteImport } from './routes/_authenticated/admin/workspaces/route'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth.$'
 import { Route as ApiDataSplatRouteImport } from './routes/api/data.$'
+import { Route as ApiFilesGcRouteImport } from './routes/api/files/gc'
 import { Route as ApiTrpcSplatRouteImport } from './routes/api/trpc.$'
 import { Route as AuthenticatedWorkspaceAppIndexRouteImport } from './routes/_authenticated/$workspace/_app/index'
 import { Route as AuthenticatedWorkspaceAppSplatRouteImport } from './routes/_authenticated/$workspace/_app/$'
@@ -144,6 +145,11 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
 const ApiDataSplatRoute = ApiDataSplatRouteImport.update({
   id: '/api/data/$',
   path: '/api/data/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiFilesGcRoute = ApiFilesGcRouteImport.update({
+  id: '/api/files/gc',
+  path: '/api/files/gc',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiTrpcSplatRoute = ApiTrpcSplatRouteImport.update({
@@ -341,6 +347,7 @@ export interface FileRoutesByFullPath {
   '/admin/$': typeof AuthenticatedAdminSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/data/$': typeof ApiDataSplatRoute
+  '/api/files/gc': typeof ApiFilesGcRoute
   '/api/trpc/$': typeof ApiTrpcSplatRoute
   '/admin/': typeof AuthenticatedAdminIndexRoute
   '/$workspace/activities': typeof AuthenticatedWorkspaceAppActivitiesRouteRouteWithChildren
@@ -384,6 +391,7 @@ export interface FileRoutesByTo {
   '/admin/$': typeof AuthenticatedAdminSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/data/$': typeof ApiDataSplatRoute
+  '/api/files/gc': typeof ApiFilesGcRoute
   '/api/trpc/$': typeof ApiTrpcSplatRoute
   '/admin': typeof AuthenticatedAdminIndexRoute
   '/$workspace/$': typeof AuthenticatedWorkspaceAppSplatRoute
@@ -427,6 +435,7 @@ export interface FileRoutesById {
   '/_authenticated/admin/$': typeof AuthenticatedAdminSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/data/$': typeof ApiDataSplatRoute
+  '/api/files/gc': typeof ApiFilesGcRoute
   '/api/trpc/$': typeof ApiTrpcSplatRoute
   '/_authenticated/admin/': typeof AuthenticatedAdminIndexRoute
   '/_authenticated/$workspace/_app/activities': typeof AuthenticatedWorkspaceAppActivitiesRouteRouteWithChildren
@@ -476,6 +485,7 @@ export interface FileRouteTypes {
     | '/admin/$'
     | '/api/auth/$'
     | '/api/data/$'
+    | '/api/files/gc'
     | '/api/trpc/$'
     | '/admin/'
     | '/$workspace/activities'
@@ -519,6 +529,7 @@ export interface FileRouteTypes {
     | '/admin/$'
     | '/api/auth/$'
     | '/api/data/$'
+    | '/api/files/gc'
     | '/api/trpc/$'
     | '/admin'
     | '/$workspace/$'
@@ -561,6 +572,7 @@ export interface FileRouteTypes {
     | '/_authenticated/admin/$'
     | '/api/auth/$'
     | '/api/data/$'
+    | '/api/files/gc'
     | '/api/trpc/$'
     | '/_authenticated/admin/'
     | '/_authenticated/$workspace/_app/activities'
@@ -603,6 +615,7 @@ export interface RootRouteChildren {
   ApiHealthRoute: typeof ApiHealthRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiDataSplatRoute: typeof ApiDataSplatRoute
+  ApiFilesGcRoute: typeof ApiFilesGcRoute
   ApiTrpcSplatRoute: typeof ApiTrpcSplatRoute
 }
 
@@ -725,6 +738,13 @@ declare module '@tanstack/react-router' {
       path: '/api/data/$'
       fullPath: '/api/data/$'
       preLoaderRoute: typeof ApiDataSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/files/gc': {
+      id: '/api/files/gc'
+      path: '/api/files/gc'
+      fullPath: '/api/files/gc'
+      preLoaderRoute: typeof ApiFilesGcRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/trpc/$': {
@@ -1207,6 +1227,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiHealthRoute: ApiHealthRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiDataSplatRoute: ApiDataSplatRoute,
+  ApiFilesGcRoute: ApiFilesGcRoute,
   ApiTrpcSplatRoute: ApiTrpcSplatRoute,
 }
 export const routeTree = rootRouteImport

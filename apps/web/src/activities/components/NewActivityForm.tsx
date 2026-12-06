@@ -32,6 +32,11 @@ import {
 import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import {
+  DraftEditor,
+  type DraftEditorHandle,
+} from "@/editor/components/DraftEditor"
+import { pastedFilesOf } from "@/editor/file-drop-plugin"
+import {
   Popover,
   PopoverContent,
   PopoverTrigger,
@@ -75,6 +80,7 @@ import { TypeIcon } from "./TypeIcon"
 import { TypeMenu } from "./TypeMenu"
 
 type NewActivityWorkspace = {
+  id: string
   name: string
   slug: string
   timezone: string
@@ -82,7 +88,6 @@ type NewActivityWorkspace = {
 
 const newActivitySchema = z.object({
   title: z.string().trim().min(1, "Give the activity a title."),
-  notes: z.string(),
   status: z.enum(ACTIVITY_STATUSES),
   areaId: z.string(),
   goalId: z.string().nullable(),
@@ -280,6 +285,7 @@ function NewActivityForm({
   const addSeries = useAddSeries(workspace.slug)
   const offline = useIsOffline()
   const titleRef = useRef<HTMLInputElement>(null)
+  const draftRef = useRef<DraftEditorHandle>(null)
 
   const announceCreated = (created: { id: string; key: string }) =>
     toast.success(`${created.key} created`, {
@@ -296,7 +302,6 @@ function NewActivityForm({
   const form = useAppForm({
     defaultValues: {
       title: "",
-      notes: "",
       status: "todo" as z.infer<typeof newActivitySchema>["status"],
       areaId: request.areaId ?? areas[0]?.id ?? "",
       goalId: request.goalId,
@@ -341,8 +346,20 @@ function NewActivityForm({
             : []
         const problem = logProblem(sessions, at)
         if (problem) return { form: problem }
+        const draft = draftRef.current
+        if (draft?.hasUploadingFiles()) {
+          return {
+            form: "Wait for uploads to finish before creating the activity.",
+          }
+        }
+        if (draft?.hasErroredFiles()) {
+          return {
+            form: "Retry or remove failed uploads before creating the activity.",
+          }
+        }
+        const content = draft?.encodeContent(typed.title.trim()) ?? undefined
         try {
-          const created = await create(typed, sessions)
+          const created = await create(typed, sessions, content)
           if (created && !inline) announceCreated(created)
         } catch (error) {
           return { form: getUserFacingErrorMessage(error) }
@@ -359,7 +376,6 @@ function NewActivityForm({
         {
           ...value,
           title: "",
-          notes: "",
           fields: {},
           duration: null,
           repeatText: "1",
@@ -371,6 +387,7 @@ function NewActivityForm({
         },
         { keepDefaultValues: true }
       )
+      draftRef.current?.reset()
       titleRef.current?.focus()
     },
   })
@@ -379,7 +396,8 @@ function NewActivityForm({
   // them. Time typed in is saved in the same write.
   const create = async (
     value: z.infer<typeof newActivitySchema>,
-    sessions: LoggedSession[]
+    sessions: LoggedSession[],
+    content: string | undefined
   ) => {
     const spans = sessions.map(({ startedAt, endedAt }) => ({
       startedAt,
@@ -410,7 +428,7 @@ function NewActivityForm({
       areaId: value.areaId,
       goalId: value.goalId,
       title: value.title,
-      notes: value.notes,
+      content,
       status: value.status,
       dueDate: value.dueDate,
       typeId: value.typeId,
@@ -440,7 +458,7 @@ function NewActivityForm({
         status: stepStatus(step, value.status),
         dueDate: gap ? null : value.dueDate,
         fields: gap ? {} : value.fields,
-        notes: gap || !request.parent ? "" : value.notes,
+        content: gap || !request.parent ? undefined : content,
       }
     })
     // The holder is the routine's top, which carries its one sound.
@@ -475,6 +493,9 @@ function NewActivityForm({
       <div
         className="flex flex-col"
         onKeyDown={(event) => {
+          // The notes editor handles its own keys first (Mod-Enter on an activity, Escape in
+          // a menu) and sends the form itself otherwise.
+          if (event.defaultPrevented) return
           if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
             event.preventDefault()
             submit()
@@ -574,6 +595,14 @@ function NewActivityForm({
                   value={field.state.value}
                   onChange={(event) => field.handleChange(event.target.value)}
                   onBlur={field.handleBlur}
+                  // A title is text, so a pasted picture or file goes into the notes instead.
+                  onPaste={(event) => {
+                    const files = pastedFilesOf(event.clipboardData)
+                    if (files.length === 0) return
+                    if (draftRef.current?.insertFiles(files)) {
+                      event.preventDefault()
+                    }
+                  }}
                   className={cn(
                     "w-full bg-transparent py-1 outline-none placeholder:text-muted-foreground",
                     inline ? "text-base font-medium" : "text-xl font-semibold"
@@ -587,27 +616,12 @@ function NewActivityForm({
               </>
             )}
           </form.Field>
-          <form.Field name="notes">
-            {(field) => (
-              <>
-                <label
-                  htmlFor={`${variant}-activity-notes`}
-                  className="sr-only"
-                >
-                  Notes
-                </label>
-                <textarea
-                  id={`${variant}-activity-notes`}
-                  rows={2}
-                  dir="auto"
-                  placeholder="Add notes or a plan."
-                  value={field.state.value}
-                  onChange={(event) => field.handleChange(event.target.value)}
-                  className="w-full resize-none bg-transparent text-sm leading-normal outline-none placeholder:text-muted-foreground"
-                />
-              </>
-            )}
-          </form.Field>
+          <DraftEditor
+            workspace={workspace}
+            handleRef={draftRef}
+            label="Notes"
+            placeholder="Add notes or a plan."
+          />
         </div>
 
         <div className="flex flex-wrap gap-1.5 px-5 pt-2 pb-3.5">

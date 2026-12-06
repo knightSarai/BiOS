@@ -14,6 +14,7 @@ export const DELETION_KINDS = [
   "activity",
   "document",
   "folder",
+  "file",
 ] as const
 
 export type DeletionKind = (typeof DELETION_KINDS)[number]

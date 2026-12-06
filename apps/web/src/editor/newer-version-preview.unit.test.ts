@@ -1,4 +1,9 @@
-import { META_MAP, titledContentUpdate, versionKey } from "@knight-os/editor-core"
+import {
+  META_MAP,
+  SCHEMA_VERSION,
+  titledContentUpdate,
+  versionKey,
+} from "@knight-os/editor-core"
 import { TextSelection } from "prosemirror-state"
 import { describe, expect, it, vi } from "vitest"
 import { initProseMirrorDoc } from "y-prosemirror"
@@ -12,7 +17,7 @@ const FUTURE_BLOCK = "future_block"
 const newerBody = () => {
   const ydoc = new Y.Doc()
   Y.applyUpdateV2(ydoc, titledContentUpdate("Boxing plan"))
-  ydoc.getMap(META_MAP).set(versionKey(2), true)
+  ydoc.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true)
   const paragraph = new Y.XmlElement("paragraph")
   paragraph.insert(0, [new Y.XmlText("Jab")])
   const future = new Y.XmlElement(FUTURE_BLOCK)

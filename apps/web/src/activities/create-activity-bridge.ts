@@ -5,7 +5,7 @@ import {
 } from "@tanstack/react-query"
 import { toast } from "sonner"
 import type { ActivityOrigin } from "@knight-os/data/schema"
-import type { ActivityBridge } from "@/editor/activity-bridge"
+import type { ActivityBridge, ActivityDraft } from "@/editor/activity-bridge"
 import {
   activityKeys,
   toggleActivityDoneOptions,
@@ -28,9 +28,7 @@ type ActivityBridgeOptions = {
 const countLabel = (count: number) =>
   count === 1 ? "1 activity" : `${count} activities`
 
-const createActivityBridge = (
-  options: ActivityBridgeOptions
-): ActivityBridge => {
+const createActivityBridge = (options: ActivityBridgeOptions) => {
   const { queryClient, workspace } = options
   const pending = new Set<string>()
   const createdHere = new Set<string>()
@@ -53,7 +51,7 @@ const createActivityBridge = (
     await rearmQuietly(queryClient, workspace)
   }
 
-  const create: ActivityBridge["create"] = (drafts) => {
+  const create = (drafts: ActivityDraft[]) => {
     const ids = drafts.map((draft) => draft.activityId)
     for (const id of ids) {
       pending.add(id)
@@ -148,6 +146,24 @@ const createActivityBridge = (
     })
   }
 
+  return {
+    ...createActivityChipBridge(options, pending),
+    create,
+    discard,
+    restore,
+  } satisfies ActivityBridge
+}
+
+type ActivityChipBridgeOptions = Pick<
+  ActivityBridgeOptions,
+  "queryClient" | "workspace" | "open"
+>
+
+// Showing, opening and checking off activity chips, without creating any.
+const createActivityChipBridge = (
+  { queryClient, workspace, open }: ActivityChipBridgeOptions,
+  pending: ReadonlySet<string> = new Set()
+) => {
   const toggleDone = new MutationObserver(
     queryClient,
     toggleActivityDoneOptions(workspace, () =>
@@ -173,12 +189,20 @@ const createActivityBridge = (
     toggleDone: (activityId) => {
       toggleDone.mutate(activityId).catch(() => undefined)
     },
-    open: options.open,
-    create,
-    discard,
-    restore,
-  }
+    open,
+  } satisfies Pick<ActivityBridge, "observe" | "toggleDone" | "open">
 }
 
-export { createActivityBridge }
+// A body drafted before its activity exists has nowhere to put new activities yet; chips
+// pasted from elsewhere still show, open and check off.
+const createDraftActivityBridge = (
+  options: ActivityChipBridgeOptions
+): ActivityBridge => ({
+  ...createActivityChipBridge(options),
+  create: null,
+  discard: () => undefined,
+  restore: () => undefined,
+})
+
+export { createActivityBridge, createDraftActivityBridge }
 export type { ActivityBridgeOptions }

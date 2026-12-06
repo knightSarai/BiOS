@@ -66,6 +66,18 @@ const blockCatalog = [
     aliases: ["sketch", "whiteboard", "draw", "canvas", "excalidraw"],
     keys: null,
   },
+  {
+    kind: "image",
+    label: "Image",
+    aliases: ["photo", "picture", "img", "png", "jpg"],
+    keys: null,
+  },
+  {
+    kind: "file",
+    label: "File",
+    aliases: ["attachment", "pdf", "upload", "document"],
+    keys: null,
+  },
 ] as const
 
 type BlockCatalogItem = (typeof blockCatalog)[number]

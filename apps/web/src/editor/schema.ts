@@ -148,6 +148,64 @@ const schema = new Schema({
         },
       ],
     },
+    image: {
+      ...coreNodeSpecs.image,
+      parseDOM: [
+        {
+          tag: "figure[data-file-image]",
+          getAttrs: (dom: HTMLElement | string) => {
+            if (typeof dom === "string") return false
+            const width = Number(dom.getAttribute("data-display-width"))
+            return {
+              ...idFromDom(dom),
+              fileId: dom.getAttribute("data-file-id"),
+              caption: dom.getAttribute("data-caption") ?? "",
+              displayWidth: Number.isFinite(width) && width > 0 ? width : null,
+            }
+          },
+        },
+      ],
+      toDOM: (node) => [
+        "figure",
+        {
+          "data-file-image": "",
+          "data-block-id": blockIdOf(node),
+          "data-file-id": node.attrs.fileId as string | null,
+          "data-caption": node.attrs.caption as string,
+          "data-display-width":
+            node.attrs.displayWidth === null
+              ? null
+              : String(node.attrs.displayWidth as number),
+          class: "my-2 min-h-24 rounded-md bg-muted",
+        },
+      ],
+    },
+    file: {
+      ...coreNodeSpecs.file,
+      parseDOM: [
+        {
+          tag: "div[data-file-block]",
+          getAttrs: (dom: HTMLElement | string) =>
+            typeof dom === "string"
+              ? false
+              : {
+                  ...idFromDom(dom),
+                  fileId: dom.getAttribute("data-file-id"),
+                  caption: dom.getAttribute("data-caption") ?? "",
+                },
+        },
+      ],
+      toDOM: (node) => [
+        "div",
+        {
+          "data-file-block": "",
+          "data-block-id": blockIdOf(node),
+          "data-file-id": node.attrs.fileId as string | null,
+          "data-caption": node.attrs.caption as string,
+          class: "my-2 min-h-14 rounded-md border border-border",
+        },
+      ],
+    },
     bullet_list: {
       ...coreNodeSpecs.bullet_list,
       parseDOM: [{ tag: "ul:not([data-checklist])", getAttrs: idFromDom }],

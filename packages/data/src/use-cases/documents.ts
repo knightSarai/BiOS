@@ -10,6 +10,7 @@ import { deletionKey, uuidV7 } from "../schema/helpers"
 import type { DocumentRow } from "../schema/notebook"
 import {
   contentHeadOf,
+  copyFileRefs,
   copyMentions,
   copyOwnerContent,
   renameOwnerContent,
@@ -187,6 +188,7 @@ export const duplicateDocument = (
       .sort()[0]
     await copyOwnerContent(repos, documentOwner(source.id), documentOwner(copyId))
     await copyMentions(repos, `document:${source.id}`, `document:${copyId}`)
+    await copyFileRefs(repos, `document:${source.id}`, `document:${copyId}`)
     const timestamp = parseUtc(now())
     const copied = await repos.documents.insert({
       id: copyId,

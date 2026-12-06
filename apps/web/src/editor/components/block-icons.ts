@@ -2,11 +2,13 @@ import {
   Heading1,
   Heading2,
   Heading3,
+  Image,
   List,
   ListChecks,
   ListCollapse,
   ListOrdered,
   Minus,
+  Paperclip,
   Shapes,
   TextQuote,
   Type,
@@ -28,6 +30,8 @@ const blockIcons: Record<BlockKind, LucideIcon> = {
   collapsible: ListCollapse,
   horizontal_rule: Minus,
   drawing: Shapes,
+  image: Image,
+  file: Paperclip,
 }
 
 export { blockIcons }

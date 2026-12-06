@@ -44,6 +44,7 @@ function TodayPage() {
     <DocumentView
       key={documentId}
       workspace={{
+        id: workspace.id,
         name: workspace.name,
         slug: workspace.slug,
         timezone: workspace.settings.timezone,

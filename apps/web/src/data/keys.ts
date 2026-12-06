@@ -1,4 +1,8 @@
-import { ownerKeyOf, type Owner } from "@knight-os/data/domain"
+import {
+  ownerKeyOf,
+  type FileOwnerKey,
+  type Owner,
+} from "@knight-os/data/domain"
 
 const workspaceKey = (workspace: string) => ["data", workspace] as const
 
@@ -86,6 +90,20 @@ const dataKeys = {
     [...dataKeys.notebook(workspace), "entity"] as const,
   entityDocuments: (workspace: string, owner: Owner) =>
     [...dataKeys.entityDocumentLists(workspace), ownerKeyOf(owner)] as const,
+  files: (workspace: string) => [...workspaceKey(workspace), "files"] as const,
+  fileDetails: (workspace: string) =>
+    [...dataKeys.files(workspace), "detail"] as const,
+  fileDetail: (workspace: string, id: string) =>
+    [...dataKeys.fileDetails(workspace), id] as const,
+  fileBatches: (workspace: string) =>
+    [...dataKeys.files(workspace), "batch"] as const,
+  fileBatch: (workspace: string, ids: readonly string[]) =>
+    [...dataKeys.fileBatches(workspace), [...ids].sort().join(",")] as const,
+  fileOwnerLists: (workspace: string) =>
+    [...dataKeys.files(workspace), "owner"] as const,
+  fileOwnerList: (workspace: string, ownerKey: FileOwnerKey) =>
+    [...dataKeys.fileOwnerLists(workspace), ownerKey] as const,
+  mediaSession: () => ["files", "media-session"] as const,
 }
 
 export { dataKeys }

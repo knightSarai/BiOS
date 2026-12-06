@@ -99,6 +99,7 @@ function SelectionToolbar({ atoms, activities }: SelectionToolbarProps) {
   if (!open) return null
 
   const active = activeBlockKind(state)
+  const create = activities.create
   const convertibleCount = activityTargets(state).length
   const activityLabel =
     convertibleCount > 1
@@ -122,7 +123,7 @@ function SelectionToolbar({ atoms, activities }: SelectionToolbarProps) {
           side="top"
           align="start"
           sideOffset={8}
-          className="isolate z-40"
+          className="isolate z-50"
         >
           <Popover.Popup
             initialFocus={false}
@@ -183,22 +184,26 @@ function SelectionToolbar({ atoms, activities }: SelectionToolbarProps) {
                 >
                   <Link />
                 </Toolbar.Button>
-                <Toolbar.Separator className="mx-0.5 h-4 w-px bg-border" />
-                <Toolbar.Button
-                  aria-label={activityLabel}
-                  title={`${activityLabel} (${shortcutKeys("Mod-Shift-o").join(" ")})`}
-                  disabled={convertibleCount === 0}
-                  className={toolbarButtonClassName}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() =>
-                    createActivitiesCommand(activities.create)(
-                      view.state,
-                      view.dispatch
-                    )
-                  }
-                >
-                  <CircleDashed />
-                </Toolbar.Button>
+                {create ? (
+                  <>
+                    <Toolbar.Separator className="mx-0.5 h-4 w-px bg-border" />
+                    <Toolbar.Button
+                      aria-label={activityLabel}
+                      title={`${activityLabel} (${shortcutKeys("Mod-Shift-o").join(" ")})`}
+                      disabled={convertibleCount === 0}
+                      className={toolbarButtonClassName}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() =>
+                        createActivitiesCommand(create)(
+                          view.state,
+                          view.dispatch
+                        )
+                      }
+                    >
+                      <CircleDashed />
+                    </Toolbar.Button>
+                  </>
+                ) : null}
               </Toolbar.Root>
             )}
           </Popover.Popup>

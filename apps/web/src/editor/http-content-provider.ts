@@ -309,6 +309,8 @@ export type HttpContentProviderOptions = {
   onDerivedChange?: (change: { derived: AppendContentResult["derived"] | null }) => void
   onNewerVersion?: () => void
   onSyncStateChange?: (state: { unsaved: boolean }) => void
+  // The schema this client understands; tests set it to play an older client.
+  supportedSchemaVersion?: number
 }
 
 export const LOAD_ERROR_MESSAGE = "This document couldn't be opened."
@@ -330,6 +332,7 @@ export const createHttpContentProvider = ({
   onDerivedChange,
   onNewerVersion,
   onSyncStateChange,
+  supportedSchemaVersion = SCHEMA_VERSION,
 }: HttpContentProviderOptions) => {
   let head: string | undefined
   let loaded = false
@@ -424,7 +427,7 @@ export const createHttpContentProvider = ({
   }
 
   const checkVersion = () => {
-    if (isNewerSchemaVersion(ydoc, SCHEMA_VERSION)) enterNewerVersion()
+    if (isNewerSchemaVersion(ydoc, supportedSchemaVersion)) enterNewerVersion()
   }
 
   // Flagged before the update lands, so an editor bound to the doc can let go of it first and
@@ -435,7 +438,9 @@ export const createHttpContentProvider = ({
       checkVersion()
       return
     }
-    if (!newerVersion && updateSchemaVersion(bytes) > SCHEMA_VERSION) enterNewerVersion()
+    if (!newerVersion && updateSchemaVersion(bytes) > supportedSchemaVersion) {
+      enterNewerVersion()
+    }
     Y.applyUpdateV2(ydoc, bytes, REMOTE_ORIGIN)
     checkVersion()
   }
@@ -454,9 +459,9 @@ export const createHttpContentProvider = ({
   const stampOnFirstEdit = () => {
     if (stampChecked || !loaded) return
     stampChecked = true
-    if (docSchemaVersion(ydoc) >= SCHEMA_VERSION) return
+    if (docSchemaVersion(ydoc) >= supportedSchemaVersion) return
     const stampDoc = new Y.Doc()
-    stampSchemaVersion(stampDoc, SCHEMA_VERSION)
+    stampSchemaVersion(stampDoc, supportedSchemaVersion)
     const stampBytes = Y.encodeStateAsUpdateV2(stampDoc)
     stampDoc.destroy()
     Y.applyUpdateV2(ydoc, stampBytes, STAMP_ORIGIN)

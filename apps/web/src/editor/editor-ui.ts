@@ -14,6 +14,7 @@ import {
   movableBlockPos,
   turnInto,
 } from "./commands"
+import { FILE_PICK_META } from "./file-drop-plugin"
 import { nodes } from "./schema"
 
 type SlashState = {
@@ -80,16 +81,24 @@ const canOpenSlash = (state: EditorState, from: number) => {
   return before === "" || /\s$/.test(before)
 }
 
-const placeholderFor = (node: Node, isOnlyBlock: boolean) => {
+const EMPTY_BODY_PLACEHOLDER = "Start writing, or type / for commands"
+
+const placeholderFor = (
+  node: Node,
+  isOnlyBlock: boolean,
+  emptyBodyPlaceholder: string
+) => {
   if (node.type === nodes.heading)
     return `Heading ${node.attrs.level as number}`
   if (node.type !== nodes.paragraph) return null
-  return isOnlyBlock
-    ? "Start writing, or type / for commands"
-    : "Type / for commands"
+  return isOnlyBlock ? emptyBodyPlaceholder : "Type / for commands"
 }
 
-const placeholders = (state: EditorState, focused: boolean) => {
+const placeholders = (
+  state: EditorState,
+  focused: boolean,
+  emptyBodyPlaceholder: string
+) => {
   const decorations: Decoration[] = []
   const { doc, selection } = state
   const title = doc.child(0)
@@ -103,7 +112,7 @@ const placeholders = (state: EditorState, focused: boolean) => {
     doc.childCount === 2 && doc.child(1).type === nodes.paragraph
   const first = doc.child(1)
   if (isOnlyBlock && first.content.size === 0) {
-    const text = placeholderFor(first, true)
+    const text = placeholderFor(first, true, emptyBodyPlaceholder)
     if (text) {
       decorations.push(
         Decoration.node(title.nodeSize, title.nodeSize + first.nodeSize, {
@@ -118,7 +127,7 @@ const placeholders = (state: EditorState, focused: boolean) => {
   if (!focused || !selection.empty || $from.parent.content.size > 0) {
     return decorations
   }
-  const text = placeholderFor($from.parent, false)
+  const text = placeholderFor($from.parent, false, emptyBodyPlaceholder)
   if (text && $from.depth > 0) {
     decorations.push(
       Decoration.node($from.before(), $from.after(), {
@@ -129,159 +138,169 @@ const placeholders = (state: EditorState, focused: boolean) => {
   return decorations
 }
 
-const editorUiPlugin = new Plugin<EditorUiState>({
-  key: editorUiKey,
-  state: {
-    init: () => initialUiState,
-    apply(tr, value, _oldState, newState) {
-      const action = tr.getMeta(editorUiKey) as EditorUiAction | undefined
-      let next: EditorUiState = value
+const createEditorUiPlugin = (emptyBodyPlaceholder = EMPTY_BODY_PLACEHOLDER) =>
+  new Plugin<EditorUiState>({
+    key: editorUiKey,
+    state: {
+      init: () => initialUiState,
+      apply(tr, value, _oldState, newState) {
+        const action = tr.getMeta(editorUiKey) as EditorUiAction | undefined
+        let next: EditorUiState = value
 
-      if (tr.docChanged && next.flashPos !== null) {
-        const mapped = tr.mapping.mapResult(next.flashPos, 1)
-        next = { ...next, flashPos: mapped.deleted ? null : mapped.pos }
-      }
-      if (next.slash) {
-        const from = tr.mapping.map(next.slash.from, 1)
-        next = {
-          ...next,
-          slash: nextSlashState({ ...next.slash, from }, newState),
+        if (tr.docChanged && next.flashPos !== null) {
+          const mapped = tr.mapping.mapResult(next.flashPos, 1)
+          next = { ...next, flashPos: mapped.deleted ? null : mapped.pos }
         }
-      }
+        if (next.slash) {
+          const from = tr.mapping.map(next.slash.from, 1)
+          next = {
+            ...next,
+            slash: nextSlashState({ ...next.slash, from }, newState),
+          }
+        }
 
-      switch (action?.type) {
-        case "focus":
-          return {
-            ...next,
-            focused: action.focused,
-            slash: action.focused ? next.slash : null,
+        switch (action?.type) {
+          case "focus":
+            return {
+              ...next,
+              focused: action.focused,
+              slash: action.focused ? next.slash : null,
+            }
+          case "pointer":
+            return { ...next, pointerDown: action.down }
+          case "flash":
+            return { ...next, flashPos: action.pos }
+          case "slash-open":
+            return {
+              ...next,
+              slash: nextSlashState(
+                { from: action.from, query: "", index: 0 },
+                newState
+              ),
+            }
+          case "slash-close":
+            return { ...next, slash: null }
+          case "slash-index":
+            return next.slash
+              ? { ...next, slash: { ...next.slash, index: action.index } }
+              : next
+          default:
+            return next
+        }
+      },
+    },
+    props: {
+      decorations(state) {
+        const ui = readUi(state)
+        const decorations = placeholders(
+          state,
+          ui.focused,
+          emptyBodyPlaceholder
+        )
+        const flashed =
+          ui.flashPos === null ? null : state.doc.nodeAt(ui.flashPos)
+        if (ui.flashPos !== null && flashed) {
+          decorations.push(
+            Decoration.node(ui.flashPos, ui.flashPos + flashed.nodeSize, {
+              class: "rounded-sm bg-selection transition-colors duration-700",
+            })
+          )
+        }
+        if (ui.slash) {
+          decorations.push(
+            Decoration.inline(ui.slash.from, state.selection.from, {
+              class: "rounded-sm bg-muted",
+            })
+          )
+        }
+        return DecorationSet.create(state.doc, decorations)
+      },
+      handleTextInput(view, from, to, text) {
+        if (text !== "/" || !canOpenSlash(view.state, from)) return false
+        const tr = view.state.tr.insertText(text, from, to)
+        view.dispatch(tr.setMeta(editorUiKey, { type: "slash-open", from }))
+        return true
+      },
+      handleKeyDown(view, event) {
+        const { slash } = readUi(view.state)
+        if (!slash) return false
+        const items = slashItems(slash)
+        const move = (delta: number) => {
+          const count = Math.max(items.length, 1)
+          const index = (slash.index + delta + count) % count
+          view.dispatch(
+            view.state.tr.setMeta(editorUiKey, { type: "slash-index", index })
+          )
+        }
+        switch (event.key) {
+          case "ArrowDown":
+            move(1)
+            return true
+          case "ArrowUp":
+            move(-1)
+            return true
+          case "Enter":
+          case "Tab": {
+            const item = items[slash.index]
+            if (!item) {
+              view.dispatch(
+                view.state.tr.setMeta(editorUiKey, { type: "slash-close" })
+              )
+              return event.key === "Tab"
+            }
+            applySlashItem(item.kind)(view.state, view.dispatch)
+            return true
           }
-        case "pointer":
-          return { ...next, pointerDown: action.down }
-        case "flash":
-          return { ...next, flashPos: action.pos }
-        case "slash-open":
-          return {
-            ...next,
-            slash: nextSlashState(
-              { from: action.from, query: "", index: 0 },
-              newState
-            ),
-          }
-        case "slash-close":
-          return { ...next, slash: null }
-        case "slash-index":
-          return next.slash
-            ? { ...next, slash: { ...next.slash, index: action.index } }
-            : next
-        default:
-          return next
-      }
-    },
-  },
-  props: {
-    decorations(state) {
-      const ui = readUi(state)
-      const decorations = placeholders(state, ui.focused)
-      const flashed =
-        ui.flashPos === null ? null : state.doc.nodeAt(ui.flashPos)
-      if (ui.flashPos !== null && flashed) {
-        decorations.push(
-          Decoration.node(ui.flashPos, ui.flashPos + flashed.nodeSize, {
-            class: "rounded-sm bg-selection transition-colors duration-700",
-          })
-        )
-      }
-      if (ui.slash) {
-        decorations.push(
-          Decoration.inline(ui.slash.from, state.selection.from, {
-            class: "rounded-sm bg-muted",
-          })
-        )
-      }
-      return DecorationSet.create(state.doc, decorations)
-    },
-    handleTextInput(view, from, to, text) {
-      if (text !== "/" || !canOpenSlash(view.state, from)) return false
-      const tr = view.state.tr.insertText(text, from, to)
-      view.dispatch(tr.setMeta(editorUiKey, { type: "slash-open", from }))
-      return true
-    },
-    handleKeyDown(view, event) {
-      const { slash } = readUi(view.state)
-      if (!slash) return false
-      const items = slashItems(slash)
-      const move = (delta: number) => {
-        const count = Math.max(items.length, 1)
-        const index = (slash.index + delta + count) % count
-        view.dispatch(
-          view.state.tr.setMeta(editorUiKey, { type: "slash-index", index })
-        )
-      }
-      switch (event.key) {
-        case "ArrowDown":
-          move(1)
-          return true
-        case "ArrowUp":
-          move(-1)
-          return true
-        case "Enter":
-        case "Tab": {
-          const item = items[slash.index]
-          if (!item) {
+          case "Escape":
             view.dispatch(
               view.state.tr.setMeta(editorUiKey, { type: "slash-close" })
             )
-            return event.key === "Tab"
-          }
-          applySlashItem(item.kind)(view.state, view.dispatch)
-          return true
+            return true
+          default:
+            return false
         }
-        case "Escape":
+      },
+      handleDOMEvents: {
+        focus(view) {
           view.dispatch(
-            view.state.tr.setMeta(editorUiKey, { type: "slash-close" })
+            view.state.tr.setMeta(editorUiKey, { type: "focus", focused: true })
           )
-          return true
-        default:
           return false
-      }
-    },
-    handleDOMEvents: {
-      focus(view) {
-        view.dispatch(
-          view.state.tr.setMeta(editorUiKey, { type: "focus", focused: true })
-        )
-        return false
-      },
-      blur(view) {
-        view.dispatch(
-          view.state.tr.setMeta(editorUiKey, { type: "focus", focused: false })
-        )
-        return false
-      },
-      mousedown(view, event) {
-        if (event.button !== 0) return false
-        view.dispatch(
-          view.state.tr.setMeta(editorUiKey, { type: "pointer", down: true })
-        )
-        view.dom.ownerDocument.addEventListener(
-          "mouseup",
-          () => {
-            if (view.isDestroyed) return
-            view.dispatch(
-              view.state.tr.setMeta(editorUiKey, {
-                type: "pointer",
-                down: false,
-              })
-            )
-          },
-          { once: true }
-        )
-        return false
+        },
+        blur(view) {
+          view.dispatch(
+            view.state.tr.setMeta(editorUiKey, {
+              type: "focus",
+              focused: false,
+            })
+          )
+          return false
+        },
+        mousedown(view, event) {
+          if (event.button !== 0) return false
+          view.dispatch(
+            view.state.tr.setMeta(editorUiKey, { type: "pointer", down: true })
+          )
+          view.dom.ownerDocument.addEventListener(
+            "mouseup",
+            () => {
+              if (view.isDestroyed) return
+              view.dispatch(
+                view.state.tr.setMeta(editorUiKey, {
+                  type: "pointer",
+                  down: false,
+                })
+              )
+            },
+            { once: true }
+          )
+          return false
+        },
       },
     },
-  },
-})
+  })
+
+const editorUiPlugin = createEditorUiPlugin()
 
 const setFlashPos = (view: EditorView, pos: number | null) => {
   view.dispatch(view.state.tr.setMeta(editorUiKey, { type: "flash", pos }))
@@ -297,7 +316,11 @@ const applySlashItem =
       run?.(current.tr.delete(slash.from, current.selection.from))
       return true
     })
-    chain.run(turnInto(kind))
+    if (kind === "image" || kind === "file") {
+      chain.tr.setMeta(FILE_PICK_META, kind)
+    } else {
+      chain.run(turnInto(kind))
+    }
     chain.tr.setMeta(editorUiKey, { type: "slash-close" })
     return dispatch ? chain.dispatch(dispatch) : true
   }
@@ -348,6 +371,7 @@ export {
   applySlashItem,
   closeSlashMenu,
   editorUiKey,
+  createEditorUiPlugin,
   editorUiPlugin,
   openInsertMenu,
   readUi,

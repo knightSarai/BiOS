@@ -12,4 +12,4 @@ The VM image can place Node 22 ahead of Node 24 on `PATH` (`/exec-daemon/node`).
 export PATH="/usr/local/bin:$PATH"
 ```
 
-Node 24.22.2 is at `/usr/local/bin/node`. The dev server listens on port 3000. Sign in at http://localhost:3000 so the origin matches `BETTER_AUTH_URL`. When `.env` is missing, setup copies `.env.example` and generates `BETTER_AUTH_SECRET`. On boot, migrations are applied, and `admin@example.com` is created with password `password123` when that user is missing.
+Node 24.22.2 is at `/usr/local/bin/node`. The app dev server listens on port 3000 (`http://app.bios.localhost:3000`) and the files server listens on port 3001 (`http://uploads.bios.localhost:3001`). Sign in at http://app.bios.localhost:3000 so the origin matches `BETTER_AUTH_URL` and shares the `bios.localhost` site with `uploads.bios.localhost`. When `.env` is missing, setup copies `.env.example` and generates `BETTER_AUTH_SECRET`. On boot, migrations are applied, and `admin@example.com` is created with password `password123` when that user is missing.

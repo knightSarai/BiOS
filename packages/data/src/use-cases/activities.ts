@@ -32,7 +32,13 @@ import {
   type NewActivity,
   type WriteContent,
 } from "./activity-rows"
-import { appendOwnerContent, contentHeadOf, copyMentions, renameOwnerContent } from "./content"
+import {
+  appendOwnerContent,
+  contentHeadOf,
+  copyFileRefs,
+  copyMentions,
+  renameOwnerContent,
+} from "./content"
 import type { UseCaseContext } from "./context"
 import { syncEntityFolderInTx } from "./entity-folders"
 import {
@@ -265,7 +271,7 @@ export const addSeries = (
         ...input.repeats.map((repeat) => ({
           ...repeat,
           parentId: seriesId,
-          ...(nested ? { notes: "" } : {}),
+          ...(nested ? { notes: "", content: undefined } : {}),
         })),
       ])
     )
@@ -579,6 +585,7 @@ export const duplicateActivity = (
     }
     for (const [sourceId, copyId] of copyIds) {
       await copyMentions(repos, `activity:${sourceId}`, `activity:${copyId}`, rewrite)
+      await copyFileRefs(repos, `activity:${sourceId}`, `activity:${copyId}`)
     }
     return created[0] ?? null
   })

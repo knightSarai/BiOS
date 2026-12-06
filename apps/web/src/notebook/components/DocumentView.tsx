@@ -2,6 +2,7 @@ import { useSuspenseQuery } from "@tanstack/react-query"
 import { useLocation, useRouter } from "@tanstack/react-router"
 import { useActivityBridge } from "@/activities/use-activity-bridge"
 import { NotFound } from "@/components/common/NotFound"
+import { EntityFilesPanel } from "@/files/components/EntityFilesPanel"
 import { DocumentEditor } from "@/editor/components/DocumentEditor"
 import { documentQuery } from "@/data/notebook-queries"
 import { Page } from "@layout/content/Page"
@@ -12,7 +13,7 @@ import { useMentionBridge } from "./use-mention-bridge"
 const BLOCK_HASH_PREFIX = "block-"
 
 type DocumentViewProps = {
-  workspace: { name: string; slug: string; timezone: string }
+  workspace: { id: string; name: string; slug: string; timezone: string }
   documentId: string
 }
 
@@ -65,6 +66,7 @@ function DocumentView({ workspace, documentId }: DocumentViewProps) {
               height="page"
               key={documentId}
               workspace={workspace.slug}
+              workspaceId={workspace.id}
               owner={{ kind: "document", id: documentId }}
               focusBlockId={
                 hash.startsWith(BLOCK_HASH_PREFIX)
@@ -84,6 +86,11 @@ function DocumentView({ workspace, documentId }: DocumentViewProps) {
                 </div>
               }
             />
+            <EntityFilesPanel
+              owner={{ kind: "document", id: documentId }}
+              workspace={{ id: workspace.id, slug: workspace.slug }}
+              className="mt-6 border-t pt-4 lg:hidden"
+            />
           </div>
           <aside
             aria-label="Document details"
@@ -92,6 +99,11 @@ function DocumentView({ workspace, documentId }: DocumentViewProps) {
             <DocumentDetails
               documentId={documentId}
               workspace={detailsWorkspace}
+            />
+            <EntityFilesPanel
+              owner={{ kind: "document", id: documentId }}
+              workspace={{ id: workspace.id, slug: workspace.slug }}
+              className="mt-5 border-t pt-4"
             />
           </aside>
         </div>

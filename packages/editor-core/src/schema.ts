@@ -1,6 +1,7 @@
 import { Schema, type MarkSpec, type NodeSpec } from "prosemirror-model"
 
-const SCHEMA_VERSION = 1
+// 2 added the image and file blocks; a version-1 client must not open a body that has them.
+const SCHEMA_VERSION = 2
 
 const blockId = { id: { default: null as string | null } }
 
@@ -58,6 +59,27 @@ const coreNodeSpecs = {
       // Shapes travel with a copied block, so pasting into another
       // document (its own Y.Doc) still has the drawing.
       snapshot: { default: null as string | null },
+    },
+  },
+  image: {
+    group: "block",
+    atom: true,
+    selectable: true,
+    attrs: {
+      ...blockId,
+      fileId: { default: null as string | null },
+      caption: { default: "" },
+      displayWidth: { default: null as number | null },
+    },
+  },
+  file: {
+    group: "block",
+    atom: true,
+    selectable: true,
+    attrs: {
+      ...blockId,
+      fileId: { default: null as string | null },
+      caption: { default: "" },
     },
   },
   bullet_list: {

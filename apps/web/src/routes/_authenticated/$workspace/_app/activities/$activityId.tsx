@@ -16,6 +16,7 @@ import {
   areasQuery,
 } from "@/data/activity-queries"
 import { EntityDocumentsPanel } from "@/notebook/components/EntityDocuments"
+import { EntityFilesPanel } from "@/files/components/EntityFilesPanel"
 import { useMentionBridge } from "@/notebook/components/use-mention-bridge"
 import { Page } from "@layout/content/Page"
 import {
@@ -81,6 +82,7 @@ function ActivityPage() {
     timezone: workspace.settings.timezone,
   }
   const documentsWorkspace = {
+    id: workspace.id,
     name: workspace.name,
     slug: workspace.slug,
     timezone: workspace.settings.timezone,
@@ -110,6 +112,7 @@ function ActivityPage() {
               height="fit"
               key={activityId}
               workspace={workspace.slug}
+              workspaceId={workspace.id}
               owner={{ kind: "activity", id: activityId }}
               focusBlockId={
                 hash.startsWith(BLOCK_HASH_PREFIX)
@@ -152,6 +155,11 @@ function ActivityPage() {
               workspace={documentsWorkspace}
               className="border-t pt-4 lg:hidden"
             />
+            <EntityFilesPanel
+              owner={{ kind: "activity", id: activityId }}
+              workspace={{ id: workspace.id, slug: workspace.slug }}
+              className="border-t pt-4 lg:hidden"
+            />
           </div>
           <PropertiesAside label="Activity properties">
             <ActivityProperties
@@ -166,6 +174,11 @@ function ActivityPage() {
             <EntityDocumentsPanel
               owner={{ kind: "activity", id: activityId }}
               workspace={documentsWorkspace}
+              className="border-t pt-4"
+            />
+            <EntityFilesPanel
+              owner={{ kind: "activity", id: activityId }}
+              workspace={{ id: workspace.id, slug: workspace.slug }}
               className="border-t pt-4"
             />
           </PropertiesAside>

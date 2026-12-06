@@ -2,7 +2,13 @@ import { base64ToBytes, bytesToBase64 } from "@knight-os/data/content"
 import { dataRouter, type DataContext, type DataRouter } from "@knight-os/data/router"
 import { uuidV7 } from "@knight-os/data/schema"
 import { openDataCaller, WORKSPACES } from "@knight-os/data/testing"
-import { DOCUMENT_FRAGMENT, META_MAP, titledContentUpdate } from "@knight-os/editor-core"
+import {
+  DOCUMENT_FRAGMENT,
+  META_MAP,
+  SCHEMA_VERSION,
+  titledContentUpdate,
+  versionKey,
+} from "@knight-os/editor-core"
 import { createTRPCClient, httpBatchStreamLink } from "@trpc/client"
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -195,7 +201,7 @@ describe("provider over the data route handler", () => {
 
     const stored = await storedDoc(caller)
     expect(paragraphs(stored)).toEqual(["Jab cross"])
-    expect(stored.getMap(META_MAP).get("v1")).toBe(true)
+    expect(stored.getMap(META_MAP).get(versionKey(SCHEMA_VERSION))).toBe(true)
     expect(writer.head()).toBe((await caller.content.load({ workspace, owner })).head)
 
     await reader.pullNow()

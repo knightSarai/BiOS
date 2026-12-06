@@ -2,6 +2,7 @@ import { ClientOnly, createFileRoute, Outlet } from "@tanstack/react-router"
 import { AppShell } from "@layout/core/AppShell"
 import { NewActivityDialog } from "@/activities/components/NewActivityDialog"
 import { RoutineChrome } from "@/activities/components/RoutineChrome"
+import { MediaSessionSync } from "@/files/components/MediaSessionSync"
 import { resolveNav } from "@layout/resolve-nav"
 import { NotebookDialogs } from "@/notebook/components/NotebookDialogs"
 import { NotebookNav } from "@/notebook/components/NotebookNav"
@@ -41,11 +42,13 @@ function RouteComponent() {
         </div>
         <ClientOnly>
           <RoutineChrome workspace={{ slug: workspace.slug }} />
+          <MediaSessionSync />
         </ClientOnly>
       </div>
       <NewAreaDialog workspaceSlug={workspace.slug} />
       <NewActivityDialog
         workspace={{
+          id: workspace.id,
           name: workspace.name,
           slug: workspace.slug,
           timezone: workspace.settings.timezone,

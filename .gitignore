@@ -49,6 +49,9 @@ data/*.db-*
 # Per-workspace SQLite databases
 data/workspaces/
 
+# Local blob store uploads
+data/blobs/
+
 # Playwright output
 /apps/web/playwright-report/
 /apps/web/test-results/

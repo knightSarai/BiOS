@@ -14,9 +14,14 @@ describe("filterSlashBlocks", () => {
     expect(filterSlashBlocks("code")).toEqual([])
   })
 
-  it("lists diagram and drawing last", () => {
+  it("lists diagram, drawing, image and file last", () => {
     const kinds = filterSlashBlocks("").map((item) => item.kind)
-    expect(kinds.slice(-2)).toEqual(["mermaid", "drawing"])
+    expect(kinds.slice(-4)).toEqual(["mermaid", "drawing", "image", "file"])
+  })
+
+  it("finds image and file by their labels", () => {
+    expect(filterSlashBlocks("ima")[0]?.kind).toBe("image")
+    expect(filterSlashBlocks("file")[0]?.kind).toBe("file")
   })
 
   it("ranks label prefixes before aliases", () => {
@@ -33,6 +38,12 @@ describe("filterSlashBlocks", () => {
     ])
     expect(filterSlashBlocks("flowchart").map((item) => item.kind)).toEqual([
       "mermaid",
+    ])
+    expect(filterSlashBlocks("photo").map((item) => item.kind)).toEqual([
+      "image",
+    ])
+    expect(filterSlashBlocks("pdf").map((item) => item.kind)).toEqual([
+      "file",
     ])
   })
 

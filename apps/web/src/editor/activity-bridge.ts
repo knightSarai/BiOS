@@ -21,7 +21,9 @@ type ActivityBridge = {
   ) => () => void
   toggleDone: (activityId: string) => void
   open: (activityId: string) => void
-  create: (drafts: ActivityDraft[]) => void
+  // Null where new activities have nowhere to go yet, such as a body drafted before its own
+  // activity exists.
+  create: ((drafts: ActivityDraft[]) => void) | null
   discard: (activityIds: string[]) => void
   restore: (activityIds: string[]) => void
 }

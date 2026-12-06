@@ -4,13 +4,16 @@ import * as Y from "yjs"
 import {
   DOCUMENT_FRAGMENT,
   META_MAP,
+  SCHEMA_VERSION,
   seedDocument,
   titledContentUpdate,
   versionKey,
 } from "@knight-os/editor-core"
 import { base64ToBytes, bytesToBase64 } from "../content"
+import { fileStorageKey } from "../domain/files"
 import { makeRepos } from "../repositories"
 import type { ContentOwner } from "../schema/content-updates"
+import { uuidV7 } from "../schema/helpers"
 import { openDataCaller, WORKSPACES } from "../test/data-caller"
 import {
   copyOwnerContent,
@@ -381,7 +384,7 @@ describe("schema version gate", () => {
     expect(v1.derived?.title).toBe("Boxing plan")
 
     const before = Y.encodeStateVector(client)
-    client.getMap(META_MAP).set(versionKey(2), true)
+    client.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true)
     const v2 = await caller.content.append({
       ...mine,
       id: "v2",
@@ -417,9 +420,9 @@ const appendEdit = async (
   })
 }
 
-// A later schema's body: stamped v2, with an inline node this version doesn't know.
+// A later schema's body: stamped past this version, with an inline node it doesn't know.
 const makeNewer = (ydoc: Y.Doc) => {
-  ydoc.getMap(META_MAP).set(versionKey(2), true)
+  ydoc.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true)
   const paragraph = new Y.XmlElement("paragraph")
   const sparkle = new Y.XmlElement("sparkle")
   sparkle.setAttribute("glow", "bright")
@@ -705,5 +708,346 @@ describe("workspace isolation", () => {
       })
     ).rejects.toMatchObject({ code: "NOT_FOUND" })
     expect((await caller.content.load({ ...mine, owner: docOwner })).head).toBe(before.head)
+  })
+})
+
+describe("file_refs write-back", () => {
+  const insertReadyFile = async (
+    repos: ReturnType<typeof makeRepos>,
+    orphaned: boolean,
+    status: "ready" | "pending" | "purging" = "ready"
+  ) => {
+    const id = uuidV7()
+    const createdAt = parseUtc(now())
+    return repos.files.insert({
+      id,
+      storageKey: fileStorageKey(WORKSPACES.mine, id),
+      filename: "photo.png",
+      mimeType: "image/png",
+      sizeBytes: 1024,
+      status,
+      width: 640,
+      height: 480,
+      uploadedByUserId: "user-1",
+      orphanedAt: orphaned ? createdAt : null,
+      createdAt,
+      updatedAt: createdAt,
+    })
+  }
+
+  const fileBlock = (name: "image" | "file", blockId: string, fileId: string) => {
+    const element = new Y.XmlElement(name)
+    element.setAttribute("id", blockId)
+    element.setAttribute("fileId", fileId)
+    element.setAttribute("caption", "")
+    return element
+  }
+
+  const insertBlocks = (ydoc: Y.Doc, blocks: Y.XmlElement[]) => {
+    const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
+    fragment.insert(fragment.length, blocks)
+  }
+
+  const removeBlock = (ydoc: Y.Doc, name: string) => {
+    const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
+    const index = fragment
+      .toArray()
+      .findIndex((node) => node instanceof Y.XmlElement && node.nodeName === name)
+    fragment.delete(index, 1)
+  }
+
+  it("rebuilds document file_refs from image and file blocks", async () => {
+    const { caller, handle } = await setup()
+    const repos = makeRepos(handle.db, WORKSPACES.mine)
+    const image = await insertReadyFile(repos, true)
+    const attachment = await insertReadyFile(repos, false)
+    await caller.content.append({
+      ...mine,
+      id: "seed",
+      owner: docOwner,
+      update: encode(titledContentUpdate("Files")),
+    })
+
+    const added = await appendEdit(caller, docOwner, "add", (ydoc) =>
+      insertBlocks(ydoc, [
+        fileBlock("image", "b-img", image.id),
+        fileBlock("file", "b-file", attachment.id),
+      ])
+    )
+    expect(added.derivedChanged).toBe(true)
+    expect(added.derived?.fileRefs).toEqual([
+      { fileId: image.id, blockId: "b-img" },
+      { fileId: attachment.id, blockId: "b-file" },
+    ])
+    const refs = await repos.fileRefs.listForSource("document:doc-1")
+    expect(refs.map(({ fileId, blockId }) => ({ fileId, blockId })).sort((a, b) =>
+      a.fileId.localeCompare(b.fileId)
+    )).toEqual(
+      [
+        { fileId: image.id, blockId: "b-img" },
+        { fileId: attachment.id, blockId: "b-file" },
+      ].sort((a, b) => a.fileId.localeCompare(b.fileId))
+    )
+    expect((await repos.files.byId(image.id))?.orphanedAt).toBeNull()
+
+    const removed = await appendEdit(caller, docOwner, "remove", (ydoc) =>
+      removeBlock(ydoc, "image")
+    )
+    expect(removed.derivedChanged).toBe(true)
+    expect(
+      (await repos.fileRefs.listForSource("document:doc-1")).map((row) => row.fileId)
+    ).toEqual([attachment.id])
+
+    await appendEdit(caller, docOwner, "remove-all", (ydoc) => removeBlock(ydoc, "file"))
+    expect(await repos.fileRefs.listForSource("document:doc-1")).toEqual([])
+  })
+
+  it("leaves a file GC is purging out of file_refs while the block stays in the body", async () => {
+    const { caller, handle } = await setup()
+    const repos = makeRepos(handle.db, WORKSPACES.mine)
+    const ready = await insertReadyFile(repos, false)
+    const pending = await insertReadyFile(repos, false, "pending")
+    const purging = await insertReadyFile(repos, false, "purging")
+    const unprepared = uuidV7()
+    await caller.content.append({
+      ...mine,
+      id: "seed",
+      owner: docOwner,
+      update: encode(titledContentUpdate("Files")),
+    })
+
+    const added = await appendEdit(caller, docOwner, "add", (ydoc) =>
+      insertBlocks(ydoc, [
+        fileBlock("image", "b-ready", ready.id),
+        fileBlock("image", "b-pending", pending.id),
+        fileBlock("image", "b-purging", purging.id),
+        fileBlock("file", "b-unprepared", unprepared),
+      ])
+    )
+
+    expect(added.derived?.fileRefs.map((ref) => ref.fileId)).toContain(purging.id)
+    expect(
+      (await repos.fileRefs.listForSource("document:doc-1")).map((row) => row.fileId).sort()
+    ).toEqual([ready.id, pending.id, unprepared].sort())
+  })
+
+  it("rebuilds activity file_refs and copies them onto a duplicate", async () => {
+    const { caller, handle } = await setup()
+    const repos = makeRepos(handle.db, WORKSPACES.mine)
+    const area = await caller.areas.create({ ...mine, name: "Health", key: "HLT", color: "chart-2" })
+    const [activity] = await caller.activities.createMany({
+      ...mine,
+      activities: [{ id: uuidV7(), areaId: area.id, title: "Sparring", status: "todo" }],
+    })
+    const owner: ContentOwner = { kind: "activity", id: activity!.id }
+    const image = await insertReadyFile(repos, true)
+
+    const added = await appendEdit(caller, owner, "add", (ydoc) =>
+      insertBlocks(ydoc, [fileBlock("image", "b-img", image.id)])
+    )
+    expect(added.derivedChanged).toBe(true)
+    expect(await repos.fileRefs.listForSource(`activity:${owner.id}`)).toMatchObject([
+      { fileId: image.id, blockId: "b-img" },
+    ])
+    expect((await repos.files.byId(image.id))?.orphanedAt).toBeNull()
+
+    const copied = await caller.activities.duplicate({ ...mine, id: owner.id })
+    expect(await repos.fileRefs.listForSource(`activity:${copied!.id}`)).toMatchObject([
+      { fileId: image.id, blockId: "b-img" },
+    ])
+
+    await appendEdit(caller, owner, "remove", (ydoc) => removeBlock(ydoc, "image"))
+    expect(await repos.fileRefs.listForSource(`activity:${owner.id}`)).toEqual([])
+  })
+
+  it("copies document file_refs onto a duplicate", async () => {
+    const { caller, handle } = await setup()
+    const repos = makeRepos(handle.db, WORKSPACES.mine)
+    const attachment = await insertReadyFile(repos, false)
+    await caller.content.append({
+      ...mine,
+      id: "seed",
+      owner: docOwner,
+      update: encode(titledContentUpdate("Files")),
+    })
+    await appendEdit(caller, docOwner, "add", (ydoc) =>
+      insertBlocks(ydoc, [fileBlock("file", "b-file", attachment.id)])
+    )
+    const copy = await caller.documents.duplicate({ ...mine, id: "doc-1" })
+    expect(await repos.fileRefs.listForSource(`document:${copy!.id}`)).toMatchObject([
+      { fileId: attachment.id, blockId: "b-file" },
+    ])
+  })
+})
+
+describe("activities created with a drafted body", () => {
+  const insertOrphanedImage = async (repos: ReturnType<typeof makeRepos>) => {
+    const id = uuidV7()
+    const createdAt = parseUtc(now())
+    return repos.files.insert({
+      id,
+      storageKey: fileStorageKey(WORKSPACES.mine, id),
+      filename: "photo.png",
+      mimeType: "image/png",
+      sizeBytes: 1024,
+      status: "ready",
+      width: 640,
+      height: 480,
+      uploadedByUserId: "user-1",
+      orphanedAt: createdAt,
+      createdAt,
+      updatedAt: createdAt,
+    })
+  }
+
+  // Built the way the new-activity form builds it: a fresh skeleton whose title paragraph
+  // holds whatever was in it when the form was submitted.
+  const draftWith = (fileId: string, staleTitle = "") => {
+    const ydoc = new Y.Doc()
+    seedDocument(ydoc)
+    const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
+    ydoc.transact(() => {
+      const title = fragment.get(0)
+      if (staleTitle && title instanceof Y.XmlElement) {
+        title.insert(0, [new Y.XmlText(staleTitle)])
+      }
+      const image = new Y.XmlElement("image")
+      image.setAttribute("id", "b-img")
+      image.setAttribute("fileId", fileId)
+      image.setAttribute("caption", "")
+      const paragraph = new Y.XmlElement("paragraph")
+      paragraph.setAttribute("id", "b-text")
+      const mention = new Y.XmlElement("mention")
+      mention.setAttribute("targetKind", "document")
+      mention.setAttribute("targetId", "doc-1")
+      paragraph.insert(0, [new Y.XmlText("See "), mention])
+      fragment.delete(1, 1)
+      fragment.insert(1, [image, paragraph])
+    })
+    return fullUpdate(ydoc)
+  }
+
+  const createArea = (caller: Awaited<ReturnType<typeof setup>>["caller"]) =>
+    caller.areas.create({ ...mine, name: "Health", key: "HLT", color: "chart-2" })
+
+  const blockNamesOf = (ydoc: Y.Doc) =>
+    ydoc
+      .getXmlFragment(DOCUMENT_FRAGMENT)
+      .toArray()
+      .map((node) => (node instanceof Y.XmlElement ? node.nodeName : "text"))
+
+  it("stores the body under the activity's own title and derives its files and mentions", async () => {
+    const { caller, handle } = await setup()
+    const repos = makeRepos(handle.db, WORKSPACES.mine)
+    const area = await createArea(caller)
+    const image = await insertOrphanedImage(repos)
+    const id = uuidV7()
+
+    await caller.activities.createMany({
+      ...mine,
+      activities: [
+        {
+          id,
+          areaId: area.id,
+          title: "Sparring",
+          status: "todo",
+          content: draftWith(image.id, "Old title"),
+        },
+      ],
+    })
+
+    const owner: ContentOwner = { kind: "activity", id }
+    const loaded = await caller.content.load({ ...mine, owner })
+    if (loaded.unchanged) throw new Error("expected a body")
+    const ydoc = docFrom(loaded.update)
+    expect(titleText(ydoc)).toBe("<title>Sparring</title>")
+    expect(blockNamesOf(ydoc)).toEqual(["title", "image", "paragraph"])
+    expect(ydoc.getMap(META_MAP).get(versionKey(SCHEMA_VERSION))).toBe(true)
+
+    expect(await repos.fileRefs.listForSource(`activity:${id}`)).toMatchObject([
+      { fileId: image.id, blockId: "b-img" },
+    ])
+    expect(await repos.mentions.listForSource(`activity:${id}`)).toMatchObject([
+      { targetKey: "document:doc-1", blockId: "b-text" },
+    ])
+    expect((await repos.files.byId(image.id))?.orphanedAt).toBeNull()
+    expect((await caller.activities.byId({ ...mine, id }))?.title).toBe("Sparring")
+    // The stored fields already match the body, so loading it rewrites nothing.
+    expect((await repos.activities.byId(id))?.derivedFrom).toBe(loaded.head)
+  })
+
+  it("gives each repeat of a series the drafted body under its own title", async () => {
+    const { caller, handle } = await setup()
+    const repos = makeRepos(handle.db, WORKSPACES.mine)
+    const area = await createArea(caller)
+    const image = await insertOrphanedImage(repos)
+    const [parent] = await caller.activities.createMany({
+      ...mine,
+      activities: [{ id: uuidV7(), areaId: area.id, title: "Practice", status: "todo" }],
+    })
+    const content = draftWith(image.id)
+    const repeats = ["Scales 1", "Scales 2"].map((title) => ({
+      id: uuidV7(),
+      areaId: area.id,
+      title,
+      status: "todo" as const,
+      content,
+    }))
+
+    await caller.activities.addSeries({
+      ...mine,
+      parentId: parent!.id,
+      holder: { areaId: area.id, title: "Scales", status: "todo", content },
+      repeats,
+    })
+
+    for (const repeat of repeats) {
+      const loaded = await caller.content.load({
+        ...mine,
+        owner: { kind: "activity", id: repeat.id },
+      })
+      if (loaded.unchanged) throw new Error("expected a body")
+      expect(titleText(docFrom(loaded.update))).toBe(`<title>${repeat.title}</title>`)
+      expect(await repos.fileRefs.listForSource(`activity:${repeat.id}`)).toMatchObject([
+        { fileId: image.id },
+      ])
+    }
+  })
+
+  it("rejects a drafted body with an unsafe link and creates nothing", async () => {
+    const { caller, handle } = await setup()
+    const repos = makeRepos(handle.db, WORKSPACES.mine)
+    const area = await createArea(caller)
+    const id = uuidV7()
+
+    await expect(
+      caller.activities.createMany({
+        ...mine,
+        activities: [
+          {
+            id,
+            areaId: area.id,
+            title: "Read",
+            status: "todo",
+            content: fullUpdate(linkedDoc("javascript:alert(1)")),
+          },
+        ],
+      })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" })
+    expect(await repos.activities.byId(id)).toBeNull()
+    expect(await repos.contentUpdates.listIds({ kind: "activity", id })).toEqual([])
+  })
+
+  it("rejects a drafted body that isn't a Yjs update", async () => {
+    const { caller } = await setup()
+    const area = await createArea(caller)
+    await expect(
+      caller.activities.createMany({
+        ...mine,
+        activities: [
+          { areaId: area.id, title: "Read", status: "todo", content: bytesToBase64(new Uint8Array([1, 2, 3])) },
+        ],
+      })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" })
   })
 })

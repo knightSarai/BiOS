@@ -4,6 +4,9 @@ import { appendContent, diffContent, loadContent } from "../use-cases/content"
 import { createDataRouter } from "./init"
 import { workspaceProcedure } from "./procedures"
 
+// Base64 of one Yjs update; a drafted activity body carries the same cap.
+export const MAX_CONTENT_UPDATE_BYTES = 5 * 1024 * 1024
+
 export const contentOwnerSchema = z.object({
   kind: z.enum(CONTENT_OWNER_KINDS),
   id: z.string().min(1),
@@ -37,7 +40,7 @@ export const contentRouter = createDataRouter({
       z.object({
         id: z.string().min(1),
         owner: contentOwnerSchema,
-        update: z.string().max(5 * 1024 * 1024),
+        update: z.string().max(MAX_CONTENT_UPDATE_BYTES),
       })
     )
     .mutation(({ ctx, input }) =>

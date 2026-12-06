@@ -111,9 +111,12 @@ const joinAdjacentLists: Command = (state, dispatch) => {
 }
 
 const insertAtomBlock =
-  (block: Node, tag: (tr: Transaction) => Transaction = (tr) => tr): Command =>
+  (
+    blocks: readonly Node[],
+    tag: (tr: Transaction) => Transaction = (tr) => tr
+  ): Command =>
   (state, dispatch) => {
-    if (isInTitle(state)) return false
+    if (isInTitle(state) || blocks.length === 0) return false
     if (dispatch) {
       const { $from, to } = state.selection
       const atTopLevel = $from.depth === 0
@@ -125,22 +128,21 @@ const insertAtomBlock =
       const isEmptyParagraph =
         current?.type === nodes.paragraph && current.content.size === 0
       const insertAt = isEmptyParagraph ? start : end
-      if (isEmptyParagraph) tr.replaceWith(start, end, [block, paragraph])
-      else tr.insert(end, [block, paragraph])
-      tr.setSelection(
-        TextSelection.create(tr.doc, insertAt + block.nodeSize + 1)
-      )
+      const size = blocks.reduce((total, each) => total + each.nodeSize, 0)
+      if (isEmptyParagraph) tr.replaceWith(start, end, [...blocks, paragraph])
+      else tr.insert(end, [...blocks, paragraph])
+      tr.setSelection(TextSelection.create(tr.doc, insertAt + size + 1))
       dispatch(tag(tr).scrollIntoView())
     }
     return true
   }
 
 const insertDivider: Command = (state, dispatch) =>
-  insertAtomBlock(nodes.horizontal_rule.create())(state, dispatch)
+  insertAtomBlock([nodes.horizontal_rule.create()])(state, dispatch)
 
 const insertDrawing: Command = (state, dispatch) => {
   const drawingId = createDrawingId()
-  return insertAtomBlock(nodes.drawing.create({ drawingId }), (tr) =>
+  return insertAtomBlock([nodes.drawing.create({ drawingId })], (tr) =>
     tr.setMeta(DRAWING_CREATED_META, drawingId)
   )(state, dispatch)
 }
@@ -151,6 +153,8 @@ const turnInto =
     if (isInTitle(state)) return false
     if (kind === "horizontal_rule") return insertDivider(state, dispatch)
     if (kind === "drawing") return insertDrawing(state, dispatch)
+    // Image and file blocks need a file first, so the slash menu opens a picker instead.
+    if (kind === "image" || kind === "file") return false
 
     const chain = new Chain(state)
     unwrapAll(chain)
@@ -437,6 +441,7 @@ export {
   deleteBlockAt,
   duplicateBlockAt,
   indentListItem,
+  insertAtomBlock,
   insertDivider,
   insertDrawing,
   insertParagraphAfter,

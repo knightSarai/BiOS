@@ -90,6 +90,7 @@ function MobileEditorBar({
   const { view, state } = snapshot
   if (!readUi(state).focused && linkDraft === null && !menuOpen) return null
 
+  const create = activities.create
   const inTitle = isInTitle(state)
   const inCode = Boolean(state.selection.$from.parent.type.spec.code)
   const active = activeBlockKind(state)
@@ -190,20 +191,19 @@ function MobileEditorBar({
           >
             <Link />
           </Toolbar.Button>
-          <Toolbar.Button
-            aria-label="Create activity"
-            disabled={activityTargets(state).length === 0}
-            className={barButtonClassName}
-            onMouseDown={keepFocus}
-            onClick={() =>
-              createActivitiesCommand(activities.create)(
-                view.state,
-                view.dispatch
-              )
-            }
-          >
-            <CircleDashed />
-          </Toolbar.Button>
+          {create ? (
+            <Toolbar.Button
+              aria-label="Create activity"
+              disabled={activityTargets(state).length === 0}
+              className={barButtonClassName}
+              onMouseDown={keepFocus}
+              onClick={() =>
+                createActivitiesCommand(create)(view.state, view.dispatch)
+              }
+            >
+              <CircleDashed />
+            </Toolbar.Button>
+          ) : null}
           <Toolbar.Separator className="mx-0.5 h-6 w-px shrink-0 bg-border" />
           <Toolbar.Button
             aria-label="Outdent"

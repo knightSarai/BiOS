@@ -36,6 +36,13 @@ const fixture = () =>
     schema.node("mermaid", { id: "b-m" }, text("graph TD; A-->B")),
     schema.node("horizontal_rule", { id: "b-hr" }),
     schema.node("drawing", { id: "b-d", drawingId: "d-1", snapshot: "{}" }),
+    schema.node("image", {
+      id: "b-img",
+      fileId: "f-1",
+      caption: "Sunset",
+      displayWidth: 480,
+    }),
+    schema.node("file", { id: "b-file", fileId: "f-2", caption: "Spec" }),
     schema.node("bullet_list", { id: "b-ul" }, [
       schema.node("list_item", { id: "b-li" }, [p("Bullet", "b-li-p")]),
     ]),

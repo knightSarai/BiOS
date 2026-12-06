@@ -21,6 +21,7 @@ import {
   contentOf,
   deriveContentFromYDoc,
   excerptOf,
+  fileRefsOf,
   mentionsOf,
 } from "./mention-index"
 import {
@@ -72,6 +73,13 @@ const everyNodeAndMark = () =>
     s.node("mermaid", { id: "b-m" }, text("graph TD; A-->B")),
     s.node("horizontal_rule", { id: "b-hr" }),
     s.node("drawing", { id: "b-d", drawingId: "draw-1", snapshot: "{}" }),
+    s.node("image", {
+      id: "b-img",
+      fileId: "file-img",
+      caption: "A photo",
+      displayWidth: 320,
+    }),
+    s.node("file", { id: "b-file", fileId: "file-pdf", caption: "Spec" }),
     s.node("bullet_list", { id: "b-ul" }, [
       s.node("list_item", { id: "b-li" }, [plain("Bullet")]),
     ]),
@@ -111,7 +119,7 @@ describe("core schema", () => {
   it("builds every node and mark from the core specs", () => {
     expect(Object.keys(coreNodes)).toEqual(Object.keys(coreNodeSpecs))
     expect(Object.keys(coreMarks)).toEqual(Object.keys(coreMarkSpecs))
-    expect(SCHEMA_VERSION).toBe(1)
+    expect(SCHEMA_VERSION).toBe(2)
   })
 
   it("round-trips every node and mark through Yjs unchanged", () => {
@@ -295,17 +303,18 @@ describe("version gate", () => {
     ).toBe(0)
   })
 
-  it("derives content for v1 and refuses a doc stamped v2", () => {
+  it("derives content up to its own version and refuses a newer stamp", () => {
     const ydoc = docFromUpdates(titledContentUpdate("Gated", "Body"))
-    stampSchemaVersion(ydoc, 1)
+    stampSchemaVersion(ydoc, SCHEMA_VERSION)
     expect(deriveContentFromYDoc(ydoc)).toEqual({
       title: "Gated",
       excerpt: "Body",
       mentions: [],
+      fileRefs: [],
     })
-    ydoc.getMap(META_MAP).set(versionKey(2), true)
+    ydoc.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true)
     expect(deriveContentFromYDoc(ydoc)).toBeNull()
-    expect(deriveContentFromYDoc(ydoc, 2)).not.toBeNull()
+    expect(deriveContentFromYDoc(ydoc, SCHEMA_VERSION + 1)).not.toBeNull()
   })
 
   it("derives empty content from an empty doc", () => {
@@ -313,6 +322,7 @@ describe("version gate", () => {
       title: "",
       excerpt: "",
       mentions: [],
+      fileRefs: [],
     })
   })
 })
@@ -331,6 +341,7 @@ describe("content index", () => {
       title: titleOf(doc),
       excerpt: excerptOf(doc),
       mentions: mentionsOf(doc),
+      fileRefs: fileRefsOf(doc),
     })
   })
 
@@ -344,5 +355,62 @@ describe("content index", () => {
     const excerpt = excerptOf(doc)
     expect(excerpt).toHaveLength(160)
     expect(excerpt.endsWith("…")).toBe(true)
+  })
+})
+
+describe("file blocks", () => {
+  const ydocOf = (doc: Node) => {
+    const ydoc = new Y.Doc()
+    prosemirrorToYXmlFragment(doc, ydoc.getXmlFragment(DOCUMENT_FRAGMENT))
+    return docFromUpdates(Y.encodeStateAsUpdateV2(ydoc))
+  }
+
+  it("round-trips image and file blocks through Yjs with their attrs", () => {
+    const doc = s.node("doc", null, [
+      s.node("title", null, text("Files")),
+      s.node("image", {
+        id: "b-img",
+        fileId: "f-1",
+        caption: "Sunset",
+        displayWidth: 480,
+      }),
+      s.node("file", { id: "b-file", fileId: "f-2", caption: "" }),
+    ])
+    doc.check()
+    const back = roundTrip(doc)
+    expect(back.toJSON()).toEqual(doc.toJSON())
+    expect(back.child(1).attrs).toEqual({
+      id: "b-img",
+      fileId: "f-1",
+      caption: "Sunset",
+      displayWidth: 480,
+    })
+    expect(back.child(2).attrs).toEqual({
+      id: "b-file",
+      fileId: "f-2",
+      caption: "",
+    })
+  })
+
+  it("derives fileRefs with block ids and skips blocks without a file", () => {
+    const doc = s.node("doc", null, [
+      s.node("title", null, text("Files")),
+      s.node("image", { id: "b-img", fileId: "f-1" }),
+      s.node("image", { id: "b-empty", fileId: null }),
+      s.node("bullet_list", { id: "b-ul" }, [
+        s.node("list_item", { id: "b-li" }, [
+          plain("Nested"),
+          s.node("file", { id: "b-nested", fileId: "f-2" }),
+        ]),
+      ]),
+      s.node("file", { fileId: "f-3" }),
+    ])
+    doc.check()
+    expect(deriveContentFromYDoc(ydocOf(doc))?.fileRefs).toEqual([
+      { fileId: "f-1", blockId: "b-img" },
+      { fileId: "f-2", blockId: "b-nested" },
+      { fileId: "f-3", blockId: null },
+    ])
+    expect(SCHEMA_VERSION).toBe(2)
   })
 })

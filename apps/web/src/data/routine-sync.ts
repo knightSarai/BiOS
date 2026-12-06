@@ -168,7 +168,8 @@ const armFromSession = (
 const applyRoutine = async (
   queryClient: QueryClient,
   workspace: string,
-  { activityId, action, within = null, reopen = null }: RoutineRequest
+  { activityId, action, within = null, reopen = null }: RoutineRequest,
+  resync?: number
 ) => {
   const sentAt = rawClientSeconds()
   const session = await dataClient.routines.act.mutate({
@@ -178,6 +179,7 @@ const applyRoutine = async (
     within,
     reopen,
   })
+  if (resync !== undefined && isSuperseded(workspace, resync)) return session
   calibrateServerClock(session.now, (sentAt + rawClientSeconds()) / 2)
   settleRoutineSession(queryClient, workspace, session)
   armFromSession(queryClient, workspace, session, silences(action))
@@ -188,18 +190,30 @@ const applyRoutine = async (
 const syncRoutine = (
   queryClient: QueryClient,
   workspace: string,
-  activityId: string
+  activityId: string,
+  resync?: number
 ) =>
-  applyRoutine(queryClient, workspace, {
-    activityId,
-    action: { kind: "sync" },
-  })
+  applyRoutine(
+    queryClient,
+    workspace,
+    {
+      activityId,
+      action: { kind: "sync" },
+    },
+    resync
+  )
     .catch((error: unknown) => {
       if (!isMissingRoutine(error)) throw error
-      disarmRoutine(workspace, activityId)
+      if (resync === undefined || !isSuperseded(workspace, resync)) {
+        disarmRoutine(workspace, activityId)
+      }
       return null
     })
-    .finally(() => invalidateRoutineData(queryClient, workspace))
+    .finally(() => {
+      if (resync === undefined || !isSuperseded(workspace, resync)) {
+        return invalidateRoutineData(queryClient, workspace)
+      }
+    })
 
 const isCachedAsRunning = (queryClient: QueryClient, workspace: string) => {
   const active = queryClient.getQueryData<RoutineState>(
@@ -257,7 +271,7 @@ const rearmFromRead = async (
   const nowSec = Math.max(serverNowSeconds(), asOfBefore)
   const session = sessionOf(state.root, state.run, nowSec, () => "unsaved")
   if (missedHandOver(state, session)) {
-    await syncRoutine(queryClient, workspace, activityId)
+    await syncRoutine(queryClient, workspace, activityId, token)
     return
   }
   for (const change of routineStatePatches(workspace, state.root.id, state)) {
@@ -301,7 +315,7 @@ const resyncRunningRoutine = async (
     })
     return
   }
-  await syncRoutine(queryClient, workspace, playing)
+  await syncRoutine(queryClient, workspace, playing, token)
 }
 
 // After a change to a routine's tree; offline, reconnecting catches it up instead.

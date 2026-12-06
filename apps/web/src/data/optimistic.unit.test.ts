@@ -649,6 +649,38 @@ describe("the routine timer shows a tap at once", () => {
     expect(isArmed(workspace, "r12")).toBe(true)
   })
 
+  it("drops a superseded resync sync reply after a newer resync saw nothing playing", async () => {
+    const caller = await open()
+    await timed(caller, "r13")
+    const queryClient = new QueryClient()
+    await applyRoutine(queryClient, workspace, {
+      activityId: "r13",
+      action: { kind: "playAll" },
+    })
+    await queryClient.fetchQuery(routineQuery(workspace, "r13"))
+
+    server.answered = []
+    const olderSyncReply = holdReply("routines.act")
+    const older = resyncRunningRoutine(queryClient, workspace, true)
+    await waitFor(() => server.answered.includes("routines.act"))
+
+    await caller.routines.act({
+      workspace,
+      activityId: "r13",
+      action: { kind: "pause" },
+    })
+    await resyncRunningRoutine(queryClient, workspace, false)
+    await queryClient.fetchQuery(routineQuery(workspace, "r13"))
+    expect(isArmed(workspace, "r13")).toBe(false)
+    expect(running(queryClient, "r13")).toBe(false)
+
+    olderSyncReply.release()
+    await older
+
+    expect(isArmed(workspace, "r13")).toBe(false)
+    expect(running(queryClient, "r13")).toBe(false)
+  })
+
   it("writes the finish a countdown reached while away instead of dropping it", async () => {
     const caller = await open()
     await timed(caller, "r10")

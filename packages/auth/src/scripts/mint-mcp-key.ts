@@ -1,4 +1,5 @@
 import { parseArgs } from "node:util"
+import { parseUtc } from "@knight-os/core/datetime"
 import { findUserByEmail } from "#data-access/users"
 import { getWorkspaceBySlug } from "#data-access/workspaces"
 import { createMcpApiKey, mcpKeyScopeSchema } from "#services/mcp-api-keys"
@@ -6,7 +7,10 @@ import { createMcpApiKey, mcpKeyScopeSchema } from "#services/mcp-api-keys"
 const usage = `Usage: pnpm --filter @knight-os/auth mint-mcp-key \\
   --email <email> --workspace <slug> --name <key name> \\
   [--permission read|write] [--areas all|<areaId,areaId>] \\
-  [--include-goals] [--include-daily-notes] [--include-notebook] [--manage-schema]`
+  [--include-goals] [--include-daily-notes] [--include-notebook] [--manage-schema] \\
+  [--expires-in <days>]`
+
+const DAY_SECONDS = 24 * 60 * 60
 
 const { values } = parseArgs({
   options: {
@@ -19,11 +23,18 @@ const { values } = parseArgs({
     "include-daily-notes": { type: "boolean", default: false },
     "include-notebook": { type: "boolean", default: false },
     "manage-schema": { type: "boolean" },
+    "expires-in": { type: "string" },
   },
 })
 
 if (!values.email || !values.workspace || !values.name) {
   console.error(usage)
+  process.exit(1)
+}
+
+const expiresInDays = values["expires-in"] === undefined ? null : Number(values["expires-in"])
+if (expiresInDays !== null && !(Number.isInteger(expiresInDays) && expiresInDays >= 1 && expiresInDays <= 365)) {
+  console.error("--expires-in takes a whole number of days from 1 to 365.")
   process.exit(1)
 }
 
@@ -64,8 +75,10 @@ const created = await createMcpApiKey({
   userId: user.id,
   name: values.name,
   scope: scope.data,
+  ...(expiresInDays === null ? {} : { expiresIn: expiresInDays * DAY_SECONDS }),
 })
 
 console.log(`Minted "${created.name}" (${created.id}) for ${workspace.slug}`)
 console.log(JSON.stringify(created.scope, null, 2))
+if (created.expiresAt) console.log(`Expires ${parseUtc(created.expiresAt)}`)
 console.log(`\n${created.key}\n\nStore it now; it cannot be shown again.`)

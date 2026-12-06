@@ -379,6 +379,37 @@ describe("markdown parsing", () => {
     ])
   })
 
+  it("keeps only a whole-pixel image width from 1 to 4096", () => {
+    const widthOf = (width: string) =>
+      parseMarkdownToBlocks(`<bios-image id="file-1" width="${width}" />`)[0]?.attrs.displayWidth
+    expect(widthOf("320")).toBe(320)
+    expect(widthOf("4096")).toBe(4096)
+    for (const bad of ["0", "-5", "12.5", "1e3", "4097", "99999999", " 320", "Infinity", "abc"]) {
+      expect(widthOf(bad), bad).toBeNull()
+    }
+  })
+
+  it("lifts images, files and drawings out of a quote instead of dropping them", () => {
+    const blocks = parseMarkdownToBlocks(
+      '> Before\n> <bios-image id="file-1" caption="Chart" />\n> <bios-file id="file-2" />\n> After\n>\n> - <bios-drawing id="d1" />'
+    )
+    docOf(blocks).check()
+    expect(blocks.map((block) => block.type.name)).toEqual([
+      "blockquote",
+      "image",
+      "file",
+      "blockquote",
+      "drawing",
+    ])
+    expect(blocks[0]?.textContent).toBe("Before")
+    expect(blocks[1]?.attrs).toMatchObject({ fileId: "file-1", caption: "Chart" })
+    expect(blocks[3]?.textContent).toBe("After")
+    const markdown = serializeBodyToMarkdown(docOf(blocks))
+    expect(parseMarkdownToBlocks(markdown).map((block) => block.type.name)).toEqual(
+      blocks.map((block) => block.type.name)
+    )
+  })
+
   it("assigns ids to every block, nested ones included", () => {
     const [list] = parseMarkdownToBlocks("<!-- b:keep -->\n- a\n  - b", {
       generateBlockId: counter("n"),

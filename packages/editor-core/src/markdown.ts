@@ -1315,6 +1315,38 @@ const asParagraphs = (blocks: readonly Node[]): Node[] =>
     return asParagraphs(children)
   })
 
+const MAX_IMAGE_WIDTH = 4096
+
+const imageWidthOf = (value: string | undefined) => {
+  if (value === undefined || !/^\d{1,4}$/.test(value)) return null
+  const width = Number(value)
+  return width > 0 && width <= MAX_IMAGE_WIDTH ? width : null
+}
+
+// A quote holds only paragraphs. Blocks that are a thing of their own (images, files,
+// drawings, rules) can't be flattened into text, so they split the quote and sit between
+// its parts instead of being lost.
+const quoteSegments = (blocks: readonly Node[]): (Node | Node[])[] => {
+  const segments: (Node | Node[])[] = []
+  let run: Node[] = []
+  const visit = (block: Node) => {
+    if (block.isLeaf) {
+      if (run.length > 0) segments.push(run)
+      run = []
+      segments.push(block)
+      return
+    }
+    if (block.isTextblock) {
+      run.push(...asParagraphs([block]))
+      return
+    }
+    block.forEach(visit)
+  }
+  blocks.forEach(visit)
+  if (run.length > 0) segments.push(run)
+  return segments
+}
+
 // A stretch of a shared line array, optionally led by one line from outside it (the text after
 // a <details> tag). Details bodies are views rather than copies, so nesting them doesn't copy
 // the rest of the document once per level.
@@ -1529,13 +1561,11 @@ function parseBlockLines(lines: LineView, context: BuildContext): Node[] {
         inner.push(viewLine(lines, index).replace(/^ {0,3}> ?/, ""))
         index++
       }
-      const paragraphs = asParagraphs(parseBlockLines(allLines(inner), context))
-      push(
-        coreNodes.blockquote.create(
-          null,
-          paragraphs.length ? paragraphs : [coreNodes.paragraph.create()]
-        )
-      )
+      const segments = quoteSegments(parseBlockLines(allLines(inner), context))
+      if (segments.length === 0) push(coreNodes.blockquote.create(null, [coreNodes.paragraph.create()]))
+      for (const segment of segments) {
+        push(Array.isArray(segment) ? coreNodes.blockquote.create(null, segment) : segment)
+      }
       continue
     }
 
@@ -1552,12 +1582,11 @@ function parseBlockLines(lines: LineView, context: BuildContext): Node[] {
     const image = IMAGE.exec(line)
     if (image) {
       const attrs = parseAttributes(image[1] ?? "")
-      const width = Number(attrs.get("width") ?? Number.NaN)
       push(
         coreNodes.image.create({
           fileId: attrs.get("id") || null,
           caption: attrs.get("caption") ?? "",
-          displayWidth: Number.isFinite(width) ? width : null,
+          displayWidth: imageWidthOf(attrs.get("width")),
         })
       )
       index++

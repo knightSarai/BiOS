@@ -1,6 +1,7 @@
 import type { NormalizedMcpKeyScope } from "@knight-os/auth/services"
 import {
   indexFolders,
+  listSubActivities,
   ownerOfFolder,
   parseOwnerKey,
   pathTo,
@@ -97,6 +98,44 @@ export const hasTimerOutsideScope = async (
     if (activity && !allowed.has(activity.areaId)) return true
   }
   return false
+}
+
+const topOfTree = async (ctx: McpServerContext, activityId: string) => {
+  const { repos } = ctx.useCaseContext
+  let row = await repos.activities.byId(activityId)
+  const seen = new Set<string>()
+  while (row?.parentId && !seen.has(row.id)) {
+    seen.add(row.id)
+    const parent = await repos.activities.byId(row.parentId)
+    if (!parent) break
+    row = parent
+  }
+  return row
+}
+
+export const activityIdsInScope = async (ctx: McpServerContext, ids: readonly string[]) => {
+  const rows = await ctx.useCaseContext.repos.activities.byIds(ids)
+  return new Set(rows.filter((row) => isAreaAllowed(ctx.scope, row.areaId)).map((row) => row.id))
+}
+
+// The app lets one activity tree span areas, and routines, status, moves and deletes act on
+// the whole tree, so an area-scoped token only changes trees that sit wholly in its areas.
+export const isActivityTreeInScope = async (ctx: McpServerContext, activityId: string) => {
+  if (allowedAreaSet(ctx.scope) === null) return true
+  const top = await topOfTree(ctx, activityId)
+  if (!top) return true
+  const below = await listSubActivities(ctx.useCaseContext, { parentId: top.id })
+  const ids = [top.id, ...below.map((row) => row.id)]
+  return (await activityIdsInScope(ctx, ids)).size === ids.length
+}
+
+export const assertActivityTreeInScope = async (ctx: McpServerContext, activityId: string) => {
+  if (!(await isActivityTreeInScope(ctx, activityId))) {
+    throw scopeForbidden(
+      "Part of this activity's tree is in an area outside this token's scope.",
+      "Tell the user to make this change in the app."
+    )
+  }
 }
 
 const isDailyNotePath = (folderId: string, byId: ReadonlyMap<string, FolderRow>) => {

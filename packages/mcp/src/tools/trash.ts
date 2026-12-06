@@ -21,6 +21,7 @@ import type { ToolRegistrar } from "../define-tool";
 import { McpToolError } from "../errors";
 import { activitySummary, loadDirectory } from "../format";
 import {
+  assertActivityTreeInScope,
   assertAllAreas,
   assertCanManageSchema,
   assertGoalsAllowed,
@@ -64,6 +65,7 @@ const trash = async (
   switch (kind) {
     case "activity": {
       const activity = await resolveActivity(ctx, itemRef);
+      await assertActivityTreeInScope(ctx, activity.id);
       await deleteActivity(uc, { id: activity.id });
       return { deleted: activity.id, title: activity.title };
     }

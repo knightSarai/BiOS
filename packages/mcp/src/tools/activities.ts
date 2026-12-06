@@ -45,7 +45,13 @@ import {
   urls,
   type Directory,
 } from "../format"
-import { assertAreaAllowed, isAreaAllowed, loadNotebookScope } from "../policy"
+import {
+  activityIdsInScope,
+  assertActivityTreeInScope,
+  assertAreaAllowed,
+  isAreaAllowed,
+  loadNotebookScope,
+} from "../policy"
 import {
   loadSchemaLookups,
   resolveActivity,
@@ -251,7 +257,9 @@ const createdRefs = async (ctx: McpServerContext, directory: Directory, ids: rea
 }
 
 const subActivityTree = async (ctx: McpServerContext, rootId: string, includeTree: boolean) => {
-  const rows = await listSubActivities(ctx.useCaseContext, { parentId: rootId })
+  const all = await listSubActivities(ctx.useCaseContext, { parentId: rootId })
+  const inScope = await activityIdsInScope(ctx, all.map((row) => row.id))
+  const rows = all.filter((row) => inScope.has(row.id))
   type Out = { id: string; key: string; title: string; status: string; details?: string; children?: Out[] }
   const toOut = (row: (typeof rows)[number]): Out => ({
     id: row.id,
@@ -309,6 +317,7 @@ const descendantIds = async (ctx: McpServerContext, id: string) =>
   (await listSubActivities(ctx.useCaseContext, { parentId: id })).map((row) => row.id)
 
 const moveTreeToArea = async (ctx: McpServerContext, id: string, areaId: string) => {
+  await assertActivityTreeInScope(ctx, id)
   for (const each of [id, ...(await descendantIds(ctx, id))]) {
     await moveActivityToArea(ctx.useCaseContext, { id: each, areaId })
   }
@@ -485,6 +494,7 @@ export const registerActivityTools = (register: ToolRegistrar) => {
             throw new McpToolError("INVALID_ARGUMENTS", "A new activity needs a title.")
           }
           const parent = args.parent ? await resolveActivity(tctx, args.parent) : null
+          if (parent) await assertActivityTreeInScope(tctx, parent.id)
           const area = args.area || !parent ? await resolveArea(tctx, args.area) : null
           const areaId = area?.id ?? parent!.areaId
           const goalId = args.goal ? (await resolveGoal(tctx, args.goal)).id : (parent?.goalId ?? null)
@@ -514,6 +524,13 @@ export const registerActivityTools = (register: ToolRegistrar) => {
         } else {
           activity = await resolveActivity(tctx, args.id)
           const id = activity.id
+          const touchesTree =
+            args.area !== undefined ||
+            args.parent !== undefined ||
+            args.status !== undefined ||
+            args.timer !== undefined ||
+            (args.children?.length ?? 0) > 0
+          if (touchesTree) await assertActivityTreeInScope(tctx, id)
           if (args.series) {
             throw new McpToolError("INVALID_ARGUMENTS", "series is for new activities.", {
               nextStep: "Use add_activity_series to add repeats under an existing activity.",
@@ -532,6 +549,7 @@ export const registerActivityTools = (register: ToolRegistrar) => {
           }
           if (args.parent !== undefined) {
             const parentId = args.parent === null ? null : (await resolveActivity(tctx, args.parent)).id
+            if (parentId !== null) await assertActivityTreeInScope(tctx, parentId)
             await setActivityParent(uc, { id, parentId })
           }
           if (args.dueDate !== undefined) {
@@ -599,6 +617,7 @@ export const registerActivityTools = (register: ToolRegistrar) => {
     run: async (args, ctx) =>
       atomically(ctx, async (tctx) => {
         const parent = await resolveActivity(tctx, args.parent)
+        await assertActivityTreeInScope(tctx, parent.id)
         const lookups = await loadSchemaLookups(tctx)
         const directory = await loadDirectory(tctx, lookups)
         const plan: PlanContext = {
@@ -652,6 +671,7 @@ export const registerActivityTools = (register: ToolRegistrar) => {
       atomically(ctx, async (tctx) => {
         const uc = tctx.useCaseContext
         const source = await resolveActivity(tctx, args.activity)
+        await assertActivityTreeInScope(tctx, source.id)
         const lookups = await loadSchemaLookups(tctx)
         const directory = await loadDirectory(tctx, lookups)
         const sourceIds = [source.id, ...(await descendantIds(tctx, source.id))]
@@ -734,8 +754,10 @@ export const registerActivityTools = (register: ToolRegistrar) => {
         }
         if (!args.activity) throw new McpToolError("INVALID_ARGUMENTS", "Pass activity, or moveAllFromArea.")
         const activity = await resolveActivity(tctx, args.activity)
+        await assertActivityTreeInScope(tctx, activity.id)
         if (args.parent !== undefined) {
           const parentId = args.parent === null ? null : (await resolveActivity(tctx, args.parent)).id
+          if (parentId !== null) await assertActivityTreeInScope(tctx, parentId)
           await setActivityParent(tctx.useCaseContext, { id: activity.id, parentId })
         }
         if (args.area) {
@@ -762,6 +784,7 @@ export const registerActivityTools = (register: ToolRegistrar) => {
     },
     run: async (args, ctx) => {
       const activity = await resolveActivity(ctx, args.activity)
+      await assertActivityTreeInScope(ctx, activity.id)
       const recordedBefore = args.recordTime ? await recordedTimerSeconds(ctx, activity.id) : 0
       const result = await setActivityStatus(ctx.useCaseContext, {
         id: activity.id,

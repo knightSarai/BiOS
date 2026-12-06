@@ -23,7 +23,14 @@ import { atomically, timezoneOf, type McpServerContext } from "../context"
 import type { ToolRegistrar } from "../define-tool"
 import { McpToolError } from "../errors"
 import { keyOfActivity, loadDirectory, toTable, type Directory } from "../format"
-import { allowedAreaSet, assertNoTimerOutsideScope, hasTimerOutsideScope } from "../policy"
+import {
+  activityIdsInScope,
+  allowedAreaSet,
+  assertActivityTreeInScope,
+  assertNoTimerOutsideScope,
+  hasTimerOutsideScope,
+  isActivityTreeInScope,
+} from "../policy"
 import {
   loadSchemaLookups,
   resolveActivity,
@@ -93,16 +100,9 @@ export const sessionSnapshot = (session: Session, keys: Keys) => {
   }
 }
 
-const isRootAllowed = async (ctx: McpServerContext, rootId: string) => {
-  const allowed = allowedAreaSet(ctx.scope)
-  if (allowed === null) return true
-  const row = await ctx.useCaseContext.repos.activities.byId(rootId)
-  return row !== null && allowed.has(row.areaId)
-}
-
 export const activeTimerSummary = async (ctx: McpServerContext) => {
   const active = await getActiveRoutine(ctx.useCaseContext)
-  if (active && (await isRootAllowed(ctx, active.root.id))) {
+  if (active && (await isActivityTreeInScope(ctx, active.root.id))) {
     const session = sessionOf(active.root, active.run, nowSeconds(), uuidV7)
     return { active: true, ...sessionSnapshot(session, await keysOf(ctx, session.root)) }
   }
@@ -119,6 +119,7 @@ const treeOut = (node: RoutineNode, run: Run, at: number, keys: Keys): Record<st
 })
 
 export const routineStateOf = async (ctx: McpServerContext, activityId: string) => {
+  await assertActivityTreeInScope(ctx, activityId)
   const state = await getRoutineState(ctx.useCaseContext, { activityId })
   if (!state) return null
   const session = sessionOf(state.root, state.run, nowSeconds(), uuidV7)
@@ -297,6 +298,7 @@ export const registerTimerTools = (register: ToolRegistrar) => {
     },
     run: async (args, ctx) => {
       const activity = await resolveActivity(ctx, args.activity)
+      await assertActivityTreeInScope(ctx, activity.id)
       const step = args.step ? await resolveActivity(ctx, args.step) : null
       const within = args.within ? await resolveActivity(ctx, args.within) : null
       const reopen = args.reopen ? await resolveActivity(ctx, args.reopen) : null
@@ -336,12 +338,12 @@ export const registerTimerTools = (register: ToolRegistrar) => {
       const at = parseUtc(now())
       if (args.activity) {
         const activity = await resolveActivity(ctx, args.activity)
-        const ids = [
-          activity.id,
-          ...(args.includeSubActivities === false
+        const subActivityIds =
+          args.includeSubActivities === false
             ? []
-            : (await listSubActivities(ctx.useCaseContext, { parentId: activity.id })).map((row) => row.id)),
-        ]
+            : (await listSubActivities(ctx.useCaseContext, { parentId: activity.id })).map((row) => row.id)
+        const inScope = await activityIdsInScope(ctx, subActivityIds)
+        const ids = [activity.id, ...subActivityIds.filter((id) => inScope.has(id))]
         const [entries, rows] = await Promise.all([
           ctx.useCaseContext.repos.timeEntries.listForActivities(ids),
           ctx.useCaseContext.repos.activities.byIds(ids),

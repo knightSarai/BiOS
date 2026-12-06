@@ -13,6 +13,7 @@ import {
   createUseCaseContext,
   hydrateActivities,
   loadContent,
+  moveActivityToArea,
   type UseCaseContext,
 } from "@knight-os/data"
 import { openDataCaller } from "@knight-os/data/testing"
@@ -1197,5 +1198,62 @@ describe("Streamable HTTP", () => {
     expect(result.data.error).toBe("TOOL_NOT_AVAILABLE")
     const events = telemetry.filter((event) => event.args.title === "HTTP nope")
     expect(events).toEqual([expect.objectContaining({ tool: "save_activity", ok: false, errorCode: "TOOL_NOT_AVAILABLE" })])
+  })
+})
+
+describe("activity trees that span areas", () => {
+  it("never reads or changes the part of a tree outside an area-scoped key", async () => {
+    const full = await connect()
+    const gardenId = (await createArea(useCaseContext, { name: "Garden", key: "GDN", color: "chart-5" })).id
+    const created = await ok(full, "save_activity", {
+      title: "Leg day plan",
+      area: "Fitness",
+      children: [{ title: "Payroll review" }],
+    })
+    const parentId: string = created.activity.id
+    const [child] = await activitiesNamed("Payroll review")
+    await moveActivityToArea(useCaseContext, { id: child!.id, areaId: workId })
+    await ok(full, "log_time", { sessions: [{ activity: child!.id, durationMinutes: 30 }] })
+
+    const scoped = await connect({
+      ...fullScope,
+      areaIds: [fitnessId, gardenId],
+      includeGoals: false,
+      includeDailyNotes: false,
+      includeNotebook: false,
+      manageSchema: false,
+    })
+    const read = await call(scoped, "get_activity", { activity: parentId, includeTree: true })
+    expect(read.ok).toBe(true)
+    expect(read.text).not.toContain("Payroll")
+    const entries = await call(scoped, "list_time_entries", { activity: parentId })
+    expect(entries.ok).toBe(true)
+    expect(entries.text).not.toContain("Payroll")
+
+    const refused: [string, Json][] = [
+      ["duplicate_activity", { activity: parentId }],
+      ["move_activity", { activity: parentId, area: "Garden" }],
+      ["save_activity", { id: parentId, area: "Garden" }],
+      ["save_activity", { id: parentId, status: "done" }],
+      ["add_activity_series", { parent: parentId, title: "Set", repeat: 2 }],
+      ["complete_activity", { activity: parentId }],
+      ["control_timer", { activity: parentId, action: "play" }],
+      ["get_routine_state", { activity: parentId }],
+      ["trash_item", { kind: "activity", ref: parentId, action: "delete" }],
+    ]
+    for (const [tool, args] of refused) {
+      const result = await call(scoped, tool, args)
+      expect(result.data.error, tool).toBe("SCOPE_FORBIDDEN")
+      expect(result.text, tool).not.toContain("Payroll")
+    }
+    expect(await activitiesNamed("Payroll review")).toEqual([
+      expect.objectContaining({ id: child!.id, areaId: workId }),
+    ])
+    expect((await activitiesNamed("Leg day plan")).map((row) => row.areaId)).toEqual([fitnessId])
+
+    const renamed = await ok(scoped, "save_activity", { id: parentId, title: "Leg day" })
+    expect(renamed.activity.title).toBe("Leg day")
+    await ok(full, "move_activity", { activity: parentId, area: "Garden" })
+    expect((await activitiesNamed("Payroll review"))[0]!.areaId).toBe(gardenId)
   })
 })

@@ -30,6 +30,7 @@ import { migrationsFolder as dataMigrationsFolder } from "@knight-os/data/migrat
 import {
   createTursoPlatformClient,
   normalizeTursoDbPrefix,
+  resolveTursoEnvConfig,
   tursoDbNameFor,
   type TursoPlatformClient,
   type TursoToken,
@@ -141,14 +142,10 @@ const resolveTurso = ({
 }: WorkspaceRegistryOptions): TursoRegistryOptions | null => {
   if (turso) return turso
   if (dataDir !== undefined) return null
-  const organization = process.env.TURSO_ORGANIZATION
-  const apiToken = process.env.TURSO_API_TOKEN
-  if (Boolean(organization) !== Boolean(apiToken)) {
-    throw new Error(
-      "Incomplete Turso configuration: both TURSO_ORGANIZATION and TURSO_API_TOKEN must be set"
-    )
-  }
-  return organization && apiToken ? { organization, apiToken } : null
+  const config = resolveTursoEnvConfig()
+  return config
+    ? { organization: config.organization, apiToken: config.apiToken }
+    : null
 }
 
 const expiresSoon = (expiresAt: UtcDatetime) =>

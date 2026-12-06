@@ -127,6 +127,14 @@ describe("registry mode", () => {
     expect(() => createWorkspaceRegistry()).toThrow("Incomplete Turso configuration")
   })
 
+  it("refuses local files in production", () => {
+    vi.stubEnv("NODE_ENV", "production")
+
+    expect(() => createWorkspaceRegistry()).toThrow(
+      "production needs TURSO_ORGANIZATION and TURSO_API_TOKEN"
+    )
+  })
+
   it("refuses sync credentials in local mode", async () => {
     const registry = newRegistry()
 

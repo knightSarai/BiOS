@@ -3,7 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { betterAuth } from "better-auth"
 import { sql } from "drizzle-orm"
-import { afterAll, afterEach, describe, expect, it } from "vitest"
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest"
 import { buildAuthOptions } from "@knight-os/auth"
 import {
   discardWorkspaceRecords,
@@ -21,7 +21,10 @@ import {
   createBetterSqliteLibsqlClient,
   openSqlite,
 } from "@knight-os/auth/sqlite"
-import { createTursoAppDbCoordinator } from "@knight-os/auth/turso"
+import {
+  createTursoAppDbCoordinator,
+  resetDefaultTursoAppDb,
+} from "@knight-os/auth/turso"
 import {
   DEFAULT_PREFERENCES,
   DEFAULT_WORKSPACE_GENERAL_SETTINGS,
@@ -140,6 +143,28 @@ describe("single local control-plane database", () => {
     expect(
       await db.all(sql`select id from members where organization_id = ${workspace.id}`)
     ).toEqual([])
+  })
+})
+
+describe("production without Turso", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    resetDefaultTursoAppDb()
+  })
+
+  it("refuses to open a local control-plane database", async () => {
+    vi.stubEnv("NODE_ENV", "production")
+    resetDefaultTursoAppDb()
+    const appHandle = createAppDbHandle()
+    handles.push(appHandle)
+    const authDb = createAuthDb()
+
+    await expect(appHandle.get()).rejects.toThrow(
+      "production needs TURSO_ORGANIZATION and TURSO_API_TOKEN"
+    )
+    await expect(authDb.$client.execute("select 1")).rejects.toThrow(
+      "production needs TURSO_ORGANIZATION and TURSO_API_TOKEN"
+    )
   })
 })
 

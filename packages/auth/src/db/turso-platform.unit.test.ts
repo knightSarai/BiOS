@@ -199,6 +199,28 @@ describe("resolveTursoEnvConfig", () => {
     ).toBeNull()
   })
 
+  it("refuses to run production without Turso", () => {
+    const message =
+      "Turso is not configured: production needs TURSO_ORGANIZATION and TURSO_API_TOKEN and never falls back to local SQLite files"
+    expect(() => resolveTursoEnvConfig({ NODE_ENV: "production" })).toThrow(
+      message
+    )
+    expect(() =>
+      resolveTursoEnvConfig({
+        NODE_ENV: "production",
+        TURSO_ORGANIZATION: "",
+        TURSO_API_TOKEN: "",
+      })
+    ).toThrow(message)
+    expect(
+      resolveTursoEnvConfig({
+        NODE_ENV: "production",
+        TURSO_ORGANIZATION: "acme",
+        TURSO_API_TOKEN: "secret",
+      })
+    ).toMatchObject({ organization: "acme", apiToken: "secret" })
+  })
+
   it("refuses half a configuration", () => {
     const message =
       "Incomplete Turso configuration: both TURSO_ORGANIZATION and TURSO_API_TOKEN must be set"

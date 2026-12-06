@@ -16,6 +16,10 @@ const MAX_DB_NAME_LENGTH = 64
 const MAX_DB_PREFIX_LENGTH = 32
 const HASH_LENGTH = 8
 
+// The production build inlines NODE_ENV, so a built server stays in production even when
+// the deploy lost NODE_ENV together with its Turso env.
+const BUILT_FOR_PRODUCTION = process.env.NODE_ENV === "production"
+
 // Lets dev and prod share one Turso org and group while keeping their databases apart.
 export const normalizeTursoDbPrefix = (prefix?: string): string => {
   if (prefix === undefined || prefix === "") return ""
@@ -53,7 +57,15 @@ export const resolveTursoEnvConfig = (
       "Incomplete Turso configuration: both TURSO_ORGANIZATION and TURSO_API_TOKEN must be set"
     )
   }
-  if (!organization || !apiToken) return null
+  if (!organization || !apiToken) {
+    // A deploy that lost its Turso env must fail instead of serving from empty local files.
+    if (BUILT_FOR_PRODUCTION || env.NODE_ENV === "production") {
+      throw new Error(
+        "Turso is not configured: production needs TURSO_ORGANIZATION and TURSO_API_TOKEN and never falls back to local SQLite files"
+      )
+    }
+    return null
+  }
   return {
     organization,
     apiToken,

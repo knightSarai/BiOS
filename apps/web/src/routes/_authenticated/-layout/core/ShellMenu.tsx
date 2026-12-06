@@ -1,5 +1,5 @@
 import { ChevronDown, LogOut } from "lucide-react"
-import { useMutation } from "@tanstack/react-query"
+import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
 import { authClient } from "@knight-os/auth/client"
 import {
@@ -9,6 +9,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import { clearMediaSession, resumeMediaSession } from "@/files/media-session"
 import { shellMenuItemClassName } from "./shell-menu-item"
 
 type ShellMenuProps = {
@@ -18,10 +19,25 @@ type ShellMenuProps = {
 
 function ShellMenu({ title, children }: ShellMenuProps) {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
 
   const signOut = useMutation({
-    mutationFn: () => authClient.signOut(),
+    // Both run at once so a slow files host never holds up sign-out; a cookie the bounded clear
+    // misses expires with its token. The clear still settles first, so a failed sign-out's
+    // re-mint can't race its DELETE.
+    mutationFn: async () => {
+      const [, signedOut] = await Promise.allSettled([
+        clearMediaSession(queryClient),
+        authClient.signOut(),
+      ])
+      if (signedOut.status === "rejected") throw signedOut.reason
+      // Better Auth resolves an HTTP failure as { error } rather than throwing.
+      const { error } = signedOut.value
+      if (error) throw new Error(error.message ?? "Sign out failed")
+      return signedOut.value
+    },
     onSuccess: () => navigate({ to: "/sign-in", reloadDocument: true }),
+    onError: () => resumeMediaSession(queryClient),
   })
 
   return (

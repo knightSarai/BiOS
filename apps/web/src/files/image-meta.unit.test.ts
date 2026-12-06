@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest"
 import { rgbaToThumbHash } from "thumbhash"
 import {
+  decodePlanOf,
   formatFileSize,
   isInlineImageMime,
+  isPreviewableImageSize,
   thumbhashToDataUrl,
 } from "./image-meta"
 
@@ -15,6 +17,40 @@ const sampleThumbhash = () => {
   const hash = rgbaToThumbHash(size, size, rgba)
   return btoa(Array.from(hash, (byte) => String.fromCharCode(byte)).join(""))
 }
+
+describe("decodePlanOf", () => {
+  it("decodes an image whose header fits the pixel budget", () => {
+    expect(decodePlanOf({ width: 4000, height: 3000 }, 8 * 1024 * 1024)).toBe("decode")
+  })
+
+  it("keeps the header size and skips decoding a huge image, however small the file", () => {
+    expect(decodePlanOf({ width: 20_000, height: 20_000 }, 200 * 1024)).toBe("header-only")
+  })
+
+  it("skips an image whose header declares a side the app can't store", () => {
+    expect(decodePlanOf({ width: 70_000, height: 10 }, 10 * 1024)).toBe("skip")
+  })
+
+  it("decodes a modest file with an unreadable header and skips a large one", () => {
+    expect(decodePlanOf(null, 5 * 1024 * 1024)).toBe("decode")
+    expect(decodePlanOf(null, 40 * 1024 * 1024)).toBe("skip")
+  })
+})
+
+describe("isPreviewableImageSize", () => {
+  it("previews an image within the pixel budget or of unknown size", () => {
+    expect(isPreviewableImageSize(4000, 3000)).toBe(true)
+    expect(isPreviewableImageSize(8000, 8000)).toBe(true)
+    expect(isPreviewableImageSize(null, null)).toBe(true)
+    expect(isPreviewableImageSize(100_000, null)).toBe(true)
+  })
+
+  it("refuses an image over the pixel budget or wider than the app stores", () => {
+    expect(isPreviewableImageSize(10_000, 8_000)).toBe(false)
+    expect(isPreviewableImageSize(8001, 8000)).toBe(false)
+    expect(isPreviewableImageSize(70_000, 10)).toBe(false)
+  })
+})
 
 describe("formatFileSize", () => {
   it("picks the largest unit that keeps the number readable", () => {

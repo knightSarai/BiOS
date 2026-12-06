@@ -82,6 +82,34 @@ const jpeg = (width: number, height: number) =>
     [3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]
   )
 
+const exifApp1 = (orientation: number, order: "II" | "MM") => {
+  const u16 = order === "II" ? u16le : u16be
+  const u32 = order === "II" ? u32le : u32be
+  const tiff = bytesOf(
+    order,
+    u16(42),
+    u32(8),
+    u16(1),
+    u16(0x0112),
+    u16(3),
+    u32(1),
+    u16(orientation),
+    [0, 0],
+    u32(0)
+  )
+  return bytesOf([0xff, 0xe1], u16be(2 + 6 + tiff.length), "Exif", [0, 0], [...tiff])
+}
+
+const orientedJpeg = (
+  width: number,
+  height: number,
+  orientation: number,
+  order: "II" | "MM"
+) => {
+  const plain = jpeg(width, height)
+  return bytesOf([...plain.subarray(0, 2)], [...exifApp1(orientation, order)], [...plain.subarray(2)])
+}
+
 const box = (type: string, ...body: Array<string | readonly number[]>) => {
   const content = bytesOf(...body)
   return [...u32be(content.length + 8), ...bytesOf(type), ...content]
@@ -175,6 +203,31 @@ describe("parseImageDimensions", () => {
     expect(parseImageDimensions(bytes, mimeType)).toEqual({ width: 640, height: 480 })
   })
 
+  it("swaps JPEG sides when EXIF says the image is turned a quarter", () => {
+    expect(parseImageDimensions(orientedJpeg(640, 480, 6, "II"), "image/jpeg")).toEqual({
+      width: 480,
+      height: 640,
+    })
+    expect(parseImageDimensions(orientedJpeg(640, 480, 8, "MM"), "image/jpeg")).toEqual({
+      width: 480,
+      height: 640,
+    })
+    expect(parseImageDimensions(orientedJpeg(640, 480, 1, "II"), "image/jpeg")).toEqual({
+      width: 640,
+      height: 480,
+    })
+    expect(parseImageDimensions(orientedJpeg(640, 480, 3, "MM"), "image/jpeg")).toEqual({
+      width: 640,
+      height: 480,
+    })
+  })
+
+  it("ignores an EXIF block whose IFD points past the segment", () => {
+    const bytes = orientedJpeg(640, 480, 6, "II")
+    bytes[2 + 4 + 6 + 4] = 0xff
+    expect(parseImageDimensions(bytes, "image/jpeg")).toEqual({ width: 640, height: 480 })
+  })
+
   it("rejects dimensions outside 1..65535", () => {
     expect(parseImageDimensions(png(0, 10), "image/png")).toBeNull()
     expect(parseImageDimensions(png(70000, 10), "image/png")).toBeNull()
@@ -195,44 +248,38 @@ describe("fileServingPolicy", () => {
       expect(policy.disposition).toBe("inline")
       expect(policy.headers["Content-Security-Policy"]).toBe(SANDBOX_CSP)
       expect(policy.headers["X-Content-Type-Options"]).toBe("nosniff")
-      expect(policy.headers["Cache-Control"]).toBe("private, max-age=31536000, immutable")
+      expect(policy.headers["Cache-Control"]).toBe("private, no-store")
     }
   )
 
-  it("serves PDFs inline without a sandbox on an isolated files origin", () => {
+  it("serves PDFs inline without a sandbox only from an isolated files origin", () => {
     const policy = fileServingPolicy("application/pdf", { isolatedOrigin: true })
     expect(policy.disposition).toBe("inline")
     expect(policy.headers["Content-Type"]).toBe("application/pdf")
     expect(policy.headers["Content-Security-Policy"]).toBe(PDF_CSP)
   })
 
-  it("downloads PDFs on an isolated files origin when asked", () => {
-    const policy = fileServingPolicy("application/pdf", {
-      isolatedOrigin: true,
-      download: true,
-      filename: "plan.pdf",
-    })
-    expect(policy.disposition).toBe("attachment")
-    expect(policy.headers["Content-Type"]).toBe("application/pdf")
-    expect(policy.headers["Content-Disposition"]).toBe(
-      `attachment; filename="plan.pdf"; filename*=UTF-8''plan.pdf`
-    )
-    expect(policy.headers["Content-Security-Policy"]).toBe(PDF_CSP)
-  })
-
-  it.each([undefined, false])(
-    "fails closed for PDFs when isolatedOrigin is %s",
-    (isolatedOrigin) => {
-      const policy = fileServingPolicy("application/pdf", {
-        filename: "plan.pdf",
-        ...(isolatedOrigin !== undefined && { isolatedOrigin }),
-      })
+  it("downloads PDFs in a sandbox as application/pdf without an isolated files origin", () => {
+    for (const policy of [
+      fileServingPolicy("application/pdf"),
+      fileServingPolicy("application/pdf", { isolatedOrigin: false }),
+      fileServingPolicy("application/pdf", { isolatedOrigin: false, download: true }),
+    ]) {
       expect(policy.disposition).toBe("attachment")
-      expect(policy.headers["Content-Type"]).toBe("application/octet-stream")
-      expect(policy.headers["Content-Disposition"]).toMatch(/^attachment; /)
+      expect(policy.headers["Content-Type"]).toBe("application/pdf")
       expect(policy.headers["Content-Security-Policy"]).toBe(SANDBOX_CSP)
     }
-  )
+  })
+
+  it("keeps the PDF type on the files origin, even on download", () => {
+    const download = fileServingPolicy("application/pdf", { isolatedOrigin: true, download: true })
+    expect(download.disposition).toBe("attachment")
+    expect(download.headers["Content-Type"]).toBe("application/pdf")
+    expect(download.headers["Content-Security-Policy"]).toBe(SANDBOX_CSP)
+    expect(
+      fileServingPolicy("application/pdf", { isolatedOrigin: true }).headers["Content-Type"]
+    ).toBe("application/pdf")
+  })
 
   it.each([
     "image/svg+xml",

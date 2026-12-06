@@ -4,7 +4,11 @@ import {
   type FileOwner,
   type FileOwnerKey,
 } from "@knight-os/data/domain"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import {
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+} from "@tanstack/react-query"
 import { atom, useAtom, useAtomValue, useStore } from "jotai"
 import {
   ChevronDown,
@@ -38,9 +42,10 @@ import { buildFileUrl } from "../file-url"
 import {
   formatFileSize,
   isInlineImageMime,
+  isPreviewableImageSize,
   thumbhashToDataUrl,
 } from "../image-meta"
-import { useFilesBaseUrl } from "../media-session"
+import { refreshMediaSession, useFilesBaseUrl } from "../media-session"
 import {
   clearUploadEntry,
   fileUploadsAtom,
@@ -57,7 +62,8 @@ type EntityFilesPanelProps = {
   className?: string
 }
 
-type AttachedFile = OwnerFiles[number]["file"]
+type AttachedRow = OwnerFiles[number]
+type AttachedFile = AttachedRow["file"]
 
 const iconButtonClassName = "text-muted-foreground max-md:size-11"
 
@@ -78,6 +84,21 @@ const FileKindIcon = ({
           ? Music
           : File
   return <Icon aria-hidden className={className} />
+}
+
+// An expired or missing media cookie fails the thumbnail; one reload per address after a fresh
+// session, marked on the element itself, so a dead file never loops.
+const reloadAfterRefresh = async (
+  image: HTMLImageElement,
+  queryClient: QueryClient
+) => {
+  const src = image.getAttribute("src")
+  if (src === null || image.dataset.reloadedSrc === src) return
+  image.dataset.reloadedSrc = src
+  await refreshMediaSession(queryClient).catch(() => undefined)
+  if (image.getAttribute("src") !== src) return
+  image.removeAttribute("src")
+  image.src = src
 }
 
 const useOwnerUploads = (ownerKey: FileOwnerKey, attached: OwnerFiles) => {
@@ -148,7 +169,7 @@ const useEntityFiles = (owner: FileOwner, workspace: EntityFilesWorkspace) => {
 
   const deleteWithUndo = (file: AttachedFile) => {
     remove.mutate(
-      { id: file.id },
+      { id: file.id, onlyOwnerKey: ownerKey },
       {
         onSuccess: () =>
           toast.success(`Deleted ${file.filename}`, {
@@ -184,6 +205,7 @@ function EntityFilesPanel({
   const baseUrl = useFilesBaseUrl()
   const offline = useIsOffline()
   const store = useStore()
+  const queryClient = useQueryClient()
   // The panel can be on the page twice (side column and narrow layout), so the id can't come from the owner.
   const headingId = useId()
   // One drag highlight per panel instance; a shared atom would light up both copies.
@@ -213,7 +235,10 @@ function EntityFilesPanel({
 
   const preview = (file: AttachedFile) => {
     const box = full ? "size-12" : "size-8"
-    if (isInlineImageMime(file.mimeType)) {
+    if (
+      isInlineImageMime(file.mimeType) &&
+      isPreviewableImageSize(file.width, file.height)
+    ) {
       const src = urlOf(file)
       const placeholder = thumbhashToDataUrl(file.thumbhash)
       return (
@@ -237,6 +262,9 @@ function EntityFilesPanel({
               alt={file.filename}
               loading="lazy"
               decoding="async"
+              onError={(event) =>
+                void reloadAfterRefresh(event.currentTarget, queryClient)
+              }
               className="absolute inset-0 size-full object-cover"
             />
           ) : null}
@@ -260,8 +288,10 @@ function EntityFilesPanel({
 
   const actionClassName =
     "flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50 max-md:size-11"
+  const actionButtonClassName = "text-muted-foreground max-md:size-11"
 
-  const fileRow = (file: AttachedFile, index: number) => {
+  // A file another item or a body still shows only detaches here, so a tray never breaks it.
+  const fileRow = ({ file, usedElsewhere }: AttachedRow, index: number) => {
     const openUrl = urlOf(file)
     const downloadUrl = urlOf(file, true)
     return (
@@ -303,48 +333,54 @@ function EntityFilesPanel({
           </a>
           {rows.length > 1 ? (
             <>
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="icon-sm"
                 aria-label={`Move ${file.filename} up`}
                 title={offline ? OFFLINE_ACTION_MESSAGE : "Move up"}
                 disabled={offline || index === 0}
                 onClick={() => move(file.id, -1)}
-                className={actionClassName}
+                className={actionButtonClassName}
               >
                 <ChevronUp className="size-3.5" />
-              </button>
-              <button
-                type="button"
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
                 aria-label={`Move ${file.filename} down`}
                 title={offline ? OFFLINE_ACTION_MESSAGE : "Move down"}
                 disabled={offline || index === rows.length - 1}
                 onClick={() => move(file.id, 1)}
-                className={actionClassName}
+                className={actionButtonClassName}
               >
                 <ChevronDown className="size-3.5" />
-              </button>
+              </Button>
             </>
           ) : null}
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="icon-sm"
             aria-label={`Detach ${file.filename}`}
             title={offline ? OFFLINE_ACTION_MESSAGE : "Detach"}
             disabled={offline}
             onClick={() => detach(file)}
-            className={actionClassName}
+            className={actionButtonClassName}
           >
             <Unlink className="size-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label={`Delete ${file.filename}`}
-            title={offline ? OFFLINE_ACTION_MESSAGE : "Delete"}
-            disabled={offline}
-            onClick={() => remove(file)}
-            className={cn(actionClassName, "hover:text-destructive")}
-          >
-            <Trash2 className="size-3.5" />
-          </button>
+          </Button>
+          {usedElsewhere ? null : (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label={`Delete ${file.filename}`}
+              title={offline ? OFFLINE_ACTION_MESSAGE : "Delete"}
+              disabled={offline}
+              onClick={() => remove(file)}
+              className={cn(actionButtonClassName, "hover:text-destructive")}
+            >
+              <Trash2 className="size-3.5" />
+            </Button>
+          )}
         </span>
       </li>
     )
@@ -396,26 +432,28 @@ function EntityFilesPanel({
       {entry.status === "error" ? (
         <span className="flex shrink-0 items-center gap-0.5">
           {entry.retry ? (
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="icon-sm"
               aria-label={`Retry ${entry.filename}`}
               title={offline ? OFFLINE_ACTION_MESSAGE : "Retry"}
               disabled={offline}
               onClick={entry.retry}
-              className={actionClassName}
+              className={actionButtonClassName}
             >
               <RotateCcw className="size-3.5" />
-            </button>
+            </Button>
           ) : null}
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="icon-sm"
             aria-label={`Dismiss ${entry.filename}`}
             title="Dismiss"
             onClick={() => clearUploadEntry(store, entry.fileId)}
-            className={actionClassName}
+            className={actionButtonClassName}
           >
             <X className="size-3.5" />
-          </button>
+          </Button>
         </span>
       ) : null}
     </li>
@@ -485,7 +523,7 @@ function EntityFilesPanel({
       ) : null}
       {rows.length > 0 || uploads.length > 0 ? (
         <ul aria-label="Attached files" className="flex flex-col">
-          {rows.map((row, index) => fileRow(row.file, index))}
+          {rows.map((row, index) => fileRow(row, index))}
           {uploads.map(uploadRow)}
         </ul>
       ) : null}

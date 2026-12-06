@@ -1,7 +1,7 @@
-import { mkdtempSync } from "node:fs"
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { addSeconds, now, parseUtc } from "@knight-os/core/datetime"
 import { createUseCaseContext, softDeleteFile, uuidV7 } from "@knight-os/data"
 import { createWorkspaceRegistry } from "@knight-os/server/db/workspace-registry"
@@ -15,8 +15,10 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   createFilesFetchHandler,
+  MAX_COOKIE_BODY_BYTES,
   MEDIA_COOKIE_NAME,
   parseFileSplat,
+  parseRangeHeader,
   resolveAppOrigin,
   type FilesHandlerDeps,
 } from "./handler"
@@ -241,9 +243,11 @@ describe("routes", () => {
     const world = setup()
     const cases: Array<[string, string, string]> = [
       ["/health", "POST", "GET"],
-      ["/f/ws-1/file-1", "POST", "GET"],
-      ["/f/ws-1/file-1", "PUT", "GET"],
-      ["/auth/cookie", "GET", "POST, OPTIONS"],
+      ["/f/ws-1/file-1", "POST", "GET, HEAD"],
+      ["/f/ws-1/file-1", "PUT", "GET, HEAD"],
+      ["/f/ws-1/file-1", "DELETE", "GET, HEAD"],
+      ["/auth/cookie", "GET", "POST, DELETE, OPTIONS"],
+      ["/auth/cookie", "PUT", "POST, DELETE, OPTIONS"],
       ["/upload/abc.def", "GET", "PUT, OPTIONS"],
       ["/upload/abc.def", "POST", "PUT, OPTIONS"],
     ]
@@ -521,7 +525,7 @@ describe("file serving headers", () => {
     expect(response.headers.get("content-disposition")).toMatch(/^inline/)
     expect(response.headers.get("content-security-policy")).toBe(SANDBOX_CSP)
     expect(response.headers.get("x-content-type-options")).toBe("nosniff")
-    expect(response.headers.get("cache-control")).toBe("private, max-age=31536000, immutable")
+    expect(response.headers.get("cache-control")).toBe("private, no-store")
   })
 
   it("shows PDFs inline without a sandbox because this origin is isolated", async () => {
@@ -538,6 +542,7 @@ describe("file serving headers", () => {
     const document = await fetchAs(world, pdf, "?download=1")
     expect(document.headers.get("content-type")).toBe("application/pdf")
     expect(document.headers.get("content-disposition")).toMatch(/^attachment; filename="plan.pdf"/)
+    expect(document.headers.get("content-security-policy")).toBe(SANDBOX_CSP)
   })
 
   it("downloads HTML disguised as a PNG as an opaque stream in a sandbox", async () => {
@@ -575,6 +580,103 @@ describe("file serving headers", () => {
   })
 })
 
+describe("byte ranges", () => {
+  const ranged = async (range: string | null, method = "GET") => {
+    const world = setup()
+    const { fileId } = await world.upload(world.workspaceA)
+    return world.request(`/f/${world.workspaceA}/${fileId}`, {
+      method,
+      headers: {
+        ...bearer(workspaceToken(world.userA, [world.workspaceA])),
+        ...(range === null ? {} : { range }),
+      },
+    })
+  }
+  const total = PNG_640x480.length
+
+  it("parses one range in each form and ignores the rest", () => {
+    expect(parseRangeHeader(null, 10)).toEqual({ kind: "whole" })
+    expect(parseRangeHeader("bytes=2-5", 10)).toEqual({ kind: "part", range: { start: 2, end: 5 } })
+    expect(parseRangeHeader("bytes=7-", 10)).toEqual({ kind: "part", range: { start: 7, end: 9 } })
+    expect(parseRangeHeader("bytes=-3", 10)).toEqual({ kind: "part", range: { start: 7, end: 9 } })
+    expect(parseRangeHeader("bytes=-30", 10)).toEqual({ kind: "part", range: { start: 0, end: 9 } })
+    expect(parseRangeHeader("bytes=5-50", 10)).toEqual({ kind: "part", range: { start: 5, end: 9 } })
+    expect(parseRangeHeader("bytes=10-", 10)).toEqual({ kind: "unsatisfiable" })
+    expect(parseRangeHeader("bytes=-0", 10)).toEqual({ kind: "unsatisfiable" })
+    expect(parseRangeHeader("bytes=0-1,4-5", 10)).toEqual({ kind: "whole" })
+    expect(parseRangeHeader("bytes=5-2", 10)).toEqual({ kind: "whole" })
+    expect(parseRangeHeader("items=0-1", 10)).toEqual({ kind: "whole" })
+  })
+
+  it("answers one range with 206 and its slice", async () => {
+    const response = await ranged("bytes=2-9")
+
+    expect(response.status).toBe(206)
+    expect(response.headers.get("content-range")).toBe(`bytes 2-9/${total}`)
+    expect(response.headers.get("content-length")).toBe("8")
+    expect(response.headers.get("accept-ranges")).toBe("bytes")
+    expect(response.headers.get("content-type")).toBe("image/png")
+    expect(response.headers.get("cache-control")).toBe("private, no-store")
+    expect(await bytesOf(response)).toEqual(PNG_640x480.subarray(2, 10))
+  })
+
+  it("answers a suffix range with the last bytes", async () => {
+    const response = await ranged("bytes=-4")
+
+    expect(response.status).toBe(206)
+    expect(response.headers.get("content-range")).toBe(`bytes ${total - 4}-${total - 1}/${total}`)
+    expect(await bytesOf(response)).toEqual(PNG_640x480.subarray(total - 4))
+  })
+
+  it("answers 416 for a range past the end", async () => {
+    const response = await ranged(`bytes=${total}-`)
+
+    expect(response.status).toBe(416)
+    expect(response.headers.get("content-range")).toBe(`bytes */${total}`)
+    expect(response.headers.get("accept-ranges")).toBe("bytes")
+  })
+
+  it("sends the whole file for a multi-range request", async () => {
+    const response = await ranged("bytes=0-1,4-5")
+
+    expect(response.status).toBe(200)
+    expect(response.headers.get("accept-ranges")).toBe("bytes")
+    expect(await bytesOf(response)).toEqual(PNG_640x480)
+  })
+
+  it("answers HEAD with headers and no body", async () => {
+    const response = await ranged(null, "HEAD")
+
+    expect(response.status).toBe(200)
+    expect(response.headers.get("content-length")).toBe(String(total))
+    expect(response.headers.get("accept-ranges")).toBe("bytes")
+    expect(response.headers.get("content-type")).toBe("image/png")
+    expect(response.headers.get("cache-control")).toBe("private, no-store")
+    expect(await response.text()).toBe("")
+  })
+
+  it("hides pending uploads from HEAD and ranged reads", async () => {
+    const world = setup()
+    const { fileId } = await world.upload(world.workspaceA, { finalize: false })
+    const headers = bearer(workspaceToken(world.userA, [world.workspaceA]))
+    const path = `/f/${world.workspaceA}/${fileId}`
+
+    expect((await world.request(path, { method: "HEAD", headers })).status).toBe(404)
+    expect(
+      (await world.request(path, { headers: { ...headers, range: "bytes=0-3" } })).status
+    ).toBe(404)
+  })
+
+  it("refuses HEAD and ranged reads without a token", async () => {
+    const world = setup()
+    const { fileId } = await world.upload(world.workspaceA)
+    const path = `/f/${world.workspaceA}/${fileId}`
+
+    expect((await world.request(path, { method: "HEAD" })).status).toBe(401)
+    expect((await world.request(path, { headers: { range: "bytes=0-3" } })).status).toBe(401)
+  })
+})
+
 describe("media cookie exchange", () => {
   it("answers the preflight for the app origin only", async () => {
     const world = setup()
@@ -588,7 +690,7 @@ describe("media cookie exchange", () => {
     expect(allowed.status).toBe(204)
     expect(allowed.headers.get("access-control-allow-origin")).toBe(APP_ORIGIN)
     expect(allowed.headers.get("access-control-allow-credentials")).toBe("true")
-    expect(allowed.headers.get("access-control-allow-methods")).toBe("POST, OPTIONS")
+    expect(allowed.headers.get("access-control-allow-methods")).toBe("POST, DELETE, OPTIONS")
     expect(allowed.headers.get("vary")).toBe("Origin")
 
     expect((await preflight("https://evil.test")).status).toBe(403)
@@ -675,6 +777,81 @@ describe("media cookie exchange", () => {
     expect(response.status).toBe(401)
     expect(response.headers.get("set-cookie")).toBeNull()
   })
+
+  it("never puts a non-canonical token spelling into the cookie", async () => {
+    const world = setup()
+    const token = workspaceToken("user-a", ["ws-a"])
+    const [payload, signature] = token.split(".") as [string, string]
+    for (const forged of [
+      `${token}; Domain=.bios.test`,
+      `${token}=`,
+      `${token}\r\nX: 1`,
+      `${payload}.${signature}==`,
+      `${token}.extra`,
+      "a".repeat(4097),
+    ]) {
+      const response = await exchangeCookie(world, forged)
+      expect(response.status).toBe(401)
+      expect(response.headers.get("set-cookie")).toBeNull()
+    }
+  })
+
+  it("refuses a body larger than a token before parsing it", async () => {
+    const world = setup()
+    const huge = JSON.stringify({ token: "a".repeat(MAX_COOKIE_BODY_BYTES) })
+
+    const declared = await world.request("/auth/cookie", {
+      method: "POST",
+      headers: { origin: APP_ORIGIN, "content-type": "application/json" },
+      body: huge,
+    })
+    expect(declared.status).toBe(413)
+    expect(declared.headers.get("access-control-allow-origin")).toBe(APP_ORIGIN)
+
+    // Node needs `duplex` for a streamed body; the DOM RequestInit type doesn't list it.
+    const streamedInit: RequestInit & { duplex: "half" } = {
+      method: "POST",
+      headers: { origin: APP_ORIGIN },
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(huge))
+          controller.close()
+        },
+      }),
+      duplex: "half",
+    }
+    const streamed = await world.handle(new Request(`${FILES_ORIGIN}/auth/cookie`, streamedInit))
+    expect(streamed.status).toBe(413)
+    expect(streamed.headers.get("set-cookie")).toBeNull()
+  })
+
+  it("clears the cookie on sign-out for the app origin only", async () => {
+    const world = setup()
+    const remove = (origin: string | null) =>
+      world.request("/auth/cookie", {
+        method: "DELETE",
+        headers: origin === null ? {} : { origin },
+      })
+
+    const cleared = await remove(APP_ORIGIN)
+    expect(cleared.status).toBe(204)
+    expect(cleared.headers.get("access-control-allow-origin")).toBe(APP_ORIGIN)
+    expect(cleared.headers.get("access-control-allow-credentials")).toBe("true")
+    expect(cleared.headers.get("cache-control")).toBe("no-store")
+    const cookie = cleared.headers.get("set-cookie")!
+    expect(cookie).toMatch(new RegExp(`^${MEDIA_COOKIE_NAME}=;`))
+    expect(cookie).toContain("Max-Age=0")
+    expect(cookie).toContain("Path=/")
+    expect(cookie).toContain("HttpOnly")
+    expect(cookie).toContain("Secure")
+    expect(cookie).not.toMatch(/domain=/i)
+
+    for (const origin of ["https://evil.test", null]) {
+      const refused = await remove(origin)
+      expect(refused.status).toBe(403)
+      expect(refused.headers.get("set-cookie")).toBeNull()
+    }
+  })
 })
 
 describe("local upload receiver", () => {
@@ -707,7 +884,9 @@ describe("local upload receiver", () => {
     expect(allowed.status).toBe(204)
     expect(allowed.headers.get("access-control-allow-origin")).toBe(APP_ORIGIN)
     expect(allowed.headers.get("access-control-allow-methods")).toBe("PUT, OPTIONS")
-    expect(allowed.headers.get("access-control-allow-headers")).toBe("Content-Type, Content-Length")
+    expect(allowed.headers.get("access-control-allow-headers")).toBe(
+      "Content-Type, Content-Length, If-None-Match"
+    )
     expect(allowed.headers.get("access-control-allow-credentials")).toBeNull()
     expect(allowed.headers.get("vary")).toBe("Origin")
     expect(allowed.headers.get("cache-control")).toBe("no-store")
@@ -778,7 +957,7 @@ describe("local upload receiver", () => {
     sameLengthHtml.set(HTML.subarray(0, PNG_640x480.length))
 
     const replay = await put(world, tokenOf(uploadUrl), sameLengthHtml, { origin: APP_ORIGIN })
-    expect(replay.status).toBe(409)
+    expect(replay.status).toBe(412)
     expect(replay.headers.get("cache-control")).toBe("no-store")
     expect(replay.headers.get("access-control-allow-origin")).toBe(APP_ORIGIN)
 
@@ -797,13 +976,28 @@ describe("local upload receiver", () => {
 
     expect((await put(world, token, PNG_640x480.subarray(0, 10))).status).toBe(400)
     expect((await put(world, token, PNG_640x480)).status).toBe(204)
-    expect((await put(world, token, PNG_640x480)).status).toBe(409)
+    expect((await put(world, token, PNG_640x480)).status).toBe(412)
 
     const { file } = await finalizeUpload(world.serviceDeps, {
       workspaceId: world.workspaceA,
       fileId: prepared.fileId,
     })
     expect(file).toMatchObject({ status: "ready", mimeType: "image/png", width: 640 })
+  })
+
+  it("answers a PUT racing an unpublished upload with a retryable 409, not 412", async () => {
+    const world = setup()
+    const prepared = await world.prepare(world.workspaceA, { sizeBytes: PNG_640x480.length })
+    const blobPath = join(world.blobStore.dir, prepared.storageKey)
+    mkdirSync(dirname(blobPath), { recursive: true })
+    writeFileSync(blobPath, PNG_640x480.subarray(0, 8))
+
+    expect(await world.blobStore.head(prepared.storageKey)).toBeNull()
+    const response = await put(world, tokenOf(prepared.uploadUrl), PNG_640x480, {
+      origin: APP_ORIGIN,
+    })
+    expect(response.status).toBe(409)
+    expect(response.headers.get("access-control-allow-origin")).toBe(APP_ORIGIN)
   })
 
   it("is switched off when S3 storage is configured", async () => {

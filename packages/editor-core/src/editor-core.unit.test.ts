@@ -119,7 +119,7 @@ describe("core schema", () => {
   it("builds every node and mark from the core specs", () => {
     expect(Object.keys(coreNodes)).toEqual(Object.keys(coreNodeSpecs))
     expect(Object.keys(coreMarks)).toEqual(Object.keys(coreMarkSpecs))
-    expect(SCHEMA_VERSION).toBe(1)
+    expect(SCHEMA_VERSION).toBe(2)
   })
 
   it("round-trips every node and mark through Yjs unchanged", () => {
@@ -303,18 +303,18 @@ describe("version gate", () => {
     ).toBe(0)
   })
 
-  it("derives content for v1 and refuses a doc stamped v2", () => {
+  it("derives content up to its own version and refuses a newer stamp", () => {
     const ydoc = docFromUpdates(titledContentUpdate("Gated", "Body"))
-    stampSchemaVersion(ydoc, 1)
+    stampSchemaVersion(ydoc, SCHEMA_VERSION)
     expect(deriveContentFromYDoc(ydoc)).toEqual({
       title: "Gated",
       excerpt: "Body",
       mentions: [],
       fileRefs: [],
     })
-    ydoc.getMap(META_MAP).set(versionKey(2), true)
+    ydoc.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true)
     expect(deriveContentFromYDoc(ydoc)).toBeNull()
-    expect(deriveContentFromYDoc(ydoc, 2)).not.toBeNull()
+    expect(deriveContentFromYDoc(ydoc, SCHEMA_VERSION + 1)).not.toBeNull()
   })
 
   it("derives empty content from an empty doc", () => {
@@ -411,6 +411,6 @@ describe("file blocks", () => {
       { fileId: "f-2", blockId: "b-nested" },
       { fileId: "f-3", blockId: null },
     ])
-    expect(SCHEMA_VERSION).toBe(1)
+    expect(SCHEMA_VERSION).toBe(2)
   })
 })

@@ -1,7 +1,11 @@
 import type { Node } from "prosemirror-model"
 import { NodeSelection } from "prosemirror-state"
 import type { EditorView, NodeView } from "prosemirror-view"
-import { formatFileSize, thumbhashToDataUrl } from "@/files/image-meta"
+import {
+  formatFileSize,
+  isPreviewableImageSize,
+  thumbhashToDataUrl,
+} from "@/files/image-meta"
 import type { FileBlockState, FileBridge } from "./file-bridge"
 
 type GetPos = () => number | undefined
@@ -72,6 +76,7 @@ const errorText = (state: FileBlockState) =>
 
 const statusLabel = (state: FileBlockState) => {
   if (state.status === "uploading") return `Uploading… ${state.progress}%`
+  if (state.status === "pending") return "Uploading…"
   if (state.status === "loading") return "Loading…"
   if (state.status === "missing") return "This file is no longer available."
   if (state.status === "error") return errorText(state)
@@ -82,6 +87,22 @@ const statusLabel = (state: FileBlockState) => {
     .filter(Boolean)
     .join(" · ")
 }
+
+const oversizedLabel = (state: FileBlockState) =>
+  [
+    state.filename,
+    [
+      state.width === null || state.height === null
+        ? null
+        : `${state.width} × ${state.height}`,
+      state.sizeBytes === null ? null : formatFileSize(state.sizeBytes),
+    ]
+      .filter(Boolean)
+      .join(" · "),
+    "Image too large to preview inline",
+  ]
+    .filter(Boolean)
+    .join("\n")
 
 // Shared by both blocks: the caption, the remove action and keeping the editor out of controls.
 abstract class FileBlockViewBase implements NodeView {
@@ -154,15 +175,14 @@ abstract class FileBlockViewBase implements NodeView {
     this.view.focus()
   }
 
+  // Removing goes through the document like Backspace, so the file drop plugin holds the
+  // upload for the Undo grace and Undo brings the block back with its retry intact.
   protected removeBlock() {
     const pos = this.getPos()
-    const fileId = this.fileId
-    if (pos !== undefined && this.view.editable) {
-      this.view.dispatch(
-        this.view.state.tr.delete(pos, pos + this.node.nodeSize)
-      )
-    }
-    if (fileId) this.bridge.clearUpload(fileId)
+    if (pos === undefined || !this.view.editable) return
+    this.view.dispatch(
+      this.view.state.tr.delete(pos, pos + this.node.nodeSize)
+    )
   }
 
   protected renderCaption() {
@@ -215,6 +235,8 @@ class ImageBlockView extends FileBlockViewBase {
   private downloadLink: HTMLAnchorElement
   private retryButton: HTMLButtonElement
   private loadedSrc: string | null = null
+  // One reload per address after a fresh media session, so a dead file never loops.
+  private reloadedSrc: string | null = null
 
   constructor(
     node: Node,
@@ -238,9 +260,15 @@ class ImageBlockView extends FileBlockViewBase {
     this.image.className =
       "absolute inset-0 size-full object-contain opacity-0 transition-opacity duration-300 data-loaded:opacity-100"
     this.image.addEventListener("load", () => {
-      this.loadedSrc = this.image.getAttribute("src")
+      const src = this.image.getAttribute("src")
+      this.loadedSrc = src
       this.image.toggleAttribute("data-loaded", true)
+      const fileId = this.fileId
+      if (src !== null && !src.startsWith("blob:") && fileId) {
+        this.bridge.releaseUpload(fileId)
+      }
     })
+    this.image.addEventListener("error", () => void this.reloadAfterRefresh())
 
     this.progress = document.createElement("div")
     this.progress.className =
@@ -251,7 +279,7 @@ class ImageBlockView extends FileBlockViewBase {
 
     this.notice = document.createElement("div")
     this.notice.className =
-      "absolute inset-0 flex items-center justify-center p-4 text-center text-sm text-muted-foreground"
+      "absolute inset-0 flex items-center justify-center p-4 text-center text-sm whitespace-pre-line text-muted-foreground"
 
     this.failureText = document.createElement("span")
     this.retryButton = actionButton(ICONS.retry, "Retry upload", () =>
@@ -286,6 +314,17 @@ class ImageBlockView extends FileBlockViewBase {
     this.start()
   }
 
+  // An expired or missing media cookie fails the image; a fresh session usually fixes it.
+  private async reloadAfterRefresh() {
+    const src = this.image.getAttribute("src")
+    if (src === null || src.startsWith("blob:") || this.reloadedSrc === src) return
+    this.reloadedSrc = src
+    await this.bridge.refreshMedia().catch(() => undefined)
+    if (this.image.getAttribute("src") !== src) return
+    this.image.removeAttribute("src")
+    this.image.src = src
+  }
+
   protected render() {
     const state = this.state
     this.dom.dataset.blockId = (this.node.attrs.id as string | null) ?? ""
@@ -293,14 +332,20 @@ class ImageBlockView extends FileBlockViewBase {
     const width = state?.width ?? null
     const height = state?.height ?? null
     const sized = width !== null && height !== null
-    // The box takes the picture's exact shape before a pixel arrives, never wider than it.
-    this.frame.style.aspectRatio = sized ? `${width} / ${height}` : ""
+    const previewSuppressed =
+      state?.status === "ready" &&
+      state.previewUrl === null &&
+      !isPreviewableImageSize(width, height)
+    // The box takes the picture's exact shape before a pixel arrives, never wider than it. A
+    // picture that will never be drawn gets a plain frame, since a 60,000 × 50 shape is 1 px tall.
+    const shaped = sized && !previewSuppressed
+    this.frame.style.aspectRatio = shaped ? `${width} / ${height}` : ""
     this.frame.style.maxWidth = displayWidth
       ? `${displayWidth}px`
-      : sized
+      : shaped
         ? `${width}px`
         : ""
-    this.frame.classList.toggle("min-h-40", !sized)
+    this.frame.classList.toggle("min-h-40", !shaped)
 
     const placeholder = thumbhashToDataUrl(state?.thumbhash)
     this.frame.style.backgroundImage =
@@ -330,9 +375,11 @@ class ImageBlockView extends FileBlockViewBase {
     const notice =
       state === null
         ? "No image"
-        : state.status === "missing"
+        : state.status === "missing" || state.status === "pending"
           ? statusLabel(state)
-          : null
+          : previewSuppressed
+            ? oversizedLabel(state)
+            : null
     this.notice.classList.toggle("hidden", notice === null)
     this.notice.textContent = notice ?? ""
 

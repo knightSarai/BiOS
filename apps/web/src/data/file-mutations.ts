@@ -16,9 +16,8 @@ const useAttachFile = (workspace: string) =>
   useOptimisticMutation({
     mutationFn: (link: FileLink) =>
       dataClient.files.attach.mutate({ workspace, ...link }),
-    invalidates: ({ ownerKey }) => [
-      dataKeys.fileOwnerList(workspace, ownerKey),
-    ],
+    // Other trays show whether the file is used elsewhere, so they are read again too.
+    invalidates: () => [dataKeys.fileOwnerLists(workspace)],
   })
 
 const useDetachFile = (workspace: string) =>
@@ -30,9 +29,7 @@ const useDetachFile = (workspace: string) =>
         rows.filter((row) => row.file.id !== fileId)
       ),
     ],
-    invalidates: ({ ownerKey }) => [
-      dataKeys.fileOwnerList(workspace, ownerKey),
-    ],
+    invalidates: () => [dataKeys.fileOwnerLists(workspace)],
   })
 
 const useReorderOwnerFiles = (workspace: string) =>
@@ -54,11 +51,12 @@ const useReorderOwnerFiles = (workspace: string) =>
     ],
   })
 
-// A deleted file drops out of every tray and lookup, so every file query is read again.
+// A deleted file drops out of every tray and lookup, so every file query is read again. A
+// refusal because the file is used elsewhere rolls back, and the reread tray hides Delete.
 const useDeleteFile = (workspace: string) =>
   useOptimisticMutation({
-    mutationFn: ({ id }: { id: string }) =>
-      dataClient.files.delete.mutate({ workspace, id }),
+    mutationFn: ({ id, onlyOwnerKey }: { id: string; onlyOwnerKey: FileOwnerKey }) =>
+      dataClient.files.delete.mutate({ workspace, id, onlyOwnerKey }),
     patches: ({ id }) => [
       patch<OwnerFiles>(dataKeys.fileOwnerLists(workspace), (rows) =>
         rows.filter((row) => row.file.id !== id)

@@ -91,10 +91,11 @@ export const handleFileGcPost = async (request: Request, deps: FileGcDeps = {}) 
     registry: deps.registry ?? workspaceRegistry,
     blobStore: deps.blobStore ?? defaultBlobStore,
   }
-  const workspaceIds =
-    body.data.workspaceId !== undefined
-      ? [body.data.workspaceId]
-      : await (deps.listWorkspaceIds ?? listAllWorkspaceIds)()
+  const knownIds = await (deps.listWorkspaceIds ?? listAllWorkspaceIds)()
+  const requestedId = body.data.workspaceId
+  // Acquiring an unknown id would create its database, so a typo never gets that far.
+  if (requestedId !== undefined && !knownIds.includes(requestedId)) return status(404)
+  const workspaceIds = requestedId !== undefined ? [requestedId] : knownIds
 
   const results: FileGcOutcome[] = []
   for (const workspaceId of workspaceIds) {

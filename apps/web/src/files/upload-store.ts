@@ -8,11 +8,12 @@ import {
 import type { QueryClient } from "@tanstack/react-query"
 import { atom, type createStore } from "jotai"
 import { dataKeys } from "@/data/keys"
-import { getUserFacingErrorMessage } from "@/lib/errors"
+import { getUserFacingErrorMessage, isTRPCClientError } from "@/lib/errors"
 import { trpcClient } from "@/trpc/client"
 import {
   extractImageMeta,
-  isInlineImageMime,
+  inspectImage,
+  type ImageInspection,
   type ImageMeta,
 } from "./image-meta"
 
@@ -34,6 +35,8 @@ type FileUploadEntry = {
   thumbhash?: string
   error?: string
   retry?: () => void
+  // Stops the request in flight; the entry's File and retry go with the entry when it's cleared.
+  cancel: () => void
 }
 
 type PreparedUpload = Awaited<
@@ -52,15 +55,13 @@ type UploadFileOptions = {
   attachToOwner?: FileOwner
   // Waits for an earlier file in the same batch before finalizing so tray order matches selection order.
   beforeFinalize?: Promise<unknown>
-  // An expired upload URL can't be minted again for the same id, so retry moves to a new one.
+  // A conflict on the id (another device took it) moves the upload to a new one.
   onFileIdChange?: (from: string, to: string) => void
 }
 
 const OCTET_STREAM = "application/octet-stream"
 // A PUT that starts this close to expiry may be cut off before the bytes land.
 const UPLOAD_URL_MARGIN_SECONDS = 30
-// Storage refuses to overwrite a key (S3 412, local 409): an earlier PUT whose answer was lost may have landed, so finalize decides.
-const ALREADY_STORED_STATUSES: ReadonlySet<number> = new Set([409, 412])
 
 const fileUploadsAtom = atom<Record<string, FileUploadEntry>>({})
 
@@ -79,6 +80,7 @@ const clearUploadEntry = (store: Store, fileId: string) => {
   const entries = store.get(fileUploadsAtom)
   const entry = entries[fileId]
   if (!entry) return
+  entry.cancel()
   if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl)
   store.set(
     fileUploadsAtom,
@@ -91,7 +93,7 @@ const isUnexpired = (prepared: PreparedUpload) =>
   UPLOAD_URL_MARGIN_SECONDS
 
 class UploadRequestError extends Error {
-  constructor(status: number) {
+  constructor(readonly status: number) {
     super(
       status === 0
         ? "The upload couldn't reach the server."
@@ -101,14 +103,33 @@ class UploadRequestError extends Error {
   }
 }
 
+class UploadCanceledError extends Error {
+  constructor() {
+    super("The upload was canceled.")
+    this.name = "UploadCanceledError"
+  }
+}
+
+// Local storage and S3's If-None-Match both answer 412 when bytes already sit at the key; a 409
+// is a passing conflict and gets retried like any other failure.
+const ALREADY_STORED = 412
+
+type PutOutcome = "stored" | "already-stored"
+
 // fetch can't report upload progress, so the bytes go through XMLHttpRequest.
 const putBytes = (
   prepared: PreparedUpload,
   file: File,
-  onProgress: (progress: number) => void
+  onProgress: (progress: number) => void,
+  signal: AbortSignal
 ) =>
-  new Promise<"stored" | "already-stored">((resolve, reject) => {
+  new Promise<PutOutcome>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new UploadCanceledError())
+      return
+    }
     const request = new XMLHttpRequest()
+    signal.addEventListener("abort", () => request.abort(), { once: true })
     request.open(prepared.method, prepared.uploadUrl)
     for (const [name, value] of Object.entries(prepared.headers)) {
       // The browser sets Content-Length itself and refuses a script that tries to.
@@ -124,12 +145,13 @@ const putBytes = (
     })
     request.addEventListener("load", () => {
       if (request.status >= 200 && request.status < 300) resolve("stored")
-      else if (ALREADY_STORED_STATUSES.has(request.status))
-        resolve("already-stored")
+      else if (request.status === ALREADY_STORED) resolve("already-stored")
       else reject(new UploadRequestError(request.status))
     })
     request.addEventListener("error", () => reject(new UploadRequestError(0)))
-    request.addEventListener("abort", () => reject(new UploadRequestError(0)))
+    request.addEventListener("abort", () =>
+      reject(signal.aborted ? new UploadCanceledError() : new UploadRequestError(0))
+    )
     request.send(file)
   })
 
@@ -137,6 +159,16 @@ const errorMessageOf = (error: unknown) =>
   error instanceof UploadRequestError
     ? error.message
     : getUserFacingErrorMessage(error)
+
+const isIdConflict = (error: unknown) =>
+  isTRPCClientError(error) && error.data?.code === "CONFLICT"
+
+const isBadRequest = (error: unknown) =>
+  isTRPCClientError(error) && error.data?.code === "BAD_REQUEST"
+
+// A file the server refuses by size or type is refused again on retry, so no Retry is offered.
+const isRetryable = (error: unknown, stage: "prepare" | "upload" | "finalize") =>
+  !(stage === "prepare" && isBadRequest(error))
 
 const uploadFile = ({
   store,
@@ -150,14 +182,25 @@ const uploadFile = ({
 }: UploadFileOptions) => {
   const filename = file.name || "file"
   const mimeType = file.type || OCTET_STREAM
-  const objectUrl = isInlineImageMime(mimeType)
-    ? URL.createObjectURL(file)
-    : null
-  const metaPromise = extractImageMeta(file)
+  const inspection = inspectImage(file)
+  const metaPromise = inspection.then((inspected) => extractImageMeta(file, inspected))
+  const controller = new AbortController()
+  const { signal } = controller
 
   let fileId = requestedId ?? uuidV7()
   let prepared: PreparedUpload | null = null
   let uploaded = false
+  // Bytes found already stored at the key were not checked by this client; if finalize then
+  // refuses them, the retry starts over on a fresh id instead of finalizing them again.
+  let storedByEarlierAttempt = false
+  let needsFreshId = false
+
+  // The preview is drawn by the browser, so it only exists for an image safe to decode.
+  const showPreview = (inspected: ImageInspection | null) => {
+    if (inspected?.plan !== "decode" || !store.get(fileUploadsAtom)[fileId]) return
+    const objectUrl = URL.createObjectURL(file)
+    updateEntry(store, fileId, (entry) => ({ ...entry, objectUrl }))
+  }
 
   const showMeta = (meta: ImageMeta | null) => {
     if (!meta) return
@@ -179,10 +222,37 @@ const uploadFile = ({
     fileId = to
     prepared = null
     uploaded = false
+    storedByEarlierAttempt = false
+    needsFreshId = false
     onFileIdChange?.(from, to)
   }
 
+  // The same id is asked for again on retry: the server hands back a fresh URL for the row
+  // it already holds, so a lost response never strands the block on a dead id.
+  const prepare = async () => {
+    const input = {
+      workspace: workspaceSlug,
+      filename,
+      mimeType,
+      sizeBytes: file.size,
+    }
+    try {
+      return await trpcClient.files.prepareUpload.mutate(
+        { ...input, id: fileId },
+        { signal }
+      )
+    } catch (error) {
+      if (!isIdConflict(error)) throw error
+      moveToFreshId()
+      return trpcClient.files.prepareUpload.mutate(
+        { ...input, id: fileId },
+        { signal }
+      )
+    }
+  }
+
   const run = async (): Promise<FinalizedUpload> => {
+    let stage: "prepare" | "upload" | "finalize" = "prepare"
     updateEntry(store, fileId, (entry) => ({
       ...entry,
       status: "uploading",
@@ -191,35 +261,37 @@ const uploadFile = ({
       retry: undefined,
     }))
     try {
-      if (prepared && !uploaded && !isUnexpired(prepared)) moveToFreshId()
-      if (!prepared) {
-        prepared = await trpcClient.files.prepareUpload.mutate({
-          workspace: workspaceSlug,
-          id: fileId,
-          filename,
-          mimeType,
-          sizeBytes: file.size,
-        })
-      }
+      if (needsFreshId) moveToFreshId()
+      if (prepared && !uploaded && !isUnexpired(prepared)) prepared = null
+      if (!prepared) prepared = await prepare()
       const target = prepared
+      stage = "upload"
       if (!uploaded) {
-        const outcome = await putBytes(target, file, (progress) =>
-          updateEntry(store, fileId, (entry) => ({ ...entry, progress }))
+        const outcome = await putBytes(
+          target,
+          file,
+          (progress) =>
+            updateEntry(store, fileId, (entry) => ({ ...entry, progress })),
+          signal
         )
-        // A refused overwrite stays retryable: if finalize then finds no bytes, retry PUTs again.
-        uploaded = outcome === "stored"
+        uploaded = true
+        storedByEarlierAttempt = outcome === "already-stored"
       }
+      stage = "finalize"
       const meta = await metaPromise
       if (beforeFinalize) await beforeFinalize.catch(() => undefined)
-      const finalized = await trpcClient.files.finalizeUpload.mutate({
-        workspace: workspaceSlug,
-        fileId,
-        ...(meta && { width: meta.width, height: meta.height }),
-        ...(meta?.thumbhash !== undefined && { thumbhash: meta.thumbhash }),
-        ...(attachToOwner && { attachToOwner }),
-      })
+      const finalized = await trpcClient.files.finalizeUpload.mutate(
+        {
+          workspace: workspaceSlug,
+          fileId,
+          ...(meta && { width: meta.width, height: meta.height }),
+          ...(meta?.thumbhash !== undefined && { thumbhash: meta.thumbhash }),
+          ...(attachToOwner && { attachToOwner }),
+        },
+        { signal }
+      )
       const detailKey = dataKeys.fileDetail(workspaceSlug, finalized.file.id)
-      // A lookup sent while the row was still pending would answer null over the ready row.
+      // A lookup sent while the row was still pending would answer with the pending row.
       await queryClient.cancelQueries({ queryKey: detailKey })
       queryClient.setQueryData(detailKey, finalized.file)
       if (attachToOwner) {
@@ -227,6 +299,15 @@ const uploadFile = ({
         await queryClient.invalidateQueries({
           queryKey: dataKeys.fileOwnerLists(workspaceSlug),
         })
+        if (!finalized.attached) {
+          updateEntry(store, fileId, (entry) => ({
+            ...entry,
+            status: "error",
+            error: "The file uploaded, but this item no longer exists to attach it to.",
+            retry: undefined,
+          }))
+          return finalized
+        }
         clearUploadEntry(store, fileId)
         return finalized
       }
@@ -237,12 +318,19 @@ const uploadFile = ({
       }))
       return finalized
     } catch (error) {
-      updateEntry(store, fileId, (entry) => ({
-        ...entry,
-        status: "error",
-        error: errorMessageOf(error),
-        retry: () => void run().catch(() => undefined),
-      }))
+      if (stage === "finalize" && storedByEarlierAttempt && isBadRequest(error)) {
+        needsFreshId = true
+      }
+      // A canceled upload's entry is already gone; nothing is left to show the error on.
+      if (!signal.aborted) {
+        const retryable = isRetryable(error, stage)
+        updateEntry(store, fileId, (entry) => ({
+          ...entry,
+          status: "error",
+          error: errorMessageOf(error),
+          retry: retryable ? () => void run().catch(() => undefined) : undefined,
+        }))
+      }
       throw error
     }
   }
@@ -256,14 +344,16 @@ const uploadFile = ({
       sizeBytes: file.size,
       status: "uploading",
       progress: 0,
-      objectUrl,
+      objectUrl: null,
+      cancel: () => controller.abort(),
       ...(attachToOwner && { ownerKey: fileOwnerKeyOf(attachToOwner) }),
     },
   })
+  void inspection.then(showPreview)
   void metaPromise.then(showMeta)
 
   return { fileId, done: run() }
 }
 
-export { clearUploadEntry, fileUploadsAtom, uploadFile }
+export { clearUploadEntry, fileUploadsAtom, UploadCanceledError, uploadFile }
 export type { FileUploadEntry, FileUploadStatus, UploadFileOptions }

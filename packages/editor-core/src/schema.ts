@@ -1,6 +1,7 @@
 import { Schema, type MarkSpec, type NodeSpec } from "prosemirror-model"
 
-const SCHEMA_VERSION = 1
+// 2 added the image and file blocks; a version-1 client must not open a body that has them.
+const SCHEMA_VERSION = 2
 
 const blockId = { id: { default: null as string | null } }
 

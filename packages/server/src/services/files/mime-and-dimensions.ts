@@ -166,7 +166,7 @@ export const MAX_IMAGE_DIMENSION = 65535
 
 export type ImageDimensions = { width: number; height: number }
 
-const withinBounds = (width: number, height: number): ImageDimensions | null =>
+const withinBounds = ({ width, height }: ImageDimensions): ImageDimensions | null =>
   Number.isInteger(width) &&
   Number.isInteger(height) &&
   width >= 1 &&
@@ -175,6 +175,8 @@ const withinBounds = (width: number, height: number): ImageDimensions | null =>
   height <= MAX_IMAGE_DIMENSION
     ? { width, height }
     : null
+
+const sides = (width: number, height: number): ImageDimensions => ({ width, height })
 
 const u16be = (bytes: Uint8Array, offset: number) => (bytes[offset]! << 8) | bytes[offset + 1]!
 const u16le = (bytes: Uint8Array, offset: number) => bytes[offset]! | (bytes[offset + 1]! << 8)
@@ -189,19 +191,19 @@ const u32be = (bytes: Uint8Array, offset: number) =>
 
 const pngDimensions = (bytes: Uint8Array) => {
   if (bytes.length < 24 || ascii(bytes, 12, 16) !== "IHDR") return null
-  return withinBounds(u32be(bytes, 16), u32be(bytes, 20))
+  return sides(u32be(bytes, 16), u32be(bytes, 20))
 }
 
 const gifDimensions = (bytes: Uint8Array) => {
   if (bytes.length < 10) return null
-  return withinBounds(u16le(bytes, 6), u16le(bytes, 8))
+  return sides(u16le(bytes, 6), u16le(bytes, 8))
 }
 
 const webpDimensions = (bytes: Uint8Array) => {
   const chunk = ascii(bytes, 12, 16)
   if (chunk === "VP8 ") {
     if (bytes.length < 30 || !matches(bytes, [0x9d, 0x01, 0x2a], 23)) return null
-    return withinBounds(u16le(bytes, 26) & 0x3fff, u16le(bytes, 28) & 0x3fff)
+    return sides(u16le(bytes, 26) & 0x3fff, u16le(bytes, 28) & 0x3fff)
   }
   if (chunk === "VP8L") {
     if (bytes.length < 25 || bytes[20] !== 0x2f) return null
@@ -209,14 +211,14 @@ const webpDimensions = (bytes: Uint8Array) => {
     const b1 = bytes[22]!
     const b2 = bytes[23]!
     const b3 = bytes[24]!
-    return withinBounds(
+    return sides(
       1 + (((b1 & 0x3f) << 8) | b0),
       1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6))
     )
   }
   if (chunk === "VP8X") {
     if (bytes.length < 30) return null
-    return withinBounds(1 + u24le(bytes, 24), 1 + u24le(bytes, 27))
+    return sides(1 + u24le(bytes, 24), 1 + u24le(bytes, 27))
   }
   return null
 }
@@ -226,8 +228,48 @@ const JPEG_SOF_MARKERS = new Set([
 ])
 const JPEG_STANDALONE_MARKERS = new Set([0x01, 0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8])
 
+const u32le = (bytes: Uint8Array, offset: number) =>
+  (bytes[offset]! |
+    (bytes[offset + 1]! << 8) |
+    (bytes[offset + 2]! << 16) |
+    (bytes[offset + 3]! << 24)) >>>
+  0
+
+const EXIF_HEADER = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00]
+const EXIF_ORIENTATION_TAG = 0x0112
+const EXIF_SHORT_TYPE = 3
+const IFD_ENTRY_BYTES = 12
+
+// Reads IFD0's Orientation tag from an APP1 segment; every read stays inside [start, end).
+const exifOrientation = (bytes: Uint8Array, start: number, end: number): number | null => {
+  if (start + EXIF_HEADER.length + 8 > end || !matches(bytes, EXIF_HEADER, start)) return null
+  const tiff = start + EXIF_HEADER.length
+  const order = u16be(bytes, tiff)
+  if (order !== 0x4949 && order !== 0x4d4d) return null
+  const littleEndian = order === 0x4949
+  const u16 = (offset: number) => (littleEndian ? u16le(bytes, offset) : u16be(bytes, offset))
+  const u32 = (offset: number) => (littleEndian ? u32le(bytes, offset) : u32be(bytes, offset))
+  if (u16(tiff + 2) !== 42) return null
+  const ifd = tiff + u32(tiff + 4)
+  if (ifd + 2 > end) return null
+  const entries = u16(ifd)
+  for (let index = 0; index < entries; index += 1) {
+    const entry = ifd + 2 + index * IFD_ENTRY_BYTES
+    if (entry + IFD_ENTRY_BYTES > end) return null
+    if (u16(entry) !== EXIF_ORIENTATION_TAG) continue
+    if (u16(entry + 2) !== EXIF_SHORT_TYPE || u32(entry + 4) !== 1) return null
+    return u16(entry + 8)
+  }
+  return null
+}
+
+// Orientations 5 to 8 rotate by a quarter turn, so browsers draw the image with its sides swapped.
+const swapsSides = (orientation: number | null) =>
+  orientation !== null && orientation >= 5 && orientation <= 8
+
 const jpegDimensions = (bytes: Uint8Array) => {
   let offset = 2
+  let orientation: number | null = null
   while (offset + 1 < bytes.length) {
     if (bytes[offset] !== 0xff) return null
     let marker = bytes[offset + 1]!
@@ -241,9 +283,14 @@ const jpegDimensions = (bytes: Uint8Array) => {
     if (offset + 2 > bytes.length) return null
     const length = u16be(bytes, offset)
     if (length < 2) return null
+    if (marker === 0xe1 && orientation === null) {
+      orientation = exifOrientation(bytes, offset + 2, Math.min(offset + length, bytes.length))
+    }
     if (JPEG_SOF_MARKERS.has(marker)) {
       if (offset + 7 > bytes.length) return null
-      return withinBounds(u16be(bytes, offset + 5), u16be(bytes, offset + 3))
+      const width = u16be(bytes, offset + 5)
+      const height = u16be(bytes, offset + 3)
+      return swapsSides(orientation) ? sides(height, width) : sides(width, height)
     }
     offset += length
   }
@@ -271,7 +318,7 @@ const findIspe = (bytes: Uint8Array, start: number, end: number): ImageDimension
     const boxEnd = Math.min(offset + size, end)
     if (type === "ispe") {
       if (offset + header + 12 > end) return null
-      return withinBounds(
+      return sides(
         u32be(bytes, offset + header + 4),
         u32be(bytes, offset + header + 8)
       )
@@ -289,7 +336,8 @@ const findIspe = (bytes: Uint8Array, start: number, end: number): ImageDimension
 const avifDimensions = (bytes: Uint8Array) =>
   findIspe(bytes, 0, Math.min(bytes.length, SNIFF_BYTES))
 
-export const parseImageDimensions = (
+// What the header declares, however large; parseImageDimensions keeps only sizes the app stores.
+export const readImageDimensions = (
   bytes: Uint8Array,
   mimeType: string
 ): ImageDimensions | null => {
@@ -309,9 +357,18 @@ export const parseImageDimensions = (
   }
 }
 
+export const parseImageDimensions = (
+  bytes: Uint8Array,
+  mimeType: string
+): ImageDimensions | null => {
+  const declared = readImageDimensions(bytes, mimeType)
+  return declared === null ? null : withinBounds(declared)
+}
+
 export const SANDBOX_CSP = "default-src 'none'; sandbox"
 export const PDF_CSP = "default-src 'none'; object-src 'self'"
-export const FILE_CACHE_CONTROL = "private, max-age=31536000, immutable"
+// Bytes behind a login must not outlive sign-out, an account switch or a GC purge in any cache.
+export const FILE_CACHE_CONTROL = "private, no-store"
 
 export type FileDisposition = "inline" | "attachment"
 
@@ -334,22 +391,24 @@ export const contentDisposition = (disposition: FileDisposition, filename?: stri
   return `${disposition}; filename="${asciiFallbackFilename(cleaned)}"; filename*=UTF-8''${rfc5987(cleaned)}`
 }
 
-// Inline PDFs run without a sandbox, so only a dedicated files origin may serve them inline.
+// A PDF viewer runs with the page's origin, so a PDF opens inline only from an origin that
+// holds nothing but files; anywhere else it downloads under a sandbox.
 export const fileServingPolicy = (
   mimeType: string,
   options: { download?: boolean; filename?: string; isolatedOrigin?: boolean } = {}
 ) => {
   const normalized = normalizeMimeType(mimeType) ?? OCTET_STREAM
-  const isolatedPdf = normalized === PDF && options.isolatedOrigin === true
-  const inlineAllowed = SAFE_INLINE_TYPES.has(normalized) && (normalized !== PDF || isolatedPdf)
+  const isPdf = normalized === PDF
+  const inlineAllowed =
+    SAFE_INLINE_TYPES.has(normalized) && (!isPdf || options.isolatedOrigin === true)
   const disposition: FileDisposition =
     inlineAllowed && options.download !== true ? "inline" : "attachment"
-  const csp = isolatedPdf ? PDF_CSP : SANDBOX_CSP
+  const csp = isPdf && disposition === "inline" ? PDF_CSP : SANDBOX_CSP
   return {
     disposition,
     headers: {
       // A declared text/javascript or text/css would otherwise be a valid same-origin script or stylesheet.
-      "Content-Type": inlineAllowed ? normalized : OCTET_STREAM,
+      "Content-Type": SAFE_INLINE_TYPES.has(normalized) ? normalized : OCTET_STREAM,
       "Content-Disposition": contentDisposition(disposition, options.filename),
       "Content-Security-Policy": csp,
       "X-Content-Type-Options": "nosniff",

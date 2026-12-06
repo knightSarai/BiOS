@@ -1,3 +1,9 @@
+import {
+  MAX_IMAGE_DIMENSION,
+  readImageDimensions,
+  SNIFF_BYTES,
+  type ImageDimensions,
+} from "@knight-os/server/files/mime-and-dimensions"
 import { rgbaToThumbHash, thumbHashToDataURL } from "thumbhash"
 
 type ImageMeta = {
@@ -7,6 +13,11 @@ type ImageMeta = {
 }
 
 const THUMBHASH_MAX_SIDE = 100
+// A decoded bitmap costs four bytes a pixel, so a small file of huge dimensions can still
+// exhaust the tab's memory; those keep their header size and skip the thumbhash.
+const MAX_DECODE_PIXELS = 64_000_000
+// Without a readable header the pixel count is unknown, so only modest files get decoded.
+const MAX_BLIND_DECODE_BYTES = 20 * 1024 * 1024
 const SIZE_UNITS = ["B", "KB", "MB", "GB"] as const
 
 const INLINE_IMAGE_MIME_TYPES = new Set([
@@ -68,13 +79,69 @@ const thumbhashOf = (bitmap: ImageBitmap) => {
   return bytesToBase64(rgbaToThumbHash(width, height, pixels.data))
 }
 
-// Metadata only improves the placeholder, so a file the browser can't decode still uploads.
-const extractImageMeta = async (file: File): Promise<ImageMeta | null> => {
+// Someone else's upload arrives with only its stored size, so the same budget decides whether
+// the browser may fetch and draw it inline; unknown dimensions leave the browser to try.
+const isPreviewableImageSize = (width: number | null, height: number | null) =>
+  width === null ||
+  height === null ||
+  (width <= MAX_IMAGE_DIMENSION &&
+    height <= MAX_IMAGE_DIMENSION &&
+    width * height <= MAX_DECODE_PIXELS)
+
+type DecodePlan = "decode" | "header-only" | "skip"
+
+// "decode" is the only plan under which the browser may draw the file, preview included.
+const decodePlanOf = (
+  header: ImageDimensions | null,
+  sizeBytes: number
+): DecodePlan => {
+  if (header) {
+    if (header.width > MAX_IMAGE_DIMENSION || header.height > MAX_IMAGE_DIMENSION) return "skip"
+    return header.width * header.height > MAX_DECODE_PIXELS
+      ? "header-only"
+      : "decode"
+  }
+  return sizeBytes > MAX_BLIND_DECODE_BYTES ? "skip" : "decode"
+}
+
+const headerDimensionsOf = async (file: File) => {
+  try {
+    const bytes = new Uint8Array(
+      await file.slice(0, SNIFF_BYTES).arrayBuffer()
+    )
+    return readImageDimensions(bytes, file.type.trim().toLowerCase())
+  } catch {
+    return null
+  }
+}
+
+type ImageInspection = {
+  header: ImageDimensions | null
+  plan: DecodePlan
+}
+
+const inspectImage = async (file: File): Promise<ImageInspection | null> => {
   if (!isInlineImageMime(file.type)) return null
+  const header = await headerDimensionsOf(file)
+  return { header, plan: decodePlanOf(header, file.size) }
+}
+
+// Metadata only improves the placeholder, so a file the browser can't decode still uploads.
+const extractImageMeta = async (
+  file: File,
+  inspection: ImageInspection | null
+): Promise<ImageMeta | null> => {
+  if (!inspection || inspection.plan === "skip") return null
+  const { header, plan } = inspection
+  if (plan === "header-only" && header) {
+    return { width: header.width, height: header.height, thumbhash: undefined }
+  }
   let bitmap: ImageBitmap | null = null
   try {
+    // The bitmap applies EXIF orientation, as the header reading does, so the two agree.
     bitmap = await createImageBitmap(file)
-    const { width, height } = bitmap
+    const width = header?.width ?? bitmap.width
+    const height = header?.height ?? bitmap.height
     if (width < 1 || height < 1) return null
     let thumbhash: string | undefined
     try {
@@ -91,9 +158,12 @@ const extractImageMeta = async (file: File): Promise<ImageMeta | null> => {
 }
 
 export {
+  decodePlanOf,
   extractImageMeta,
+  inspectImage,
   formatFileSize,
   isInlineImageMime,
+  isPreviewableImageSize,
   thumbhashToDataUrl,
 }
-export type { ImageMeta }
+export type { ImageInspection, ImageMeta }

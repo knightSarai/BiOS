@@ -19,20 +19,27 @@ export const signCompactToken = (
   return `${encodedPayload}.${encodedSignature}`
 }
 
+export const MAX_TOKEN_LENGTH = 4096
+
+// Only the exact shape signCompactToken writes: padding, whitespace or a trailing "; Domain=…"
+// would otherwise decode to the same bytes and could ride into a Set-Cookie header.
+const COMPACT_TOKEN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
+
 export const verifyCompactToken = (
   purpose: TokenPurpose,
   token: string,
   secret: string
 ): unknown => {
+  if (token.length > MAX_TOKEN_LENGTH || !COMPACT_TOKEN.test(token)) return null
   const parts = token.split(".")
   if (parts.length !== 2) return null
   const [encodedPayload, encodedSignature] = parts as [string, string]
   if (!encodedPayload || !encodedSignature) return null
 
-  // Compared as text: base64url decoding skips stray characters, so a decoded comparison
-  // would accept a signature with anything appended, and the cookie exchange echoes the token.
-  const expected = Buffer.from(signature(purpose, encodedPayload, secret).toString("base64url"))
-  const actual = Buffer.from(encodedSignature)
+  const expected = signature(purpose, encodedPayload, secret)
+  const actual = Buffer.from(encodedSignature, "base64url")
+  // Unused low bits in the last character would let several spellings verify as one token.
+  if (actual.toString("base64url") !== encodedSignature) return null
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null
 
   try {

@@ -173,6 +173,19 @@ describe("file GC endpoint", () => {
     expect(results[1]?.error).toBeUndefined()
   })
 
+  it("answers 404 for an unknown workspace without opening a database", async () => {
+    const world = setup()
+    const acquire = vi.fn(world.registry.acquire)
+    const response = await gc(world, {
+      headers: world.bearer(GC_SECRET),
+      body: { workspaceId: "typo-workspace" },
+      deps: { registry: { acquire } },
+    })
+
+    expect(response.status).toBe(404)
+    expect(acquire).not.toHaveBeenCalled()
+  })
+
   it("purges expired pending uploads and files past the Undo window", async () => {
     const world = setup()
     const pending = await world.upload(world.workspaceA, { finalize: false })

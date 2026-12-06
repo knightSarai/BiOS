@@ -54,8 +54,13 @@ export const filesRouter = createDataRouter({
     ),
 
   delete: workspaceProcedure
-    .input(idInput)
-    .mutation(({ ctx, input }) => softDeleteFile(ctx.useCaseContext, { id: input.id })),
+    .input(idInput.extend({ onlyOwnerKey: fileOwnerKeySchema.optional() }))
+    .mutation(({ ctx, input }) =>
+      softDeleteFile(ctx.useCaseContext, {
+        id: input.id,
+        ...(input.onlyOwnerKey !== undefined && { onlyOwnerKey: input.onlyOwnerKey }),
+      })
+    ),
 
   restore: workspaceProcedure
     .input(idInput)

@@ -73,20 +73,56 @@ const setup = async () => {
 const idsOf = (rows: readonly { id: string }[]) => rows.map((row) => row.id).sort()
 
 describe("files.get and files.byIds", () => {
-  it("returns ready files and hides pending and deleted ones", async () => {
+  it("returns ready and pending files and hides deleted and purging ones", async () => {
     const { caller, file } = await setup()
     const ready = await file()
     const pending = await file({ status: "pending" })
+    const purging = await file({ status: "purging" })
     const deleted = await file()
     await caller.files.delete({ ...mine, id: deleted.id })
 
     expect(await caller.files.get({ ...mine, id: ready.id })).toEqual(ready)
-    expect(await caller.files.get({ ...mine, id: pending.id })).toBeNull()
+    expect(await caller.files.get({ ...mine, id: pending.id })).toEqual(pending)
+    expect(await caller.files.get({ ...mine, id: purging.id })).toBeNull()
     expect(await caller.files.get({ ...mine, id: deleted.id })).toBeNull()
     expect(
-      await caller.files.byIds({ ...mine, ids: [ready.id, pending.id, deleted.id, "missing"] })
-    ).toEqual([ready])
+      idsOf(
+        await caller.files.byIds({
+          ...mine,
+          ids: [ready.id, pending.id, purging.id, deleted.id, "missing"],
+        })
+      )
+    ).toEqual(idsOf([ready, pending]))
     expect(await caller.files.byIds({ ...mine, ids: [] })).toEqual([])
+  })
+
+  it("reads more ids than one statement can bind", async () => {
+    const { caller, file } = await setup()
+    const rows = []
+    for (let index = 0; index < 150; index += 1) rows.push(await file())
+
+    expect(
+      idsOf(await caller.files.byIds({ ...mine, ids: rows.map((row) => row.id) }))
+    ).toEqual(idsOf(rows))
+  })
+
+  it("treats a purging file as gone for every write", async () => {
+    const { caller, repos, owners, file } = await setup()
+    const purging = await file({ status: "purging" })
+    const ownerKey = fileOwnerKeyOf(owners.goal)
+
+    expect(await caller.files.attach({ ...mine, fileId: purging.id, ownerKey })).toBe(false)
+    expect(await caller.files.delete({ ...mine, id: purging.id })).toBe(false)
+    expect(await caller.files.restore({ ...mine, id: purging.id })).toBe(false)
+    expect(
+      await repos.files.markReady(purging.id, purging.storageKey, {
+        mimeType: "image/png",
+        sizeBytes: 1,
+        updatedAt: parseUtc(now()),
+      })
+    ).toBeNull()
+    expect(await repos.files.byIdIncludingDeleted(purging.id)).toBeNull()
+    expect(await repos.files.existsIncludingDeleted(purging.id)).toBe(true)
   })
 
   it("marks a pending file ready with verified metadata", async () => {
@@ -94,7 +130,14 @@ describe("files.get and files.byIds", () => {
     const pending = await file({ status: "pending", orphanedAt: daysAgo(1) })
     const updatedAt = parseUtc(now())
 
-    const ready = await repos.files.markReady(pending.id, {
+    expect(
+      await repos.files.markReady(pending.id, `${pending.storageKey}-other`, {
+        mimeType: "image/png",
+        sizeBytes: 1,
+        updatedAt,
+      })
+    ).toBeNull()
+    const ready = await repos.files.markReady(pending.id, pending.storageKey, {
       mimeType: "image/webp",
       sizeBytes: 2048,
       width: 10,
@@ -115,8 +158,14 @@ describe("files.get and files.byIds", () => {
     })
     expect(await caller.files.get({ ...mine, id: pending.id })).toEqual(ready)
     expect(
-      await repos.files.markReady(pending.id, { mimeType: "image/png", sizeBytes: 1, updatedAt })
+      await repos.files.markReady(pending.id, pending.storageKey, {
+        mimeType: "image/png",
+        sizeBytes: 1,
+        updatedAt,
+      })
     ).toBeNull()
+    expect(await repos.files.byIdReadyForKey(pending.id, pending.storageKey)).toEqual(ready)
+    expect(await repos.files.byIdReadyForKey(pending.id, `${pending.storageKey}-other`)).toBeNull()
   })
 
   it("refuses to attach a pending file", async () => {
@@ -169,6 +218,59 @@ describe("attachment trays", () => {
     })
   }
 
+  it("refuses to attach to an owner that is missing or deleted", async () => {
+    const { caller, owners, file } = await setup()
+    const { id } = await file()
+
+    expect(await caller.files.attach({ ...mine, fileId: id, ownerKey: "goal:missing" })).toBe(false)
+    await caller.goals.delete({ ...mine, id: owners.goal.id })
+    const goalKey = fileOwnerKeyOf(owners.goal)
+    expect(await caller.files.attach({ ...mine, fileId: id, ownerKey: goalKey })).toBe(false)
+    await caller.goals.restore({ ...mine, id: owners.goal.id })
+    expect(await caller.files.attach({ ...mine, fileId: id, ownerKey: goalKey })).toBe(true)
+  })
+
+  it("tells a tray which files another owner or a body still shows", async () => {
+    const { caller, repos, owners, file } = await setup()
+    const goalKey = fileOwnerKeyOf(owners.goal)
+    const [onlyHere, linkedElsewhere, inBody, onDeletedOwner] = [
+      await file(),
+      await file(),
+      await file(),
+      await file(),
+    ]
+    for (const each of [onlyHere, linkedElsewhere, inBody, onDeletedOwner]) {
+      await caller.files.attach({ ...mine, fileId: each.id, ownerKey: goalKey })
+    }
+    await caller.files.attach({
+      ...mine,
+      fileId: linkedElsewhere.id,
+      ownerKey: fileOwnerKeyOf(owners.area),
+    })
+    await repos.fileRefs.replaceForSource(`document:${owners.document.id}`, [
+      { fileId: inBody.id, blockId: null },
+    ])
+    await caller.files.attach({
+      ...mine,
+      fileId: onDeletedOwner.id,
+      ownerKey: fileOwnerKeyOf(owners.activity),
+    })
+    await caller.activities.delete({ ...mine, id: owners.activity.id })
+
+    const usage = Object.fromEntries(
+      (await caller.files.forOwner({ ...mine, ownerKey: goalKey })).map((row) => [
+        row.file.id,
+        row.usedElsewhere,
+      ])
+    )
+    expect(usage).toEqual({
+      [onlyHere.id]: false,
+      [linkedElsewhere.id]: true,
+      [inBody.id]: true,
+      [onDeletedOwner.id]: false,
+    })
+  })
+
   it("rejects owner keys of unknown kinds", async () => {
     const { caller, file } = await setup()
     const { id } = await file()
@@ -208,6 +310,38 @@ describe("files.delete and files.restore", () => {
     expect(await caller.files.restore({ ...mine, id: a.id })).toBe(true)
     expect(await caller.files.restore({ ...mine, id: a.id })).toBe(false)
     expect(await caller.files.forOwner({ ...mine, ownerKey })).toEqual(before)
+  })
+
+  it("refuses a tray delete once the file is embedded or linked anywhere else", async () => {
+    const { caller, repos, owners, file } = await setup()
+    const goalKey = fileOwnerKeyOf(owners.goal)
+    const [embedded, linked, alone, deadRef] = [await file(), await file(), await file(), await file()]
+    for (const row of [embedded, linked, alone, deadRef]) {
+      await caller.files.attach({ ...mine, fileId: row.id, ownerKey: goalKey })
+    }
+    await repos.fileRefs.replaceForSource(`document:${owners.document.id}`, [
+      { fileId: embedded.id, blockId: "b-1" },
+    ])
+    await caller.files.attach({
+      ...mine,
+      fileId: linked.id,
+      ownerKey: fileOwnerKeyOf(owners.area),
+    })
+    await repos.fileRefs.replaceForSource("activity:gone-activity", [
+      { fileId: deadRef.id, blockId: null },
+    ])
+
+    for (const row of [embedded, linked]) {
+      await expect(
+        caller.files.delete({ ...mine, id: row.id, onlyOwnerKey: goalKey })
+      ).rejects.toMatchObject({ code: "CONFLICT" })
+      expect(await repos.deletions.has(deletionKey("file", row.id))).toBe(false)
+    }
+    expect(await caller.files.delete({ ...mine, id: alone.id, onlyOwnerKey: goalKey })).toBe(true)
+    expect(await caller.files.delete({ ...mine, id: deadRef.id, onlyOwnerKey: goalKey })).toBe(
+      true
+    )
+    expect(await caller.files.delete({ ...mine, id: embedded.id })).toBe(true)
   })
 
   it("does nothing for a file that does not exist", async () => {
@@ -275,17 +409,66 @@ describe("file refs", () => {
   })
 })
 
-describe("garbage collection queries", () => {
-  it("lists pending uploads older than the cutoff", async () => {
+describe("garbage collection claims", () => {
+  it("claims pending uploads untouched since the cutoff, once", async () => {
     const { repos, file } = await setup()
     const stale = await file({ status: "pending", createdAt: daysAgo(2) })
-    await file({ status: "pending" })
+    const fresh = await file({ status: "pending" })
     await file({ createdAt: daysAgo(2) })
 
-    expect(idsOf(await repos.files.listExpiredPending(daysAgo(1)))).toEqual([stale.id])
+    expect(await repos.files.claimExpiredPending(daysAgo(1), parseUtc(now()), 100)).toEqual([
+      stale.id,
+    ])
+    expect(await repos.files.claimExpiredPending(daysAgo(1), parseUtc(now()), 100)).toEqual([])
+    expect(await repos.files.byId(stale.id)).toBeNull()
+    expect((await repos.files.byId(fresh.id))?.status).toBe("pending")
   })
 
-  it("finds unreferenced ready files and un-orphans them when Undo restores one", async () => {
+  it("claims at most one batch per call", async () => {
+    const { repos, file } = await setup()
+    const stale = [
+      await file({ status: "pending", createdAt: daysAgo(2) }),
+      await file({ status: "pending", createdAt: daysAgo(2) }),
+      await file({ status: "pending", createdAt: daysAgo(2) }),
+    ]
+    const orphans = [await file({ orphanedAt: daysAgo(40) }), await file({ orphanedAt: daysAgo(40) })]
+    const current = parseUtc(now())
+
+    expect((await repos.files.claimExpiredPending(daysAgo(1), current, 2)).sort()).toEqual(
+      idsOf(stale).slice(0, 2)
+    )
+    expect(await repos.files.claimExpiredPending(daysAgo(1), current, 2)).toEqual(
+      idsOf(stale).slice(2)
+    )
+    expect(await repos.files.claimPurgeable(daysAgo(30), current, 1)).toEqual(
+      idsOf(orphans).slice(0, 1)
+    )
+    expect(await repos.files.claimPurgeable(daysAgo(30), current, 1)).toEqual(
+      idsOf(orphans).slice(1)
+    )
+    expect(await repos.files.claimPurgeable(daysAgo(30), current, 1)).toEqual([])
+  })
+
+  it("hard-deletes only a purging row whose storage key and claim time still match", async () => {
+    const { repos, file } = await setup()
+    const claimed = await file({ status: "purging" })
+    await repos.deletions.mark(deletionKey("file", claimed.id), parseUtc(now()))
+
+    expect(
+      await repos.files.hardDeletePurging([
+        { ...claimed, storageKey: `${claimed.storageKey}x` },
+        { ...claimed, updatedAt: daysAgo(3650) },
+      ])
+    ).toEqual([])
+    expect(await repos.files.existsIncludingDeleted(claimed.id)).toBe(true)
+    expect(await repos.deletions.has(deletionKey("file", claimed.id))).toBe(true)
+
+    expect(await repos.files.hardDeletePurging([claimed])).toEqual([claimed.id])
+    expect(await repos.files.existsIncludingDeleted(claimed.id)).toBe(false)
+    expect(await repos.deletions.has(deletionKey("file", claimed.id))).toBe(false)
+  })
+
+  it("marks unreferenced ready files and un-orphans them when Undo restores an owner", async () => {
     const { caller, repos, owners, file } = await setup()
     const onDeletedGoal = await file()
     const inDeletedDocument = await file()
@@ -295,6 +478,7 @@ describe("garbage collection queries", () => {
     const unreferenced = await file()
     await file({ orphanedAt: daysAgo(1) })
     await file({ status: "pending" })
+    await file({ status: "purging" })
     const deletedFile = await file()
     await caller.files.delete({ ...mine, id: deletedFile.id })
 
@@ -303,11 +487,7 @@ describe("garbage collection queries", () => {
       fileId: onDeletedGoal.id,
       ownerKey: fileOwnerKeyOf(owners.goal),
     })
-    await caller.files.attach({
-      ...mine,
-      fileId: onDeletedArea.id,
-      ownerKey: "area:gone-area",
-    })
+    await repos.fileLinks.attach(onDeletedArea.id, "area:gone-area", "V", parseUtc(now()))
     await caller.files.attach({
       ...mine,
       fileId: onLiveArea.id,
@@ -322,47 +502,53 @@ describe("garbage collection queries", () => {
     await caller.goals.delete({ ...mine, id: owners.goal.id })
     await caller.documents.delete({ ...mine, id: owners.document.id })
 
-    const unreferencedIds = idsOf(await repos.files.listUnreferencedReady())
-    expect(unreferencedIds).toEqual(
-      [onDeletedGoal.id, inDeletedDocument.id, onDeletedArea.id, unreferenced.id].sort()
-    )
-    expect(await repos.files.listReferencedOrphans()).toEqual([])
+    const orphanedIds = async () => {
+      const ids = [
+        onDeletedGoal,
+        inDeletedDocument,
+        onDeletedArea,
+        onLiveArea,
+        inLiveActivity,
+        unreferenced,
+      ].map((row) => row.id)
+      const rows = await repos.files.listLiveByIds(ids)
+      return idsOf(rows.filter((row) => row.orphanedAt !== null))
+    }
 
-    expect(await repos.files.setOrphanedAt(unreferencedIds, parseUtc(now()))).toBe(4)
-    expect(await repos.files.setOrphanedAt(unreferencedIds, parseUtc(now()))).toBe(0)
-    expect(await repos.files.listUnreferencedReady()).toEqual([])
+    expect(await repos.files.clearReferencedOrphans()).toBe(0)
+    expect(await repos.files.markUnreferencedOrphans(parseUtc(now()))).toBe(4)
+    expect(await repos.files.markUnreferencedOrphans(parseUtc(now()))).toBe(0)
+    expect(await orphanedIds()).toEqual(
+      idsOf([onDeletedGoal, inDeletedDocument, onDeletedArea, unreferenced])
+    )
 
     await caller.goals.restore({ ...mine, id: owners.goal.id })
-    expect(idsOf(await repos.files.listReferencedOrphans())).toEqual([onDeletedGoal.id])
-
     await caller.documents.restore({ ...mine, id: owners.document.id })
-    const referenced = idsOf(await repos.files.listReferencedOrphans())
-    expect(referenced).toEqual([onDeletedGoal.id, inDeletedDocument.id].sort())
-
-    expect(await repos.files.clearOrphanedAt(referenced)).toBe(2)
-    expect(await repos.files.clearOrphanedAt(referenced)).toBe(0)
-    expect(await repos.files.listReferencedOrphans()).toEqual([])
+    expect(await repos.files.clearReferencedOrphans()).toBe(2)
+    expect(await repos.files.clearReferencedOrphans()).toBe(0)
+    expect(await orphanedIds()).toEqual(idsOf([onDeletedArea, unreferenced]))
   })
 
   it("counts an area owner as gone once the area carries a deletion marker", async () => {
     const { caller, repos, owners, file } = await setup()
     const onArea = await file()
     await caller.files.attach({ ...mine, fileId: onArea.id, ownerKey: fileOwnerKeyOf(owners.area) })
-    expect(await repos.files.listUnreferencedReady()).toEqual([])
+    expect(await repos.files.markUnreferencedOrphans(parseUtc(now()))).toBe(0)
 
     await repos.deletions.mark(deletionKey("area", owners.area.id), parseUtc(now()))
 
-    expect(idsOf(await repos.files.listUnreferencedReady())).toEqual([onArea.id])
+    expect(await repos.files.markUnreferencedOrphans(parseUtc(now()))).toBe(1)
+    expect((await repos.files.byId(onArea.id))?.orphanedAt).not.toBeNull()
   })
 
-  it("lists files orphaned or deleted longer than the grace window and purges them", async () => {
+  it("claims files orphaned or deleted past the grace window and purges only claimed rows", async () => {
     const { caller, repos, owners, file } = await setup()
     const longOrphaned = await file({ orphanedAt: daysAgo(31) })
     const revivedOrphan = await file({ orphanedAt: daysAgo(31) })
     await file({ orphanedAt: daysAgo(10) })
     const longDeleted = await file()
     const recentlyDeleted = await file()
-    await file()
+    const untouched = await file()
     await caller.files.attach({
       ...mine,
       fileId: longDeleted.id,
@@ -378,18 +564,34 @@ describe("garbage collection queries", () => {
       { fileId: revivedOrphan.id, blockId: null },
     ])
 
-    const purgeable = idsOf(await repos.files.listPurgeable(daysAgo(30)))
-    expect(purgeable).toEqual([longOrphaned.id, longDeleted.id].sort())
+    const claimed = (await repos.files.claimPurgeable(daysAgo(30), parseUtc(now()), 100)).sort()
+    expect(claimed).toEqual(idsOf([longOrphaned, longDeleted]))
+    expect(await repos.files.claimPurgeable(daysAgo(30), parseUtc(now()), 100)).toEqual([])
+    const purging = await repos.files.listPurging(null, 100)
+    expect(idsOf(purging)).toEqual(claimed)
 
-    expect(await repos.fileLinks.deleteAllForFiles(purgeable)).toBe(1)
-    expect(await repos.fileRefs.deleteAllForFiles(purgeable)).toBe(1)
-    expect(await repos.files.hardDelete(purgeable)).toBe(2)
+    expect(await repos.files.hardDeletePurging([longOrphaned, longDeleted])).toEqual([])
+    const removed = await repos.files.hardDeletePurging([...purging, untouched])
+    expect([...removed].sort()).toEqual(claimed)
+    expect(await repos.fileLinks.deleteAllForFiles(removed)).toBe(1)
+    expect(await repos.fileRefs.deleteAllForFiles(removed)).toBe(1)
 
-    expect(await repos.files.byIdIncludingDeleted(longDeleted.id)).toBeNull()
+    expect(await repos.files.existsIncludingDeleted(longDeleted.id)).toBe(false)
     expect(await repos.deletions.has(deletionKey("file", longDeleted.id))).toBe(false)
-    expect(await repos.files.listPurgeable(daysAgo(30))).toEqual([])
+    expect(await repos.files.listPurging(null, 100)).toEqual([])
     expect(await repos.files.byIdIncludingDeleted(recentlyDeleted.id)).not.toBeNull()
     expect(await repos.files.byIdIncludingDeleted(revivedOrphan.id)).not.toBeNull()
+    expect(await repos.files.byId(untouched.id)).not.toBeNull()
+  })
+
+  it("pages through purging rows by id", async () => {
+    const { repos, file } = await setup()
+    const rows = [await file({ status: "purging" }), await file({ status: "purging" })]
+    const [first, second] = idsOf(rows)
+
+    expect(idsOf(await repos.files.listPurging(null, 1))).toEqual([first])
+    expect(idsOf(await repos.files.listPurging(first!, 1))).toEqual([second])
+    expect(await repos.files.listPurging(second!, 1)).toEqual([])
   })
 })
 
@@ -405,8 +607,8 @@ describe("workspace isolation", () => {
     expect(await caller.files.delete({ ...mine, id: foreign.id })).toBe(false)
     expect(await caller.files.restore({ ...mine, id: foreign.id })).toBe(false)
     expect(await repos.files.byIdIncludingDeleted(foreign.id)).toBeNull()
-    expect(await repos.files.setOrphanedAt([foreign.id], parseUtc(now()))).toBe(0)
-    expect(await repos.files.hardDelete([foreign.id])).toBe(0)
+    expect(await repos.files.clearOrphanedAt([foreign.id])).toBe(0)
+    expect(await repos.files.hardDeletePurging([foreign])).toEqual([])
     expect(await caller.files.get({ ...theirs, id: foreign.id })).toEqual(foreign)
     expect(await theirRepos.files.byId(foreign.id)).toEqual(foreign)
   })
@@ -432,14 +634,21 @@ describe("workspace isolation", () => {
       (await caller.files.forOwner({ ...theirs, ownerKey: "goal:their-goal" })).length
     ).toBe(0)
 
-    expect(await repos.files.listExpiredPending(daysAgo(1))).toEqual([])
-    expect(idsOf(await theirRepos.files.listExpiredPending(daysAgo(1)))).toEqual([foreign.id])
-    expect(await repos.files.listPurgeable(daysAgo(30))).toEqual([])
-    expect(idsOf(await theirRepos.files.listPurgeable(daysAgo(30)))).toEqual([foreignOrphan.id])
-    expect(await repos.files.listUnreferencedReady()).toEqual([])
+    const current = parseUtc(now())
+    expect(await repos.files.claimExpiredPending(daysAgo(1), current, 100)).toEqual([])
+    expect(await repos.files.claimPurgeable(daysAgo(30), current, 100)).toEqual([])
+    expect(await repos.files.markUnreferencedOrphans(current)).toBe(0)
+    expect(await theirRepos.files.claimExpiredPending(daysAgo(1), current, 100)).toEqual([
+      foreign.id,
+    ])
+    expect(await theirRepos.files.claimPurgeable(daysAgo(30), current, 100)).toEqual([
+      foreignOrphan.id,
+    ])
+    expect(await repos.files.listPurging(null, 100)).toEqual([])
+    expect(await repos.files.hardDeletePurging([foreign, foreignOrphan])).toEqual([])
 
     await caller.goals.delete({ ...mine, id: owners.goal.id })
-    expect(idsOf(await repos.files.listUnreferencedReady())).toEqual([mineFile.id])
-    expect(await theirRepos.files.listUnreferencedReady()).toEqual([])
+    expect(await theirRepos.files.markUnreferencedOrphans(current)).toBe(0)
+    expect(await repos.files.markUnreferencedOrphans(current)).toBe(1)
   })
 })

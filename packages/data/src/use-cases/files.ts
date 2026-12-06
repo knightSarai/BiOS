@@ -3,12 +3,14 @@ import type { FileOwnerKey } from "../domain/files"
 import { keyBetween, keysAfter } from "../domain/sort-keys"
 import { deletionKey } from "../schema/helpers"
 import type { UseCaseContext } from "./context"
+import { FileUsedElsewhereError } from "./errors"
 
+// Pending rows come back too, so a collaborator's block shows an upload in progress, not a missing file.
 export const getFile = (ctx: UseCaseContext, input: { id: string }) =>
-  ctx.repos.files.byIdReady(input.id)
+  ctx.repos.files.byId(input.id)
 
 export const getFilesByIds = (ctx: UseCaseContext, input: { ids: readonly string[] }) =>
-  ctx.repos.files.listReadyByIds(input.ids)
+  ctx.repos.files.listLiveByIds(input.ids)
 
 export const listFilesForOwner = (ctx: UseCaseContext, input: { ownerKey: FileOwnerKey }) =>
   ctx.repos.fileLinks.forOwner(input.ownerKey)
@@ -19,6 +21,7 @@ export const attachFile = (
 ) =>
   ctx.withTransaction(async (repos) => {
     if (!(await repos.files.byIdReady(input.fileId))) return false
+    if (!(await repos.files.isLiveOwner(input.ownerKey))) return false
     const sortKey = keyBetween(await repos.fileLinks.lastSortKey(input.ownerKey), null)
     const attached = await repos.fileLinks.attach(
       input.fileId,
@@ -55,9 +58,20 @@ export const reorderOwnerFiles = (
     return repos.fileLinks.forOwner(input.ownerKey)
   })
 
-export const softDeleteFile = (ctx: UseCaseContext, input: { id: string }) =>
+// A tray passes its own owner, so a list that went stale can't delete a file another item or
+// a body started using since it was read.
+export const softDeleteFile = (
+  ctx: UseCaseContext,
+  input: { id: string; onlyOwnerKey?: FileOwnerKey }
+) =>
   ctx.withTransaction(async (repos) => {
     if (!(await repos.files.byId(input.id))) return false
+    if (
+      input.onlyOwnerKey !== undefined &&
+      (await repos.fileLinks.isUsedOutside(input.id, input.onlyOwnerKey))
+    ) {
+      throw new FileUsedElsewhereError()
+    }
     return repos.deletions.mark(deletionKey("file", input.id), parseUtc(now()))
   })
 

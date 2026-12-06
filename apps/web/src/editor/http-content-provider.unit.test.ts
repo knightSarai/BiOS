@@ -179,7 +179,7 @@ const seeded = () => createServer([titledContentUpdate("Boxing plan")])
 const stamped = () => {
   const ydoc = new Y.Doc()
   Y.applyUpdateV2(ydoc, titledContentUpdate("Boxing plan"))
-  ydoc.getMap(META_MAP).set(versionKey(1), true)
+  ydoc.getMap(META_MAP).set(versionKey(SCHEMA_VERSION), true)
   return createServer([Y.encodeStateAsUpdateV2(ydoc)])
 }
 
@@ -382,10 +382,10 @@ describe("schema version stamp", () => {
 
     expect(server.calls.append).toHaveLength(1)
     const [batch] = server.calls.append
-    expect(updateSchemaVersion(base64ToBytes(batch.update))).toBe(1)
+    expect(updateSchemaVersion(base64ToBytes(batch.update))).toBe(SCHEMA_VERSION)
     const saved = server.doc()
     expect(paragraphs(saved)).toEqual(["Jab"])
-    expect(saved.getMap(META_MAP).get("v1")).toBe(true)
+    expect(saved.getMap(META_MAP).get(versionKey(SCHEMA_VERSION))).toBe(true)
   })
 
   it("stamps the first drawing edit in the same outbound batch", async () => {
@@ -419,10 +419,12 @@ describe("schema version stamp", () => {
     await vi.advanceTimersByTimeAsync(250)
 
     expect(server.calls.append).toHaveLength(1)
-    expect(metaOfUpdate(server.calls.append[0].update)).toEqual({ v1: true })
+    expect(metaOfUpdate(server.calls.append[0].update)).toEqual({
+      [versionKey(SCHEMA_VERSION)]: true,
+    })
     const saved = server.doc()
     expect(readShapes(saved.getMap<Y.Map<Y.Map<unknown>>>("drawings").get("drawing-1"))).toHaveLength(1)
-    expect(saved.getMap(META_MAP).get("v1")).toBe(true)
+    expect(saved.getMap(META_MAP).get(versionKey(SCHEMA_VERSION))).toBe(true)
   })
 
   it("sends the stamp first when the first edit is over the byte budget", async () => {
@@ -477,6 +479,21 @@ describe("schema version stamp", () => {
     expect(server.calls.append).toHaveLength(2)
     expect(updateSchemaVersion(base64ToBytes(server.calls.append[1].update))).toBe(0)
     expect(paragraphs(server.doc())).toEqual(["Jab cross"])
+  })
+
+  it("restamps a body last written by an older version on its first edit", async () => {
+    const older = new Y.Doc()
+    Y.applyUpdateV2(older, titledContentUpdate("Boxing plan"))
+    older.getMap(META_MAP).set(versionKey(SCHEMA_VERSION - 1), true)
+    const { server, ydoc } = await loaded(createServer([Y.encodeStateAsUpdateV2(older)]))
+
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(updateSchemaVersion(base64ToBytes(server.calls.append[0].update))).toBe(
+      SCHEMA_VERSION
+    )
+    expect(docSchemaVersion(server.doc())).toBe(SCHEMA_VERSION)
   })
 
   it("leaves a document that already carries the stamp alone", async () => {
@@ -1243,7 +1260,7 @@ describe("schema version gate", () => {
   it("flags a document written by a newer schema", async () => {
     const ydoc = new Y.Doc()
     Y.applyUpdateV2(ydoc, titledContentUpdate("Boxing plan"))
-    ydoc.getMap(META_MAP).set(versionKey(2), true)
+    ydoc.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true)
     const { provider, onNewerVersion } = await loaded(createServer([Y.encodeStateAsUpdateV2(ydoc)]))
 
     expect(provider.isNewerVersion()).toBe(true)
@@ -1254,7 +1271,7 @@ describe("schema version gate", () => {
     const { server, provider, onNewerVersion } = await loaded()
     expect(provider.isNewerVersion()).toBe(false)
 
-    server.remoteEdit((remote) => remote.getMap(META_MAP).set(versionKey(2), true))
+    server.remoteEdit((remote) => remote.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true))
     await provider.pullNow()
 
     expect(provider.isNewerVersion()).toBe(true)
@@ -1272,7 +1289,7 @@ describe("schema version gate protects a newer body", () => {
       .some((node) => node instanceof Y.XmlElement && node.nodeName === FUTURE_BLOCK)
 
   const addFutureBlock = (ydoc: Y.Doc) => {
-    ydoc.getMap(META_MAP).set(versionKey(2), true)
+    ydoc.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true)
     const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
     fragment.insert(fragment.length, [new Y.XmlElement(FUTURE_BLOCK)])
   }
@@ -1344,6 +1361,66 @@ describe("schema version gate protects a newer body", () => {
     expect(provider.isNewerVersion()).toBe(true)
     expect(paragraphs(server.doc())).toEqual(["Jab"])
     expect(futureBlockIn(server.doc())).toBe(true)
+  })
+})
+
+describe("a version-1 client meets file blocks", () => {
+  const FIRST_FILE_SCHEMA = 2
+
+  const blockNamesIn = (ydoc: Y.Doc) =>
+    ydoc
+      .getXmlFragment(DOCUMENT_FRAGMENT)
+      .toArray()
+      .map((node) => (node instanceof Y.XmlElement ? node.nodeName : "text"))
+
+  // What a current client sends with its first image: the stamp rides in the same batch.
+  const insertImageAsCurrentClient = (remote: Y.Doc) => {
+    remote.getMap(META_MAP).set(versionKey(SCHEMA_VERSION), true)
+    const image = new Y.XmlElement("image")
+    image.setAttribute("fileId", "0193a8d2-7b6c-7def-8abc-0123456789ab")
+    const fragment = remote.getXmlFragment(DOCUMENT_FRAGMENT)
+    fragment.insert(fragment.length, [image])
+  }
+
+  // A version-1 ProseMirror binding has no image node, so it would delete one it saw.
+  const stripUnknownNodes = (ydoc: Y.Doc) => {
+    const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
+    fragment.toArray().forEach((node, index) => {
+      if (node instanceof Y.XmlElement && ["image", "file"].includes(node.nodeName)) {
+        fragment.delete(index, 1)
+      }
+    })
+  }
+
+  it("treats the file-block schema as newer than version 1", () => {
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(FIRST_FILE_SCHEMA)
+  })
+
+  it("flags the diff before the image lands and never sends a destructive edit", async () => {
+    const { server, ydoc, provider, onNewerVersion } = await loaded(seeded(), {
+      supportedSchemaVersion: FIRST_FILE_SCHEMA - 1,
+    })
+    const imageWhenFlagged: boolean[] = []
+    onNewerVersion.mockImplementation(() =>
+      imageWhenFlagged.push(blockNamesIn(ydoc).includes("image"))
+    )
+
+    server.remoteEdit(insertImageAsCurrentClient)
+    await provider.pullNow()
+
+    expect(imageWhenFlagged).toEqual([false])
+    expect(provider.isNewerVersion()).toBe(true)
+
+    stripUnknownNodes(ydoc)
+    typeParagraph(ydoc, "Typed on the old client")
+    await vi.advanceTimersByTimeAsync(10_000)
+    browser.dispatchEvent(new Event("pagehide"))
+    provider.destroy()
+    await settle()
+
+    expect(server.calls.append).toEqual([])
+    expect(server.calls.keepalive).toEqual([])
+    expect(blockNamesIn(server.doc())).toContain("image")
   })
 })
 

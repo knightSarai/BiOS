@@ -103,6 +103,7 @@ const dataKeys = {
     [...dataKeys.files(workspace), "owner"] as const,
   fileOwnerList: (workspace: string, ownerKey: FileOwnerKey) =>
     [...dataKeys.fileOwnerLists(workspace), ownerKey] as const,
+  mediaSession: () => ["files", "media-session"] as const,
 }
 
 export { dataKeys }

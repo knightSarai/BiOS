@@ -30,9 +30,19 @@ import {
   setActivityTimer,
   toggleActivityDone,
 } from "../use-cases/activities"
+import { MAX_CONTENT_UPDATE_BYTES } from "./content"
 import { createDataRouter } from "./init"
 import { workspaceProcedure } from "./procedures"
 import { loggedSessionSchema, loggedSpanSchema } from "./time-entries"
+
+const MAX_ACTIVITIES_PER_CREATE = 500
+// One request's bodies together, so a full batch of maximum-size bodies can't swamp a write.
+export const MAX_BULK_CONTENT_BYTES = 10 * 1024 * 1024
+
+const totalContentLength = (items: ReadonlyArray<{ content?: string | undefined }>) =>
+  items.reduce((total, item) => total + (item.content?.length ?? 0), 0)
+
+const bulkContentMessage = `Bodies in one request may total at most ${MAX_BULK_CONTENT_BYTES} bytes`
 
 const id = z.string().min(1)
 const idInput = z.object({ id })
@@ -46,7 +56,7 @@ const holderShape = {
   dueDate: z.string().nullable().optional(),
   title: z.string(),
   notes: z.string().optional(),
-  content: z.string().optional(),
+  content: z.string().max(MAX_CONTENT_UPDATE_BYTES).optional(),
   status: activityStatusSchema,
   origin: activityOriginSchema.nullable().optional(),
   timer: timerConfigSchema.nullable().optional(),
@@ -92,10 +102,15 @@ export const activitiesRouter = createDataRouter({
 
   createMany: workspaceProcedure
     .input(
-      z.object({
-        activities: z.array(newActivity).min(1),
-        logged: z.array(loggedSessionSchema).optional(),
-      })
+      z
+        .object({
+          activities: z.array(newActivity).min(1).max(MAX_ACTIVITIES_PER_CREATE),
+          logged: z.array(loggedSessionSchema).optional(),
+        })
+        .refine(
+          (input) => totalContentLength(input.activities) <= MAX_BULK_CONTENT_BYTES,
+          bulkContentMessage
+        )
     )
     .mutation(({ ctx, input }) =>
       createActivities(ctx.useCaseContext, { activities: input.activities, logged: input.logged })
@@ -103,12 +118,21 @@ export const activitiesRouter = createDataRouter({
 
   addSeries: workspaceProcedure
     .input(
-      z.object({
-        parentId: id,
-        holder: z.object(holderShape),
-        repeats: z.array(newActivity.omit({ parentId: true })).min(1),
-        logged: z.array(loggedSpanSchema).optional(),
-      })
+      z
+        .object({
+          parentId: id,
+          holder: z.object(holderShape),
+          repeats: z
+            .array(newActivity.omit({ parentId: true }))
+            .min(1)
+            .max(MAX_ACTIVITIES_PER_CREATE),
+          logged: z.array(loggedSpanSchema).optional(),
+        })
+        .refine(
+          (input) =>
+            totalContentLength([input.holder, ...input.repeats]) <= MAX_BULK_CONTENT_BYTES,
+          bulkContentMessage
+        )
     )
     .mutation(({ ctx, input }) =>
       addSeries(ctx.useCaseContext, {

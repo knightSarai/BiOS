@@ -35,10 +35,18 @@ const titleChange = (stored: string, derived: EditorContent) =>
   derived.title !== "" && derived.title !== stored ? { title: derived.title } : {}
 
 // A file block that comes back (typing it again, Undo) makes its file live again before GC purges it.
-const replaceFileRefs = async (repos: Repos, sourceKey: FileRefSourceKey, derived: EditorContent) => {
-  const changed = await repos.fileRefs.replaceForSource(sourceKey, derived.fileRefs)
-  if (derived.fileRefs.length > 0) {
-    await repos.files.clearOrphanedAt(derived.fileRefs.map((ref) => ref.fileId))
+// A purging file's row is about to go, so a ref to it would dangle; pending and not-yet-prepared
+// ids stay, since their upload may still finish. The body itself keeps the block either way.
+export const replaceFileRefs = async (
+  repos: Repos,
+  sourceKey: FileRefSourceKey,
+  derived: EditorContent
+) => {
+  const purging = await repos.files.purgingIdsAmong(derived.fileRefs.map((ref) => ref.fileId))
+  const fileRefs = derived.fileRefs.filter((ref) => !purging.has(ref.fileId))
+  const changed = await repos.fileRefs.replaceForSource(sourceKey, fileRefs)
+  if (fileRefs.length > 0) {
+    await repos.files.clearOrphanedAt(fileRefs.map((ref) => ref.fileId))
   }
   return changed
 }

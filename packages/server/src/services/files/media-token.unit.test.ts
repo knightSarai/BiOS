@@ -7,6 +7,7 @@ import {
   signMediaToken,
   verifyMediaToken,
 } from "./media-token"
+import { signCompactToken } from "./signed-token"
 
 const SECRET = "media-token-test-secret"
 const START = parseUtc("2026-12-06T10:00:00.000Z")
@@ -97,6 +98,17 @@ describe("media tokens", () => {
     expect(canAccessFile(payload, "ws-a", "file-2")).toBe(false)
     expect(canAccessFile(payload, "ws-b", "file-1")).toBe(false)
   })
+
+  it("refuses a token that names no workspaces", () => {
+    const iat = 1796551200
+    freezeAt(START)
+    expect(
+      verifyMediaToken(
+        signCompactToken("media", { sub: "user-1", iat, exp: iat + 60 }, SECRET),
+        SECRET
+      )
+    ).toBeNull()
+  })
 })
 
 describe("resolveFilesSigningSecret", () => {
@@ -113,10 +125,33 @@ describe("resolveFilesSigningSecret", () => {
     expect(resolveFilesSigningSecret({ BETTER_AUTH_SECRET: "auth" })).toBe(derived)
   })
 
-  it("throws in production without any secret and falls back in development", () => {
-    expect(() => resolveFilesSigningSecret({ NODE_ENV: "production" })).toThrow(
-      FilesSigningSecretMissingError
-    )
-    expect(resolveFilesSigningSecret({ NODE_ENV: "development" })).toEqual(expect.any(String))
+  it("fails closed without a secret outside test runs", () => {
+    for (const env of [{ NODE_ENV: "production" }, { NODE_ENV: "development" }, {}]) {
+      expect(() => resolveFilesSigningSecret(env)).toThrow(FilesSigningSecretMissingError)
+    }
+    expect(resolveFilesSigningSecret({ NODE_ENV: "test" })).toEqual(expect.any(String))
+    expect(resolveFilesSigningSecret({ VITEST: "true" })).toEqual(expect.any(String))
+  })
+
+  it("rejects any token spelling other than the one it signed", () => {
+    const { token } = signMediaToken({ sub: "user-1", ws: ["ws-1"] }, SECRET)
+    const [payload, signature] = token.split(".") as [string, string]
+    expect(verifyMediaToken(token, SECRET)).not.toBeNull()
+    for (const forged of [
+      `${token}; Domain=.example.com`,
+      `${token}=`,
+      ` ${token}`,
+      `${payload}.${signature}==`,
+      `${payload}+.${signature}`,
+      `${token}.extra`,
+      "a".repeat(4097),
+    ]) {
+      expect(verifyMediaToken(forged, SECRET)).toBeNull()
+    }
+    const last = signature.at(-1)!
+    const sibling = String.fromCharCode(last.charCodeAt(0) ^ 1)
+    if (/[A-Za-z0-9_-]/.test(sibling)) {
+      expect(verifyMediaToken(`${payload}.${signature.slice(0, -1)}${sibling}`, SECRET)).toBeNull()
+    }
   })
 })

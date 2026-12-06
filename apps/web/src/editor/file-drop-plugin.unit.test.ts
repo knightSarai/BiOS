@@ -14,8 +14,10 @@ import {
 import { editorUiPlugin, readUi } from "./editor-ui"
 import type { FileBlockKind, FileBridge } from "./file-bridge"
 import {
+  cancelRemovedUploads,
   FILE_PICK_META,
   fileDropPlugin,
+  REMOVED_UPLOAD_GRACE_MS,
   handleFilePickRequest,
   replaceFileId,
 } from "./file-drop-plugin"
@@ -51,6 +53,8 @@ const fakeBridge = () => {
       }
     ),
     clearUpload: vi.fn(),
+    releaseUpload: vi.fn(),
+    refreshMedia: vi.fn(() => Promise.resolve()),
     onFileIdChange: () => () => {},
   } satisfies FileBridge
   return { bridge, picks }
@@ -404,5 +408,112 @@ describe("replaceFileId", () => {
       { type: "file", fileId: "other" },
     ])
     expect(replaceFileId(view.state, "missing", "x")).toBeNull()
+  })
+})
+
+describe("removed file blocks", () => {
+  const withImage = () =>
+    createView(doc(p("Before"), schema.nodes.image.create({ fileId: "f-1" })), "Before")
+
+  const imageRange = (view: TestView) => {
+    let range: { from: number; to: number } | null = null
+    view.state.doc.descendants((node, pos) => {
+      if (node.type === schema.nodes.image) range = { from: pos, to: pos + node.nodeSize }
+      return !node.isTextblock
+    })
+    if (!range) throw new Error("No image block")
+    return range as { from: number; to: number }
+  }
+
+  // The fake view runs no plugin views, so the tracker is fed each state change by hand.
+  const track = (view: TestView, bridge: FileBridge) => {
+    const tracker = cancelRemovedUploads(bridge, view)
+    const apply = (tr: Transaction) => {
+      const previous = view.state
+      view.dispatch(tr)
+      tracker.update(view, previous)
+    }
+    return { tracker, apply }
+  }
+
+  it("cancels the upload of a block that stays deleted", () => {
+    vi.useFakeTimers()
+    const { bridge } = fakeBridge()
+    const view = withImage()
+    const { apply } = track(view, bridge)
+
+    const { from, to } = imageRange(view)
+    apply(view.state.tr.delete(from, to))
+    vi.advanceTimersByTime(REMOVED_UPLOAD_GRACE_MS - 1)
+    expect(bridge.clearUpload).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+
+    expect(bridge.clearUpload).toHaveBeenCalledWith("f-1")
+    vi.useRealTimers()
+  })
+
+  it("keeps the upload when Undo brings the block back in time", () => {
+    vi.useFakeTimers()
+    const { bridge } = fakeBridge()
+    const view = withImage()
+    const { apply } = track(view, bridge)
+    const before = view.state.doc
+
+    const { from, to } = imageRange(view)
+    apply(view.state.tr.delete(from, to))
+    apply(view.state.tr.replaceWith(0, view.state.doc.content.size, before.content))
+    vi.advanceTimersByTime(REMOVED_UPLOAD_GRACE_MS)
+
+    expect(bridge.clearUpload).not.toHaveBeenCalled()
+    vi.useRealTimers()
+  })
+
+  it("gives a block removed again after Undo a fresh full grace", () => {
+    vi.useFakeTimers()
+    const { bridge } = fakeBridge()
+    const view = withImage()
+    const { apply } = track(view, bridge)
+    const before = view.state.doc
+    const remove = () => {
+      const { from, to } = imageRange(view)
+      apply(view.state.tr.delete(from, to))
+    }
+
+    remove()
+    vi.advanceTimersByTime(REMOVED_UPLOAD_GRACE_MS - 1_000)
+    apply(view.state.tr.replaceWith(0, view.state.doc.content.size, before.content))
+    remove()
+    vi.advanceTimersByTime(REMOVED_UPLOAD_GRACE_MS - 1)
+    expect(bridge.clearUpload).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+
+    expect(bridge.clearUpload).toHaveBeenCalledTimes(1)
+    expect(bridge.clearUpload).toHaveBeenCalledWith("f-1")
+    vi.useRealTimers()
+  })
+
+  it("cancels at once when the editor closes after the block went", () => {
+    vi.useFakeTimers()
+    const { bridge } = fakeBridge()
+    const view = withImage()
+    const { tracker, apply } = track(view, bridge)
+
+    const { from, to } = imageRange(view)
+    apply(view.state.tr.delete(from, to))
+    tracker.destroy()
+
+    expect(bridge.clearUpload).toHaveBeenCalledWith("f-1")
+    vi.advanceTimersByTime(REMOVED_UPLOAD_GRACE_MS)
+    expect(bridge.clearUpload).toHaveBeenCalledTimes(1)
+    vi.useRealTimers()
+  })
+
+  it("leaves uploads alone when the editor closes with their blocks in place", () => {
+    const { bridge } = fakeBridge()
+    const { tracker } = track(withImage(), bridge)
+
+    tracker.destroy()
+
+    expect(bridge.clearUpload).not.toHaveBeenCalled()
   })
 })

@@ -1,11 +1,14 @@
 import {
   and,
+  asc,
   eq,
   exists,
+  gt,
   inArray,
   isNotNull,
   isNull,
   lt,
+  ne,
   not,
   or,
   sql,
@@ -15,7 +18,7 @@ import type { SQLiteColumn } from "drizzle-orm/sqlite-core"
 import type { UtcDatetime } from "@knight-os/core/datetime"
 import { isNotDeleted } from "../db/deletions-query"
 import type { DataDb } from "../db/types"
-import type { FileOwnerKind } from "../domain/files"
+import { parseFileOwnerKey, type FileOwnerKey, type FileOwnerKind } from "../domain/files"
 import { activities } from "../schema/activities"
 import { areas } from "../schema/areas"
 import { deletions } from "../schema/deletions"
@@ -38,69 +41,67 @@ const keyHasKind = (key: SQLiteColumn, kind: FileOwnerKind) =>
 const idInKey = (key: SQLiteColumn, kind: FileOwnerKind) =>
   sql`substr(${key}, ${kind.length + 2})`
 
+const liveEntityQuery = (
+  db: DataDb,
+  workspaceId: string,
+  kind: FileOwnerKind,
+  id: SQL | string
+) => {
+  const one = { one: sql`1` }
+  switch (kind) {
+    case "activity":
+      return db
+        .select(one)
+        .from(activities)
+        .where(
+          and(
+            eq(activities.id, id),
+            eq(activities.workspaceId, workspaceId),
+            isLiveActivity(workspaceId)
+          )
+        )
+    case "document":
+      return db
+        .select(one)
+        .from(documents)
+        .where(
+          and(
+            eq(documents.id, id),
+            eq(documents.workspaceId, workspaceId),
+            isLiveDocument(workspaceId)
+          )
+        )
+    case "goal":
+      return db
+        .select(one)
+        .from(goals)
+        .where(
+          and(
+            eq(goals.id, id),
+            eq(goals.workspaceId, workspaceId),
+            isNotDeleted("goal", goals.id, workspaceId)
+          )
+        )
+    case "area":
+      return db
+        .select(one)
+        .from(areas)
+        .where(
+          and(
+            eq(areas.id, id),
+            eq(areas.workspaceId, workspaceId),
+            isNotDeleted("area", areas.id, workspaceId)
+          )
+        )
+  }
+}
+
 const liveEntityExists = (
   db: DataDb,
   workspaceId: string,
   key: SQLiteColumn,
   kind: FileOwnerKind
-) => {
-  const id = idInKey(key, kind)
-  const one = { one: sql`1` }
-  switch (kind) {
-    case "activity":
-      return exists(
-        db
-          .select(one)
-          .from(activities)
-          .where(
-            and(
-              eq(activities.id, id),
-              eq(activities.workspaceId, workspaceId),
-              isLiveActivity(workspaceId)
-            )
-          )
-      )
-    case "document":
-      return exists(
-        db
-          .select(one)
-          .from(documents)
-          .where(
-            and(
-              eq(documents.id, id),
-              eq(documents.workspaceId, workspaceId),
-              isLiveDocument(workspaceId)
-            )
-          )
-      )
-    case "goal":
-      return exists(
-        db
-          .select(one)
-          .from(goals)
-          .where(
-            and(
-              eq(goals.id, id),
-              eq(goals.workspaceId, workspaceId),
-              isNotDeleted("goal", goals.id, workspaceId)
-            )
-          )
-      )
-    case "area":
-      return exists(
-        db
-          .select(one)
-          .from(areas)
-          .where(
-            and(
-              eq(areas.id, id),
-              eq(areas.workspaceId, workspaceId),
-              isNotDeleted("area", areas.id, workspaceId)
-            )
-          )
-      )
-  }
-}
+) => exists(liveEntityQuery(db, workspaceId, kind, idInKey(key, kind)))
 
 const liveKeyOf = (
   db: DataDb,
@@ -127,9 +128,21 @@ export const isLiveFileRefSource = (
   key: SQLiteColumn = fileRefs.sourceKey
 ) => liveKeyOf(db, workspaceId, key, ["document", "activity"])
 
+// SQLite caps bound parameters per statement, so id lists go in slices.
+const ID_CHUNK_SIZE = 100
+
+const chunksOf = <T>(items: readonly T[], size = ID_CHUNK_SIZE) => {
+  const chunks: T[][] = []
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size))
+  }
+  return chunks
+}
+
 export const createFilesRepo = (db: DataDb, workspaceId: string) => {
   const inWorkspace = eq(files.workspaceId, workspaceId)
-  const live = and(inWorkspace, isLiveFile(workspaceId))
+  const notPurging = ne(files.status, "purging")
+  const live = and(inWorkspace, notPurging, isLiveFile(workspaceId))
   const liveReady = and(live, eq(files.status, "ready"))
 
   const hasLiveReference = or(
@@ -159,18 +172,55 @@ export const createFilesRepo = (db: DataDb, workspaceId: string) => {
     )
   )!
 
+  const deletedBefore = (cutoff: UtcDatetime) =>
+    exists(
+      db
+        .select({ one: sql`1` })
+        .from(deletions)
+        .where(
+          and(
+            eq(deletions.ownerKey, sql`${"file:"} || ${files.id}`),
+            eq(deletions.workspaceId, workspaceId),
+            lt(deletions.deletedAt, cutoff)
+          )
+        )
+    )
+
   const first = async (where: SQL | undefined): Promise<FileRow | null> => {
     const [row] = await db.select().from(files).where(where).limit(1)
     return row ?? null
   }
 
+  const updateEachChunk = async (
+    ids: readonly string[],
+    update: (chunk: string[]) => Promise<readonly unknown[]>
+  ) => {
+    let total = 0
+    for (const chunk of chunksOf(ids)) total += (await update(chunk)).length
+    return total
+  }
+
   return {
+    // Pending rows count, so a collaborator sees an upload in progress; purging rows never do.
     byId: (id: string) => first(and(eq(files.id, id), live)),
 
     byIdReady: (id: string) => first(and(eq(files.id, id), liveReady)),
 
-    byIdIncludingDeleted: (id: string) => first(and(eq(files.id, id), inWorkspace)),
+    // Pinning the storage key and creation time keeps a slow finalize from touching a replacement row that took the id.
+    byIdReadyForKey: (id: string, storageKey: string, createdAt?: UtcDatetime) =>
+      first(
+        and(
+          eq(files.id, id),
+          eq(files.storageKey, storageKey),
+          ...(createdAt ? [eq(files.createdAt, createdAt)] : []),
+          liveReady
+        )
+      ),
 
+    byIdIncludingDeleted: (id: string) =>
+      first(and(eq(files.id, id), inWorkspace, notPurging)),
+
+    // A purging row still holds its id, so the id is never reused while its blob goes away.
     existsIncludingDeleted: async (id: string) => {
       const [row] = await db
         .select({ id: files.id })
@@ -180,12 +230,36 @@ export const createFilesRepo = (db: DataDb, workspaceId: string) => {
       return row !== undefined
     },
 
-    listReadyByIds: async (ids: readonly string[]): Promise<FileRow[]> => {
-      if (ids.length === 0) return []
-      return db
-        .select()
-        .from(files)
-        .where(and(inArray(files.id, [...ids]), liveReady))
+    listLiveByIds: async (ids: readonly string[]): Promise<FileRow[]> => {
+      const rows: FileRow[] = []
+      for (const chunk of chunksOf(ids)) {
+        rows.push(
+          ...(await db
+            .select()
+            .from(files)
+            .where(and(inArray(files.id, chunk), live)))
+        )
+      }
+      return rows
+    },
+
+    purgingIdsAmong: async (ids: readonly string[]): Promise<Set<string>> => {
+      const purging = new Set<string>()
+      for (const chunk of chunksOf([...new Set(ids)])) {
+        const rows = await db
+          .select({ id: files.id })
+          .from(files)
+          .where(and(inArray(files.id, chunk), inWorkspace, eq(files.status, "purging")))
+        for (const row of rows) purging.add(row.id)
+      }
+      return purging
+    },
+
+    isLiveOwner: async (ownerKey: FileOwnerKey) => {
+      const owner = parseFileOwnerKey(ownerKey)
+      if (!owner) return false
+      const rows = await liveEntityQuery(db, workspaceId, owner.kind, owner.id).limit(1)
+      return rows.length > 0
     },
 
     insert: async (row: Omit<NewFileRow, "workspaceId">): Promise<FileRow> => {
@@ -196,44 +270,165 @@ export const createFilesRepo = (db: DataDb, workspaceId: string) => {
       return inserted!
     },
 
-    markReady: async (id: string, changes: FileReadyChanges): Promise<FileRow | null> => {
+    refreshPending: async (
+      id: string,
+      changes: Pick<NewFileRow, "filename" | "mimeType" | "updatedAt">
+    ): Promise<FileRow | null> => {
       const [row] = await db
         .update(files)
-        .set({ ...changes, status: "ready", orphanedAt: null })
+        .set(changes)
         .where(and(eq(files.id, id), live, eq(files.status, "pending")))
         .returning()
       return row ?? null
     },
 
-    setOrphanedAt: async (ids: readonly string[], orphanedAt: UtcDatetime) => {
-      if (ids.length === 0) return 0
-      const updated = await db
+    markReady: async (
+      id: string,
+      storageKey: string,
+      changes: FileReadyChanges,
+      expectedCreatedAt?: UtcDatetime
+    ): Promise<FileRow | null> => {
+      const [row] = await db
         .update(files)
-        .set({ orphanedAt })
-        .where(and(inArray(files.id, [...ids]), inWorkspace, isNull(files.orphanedAt)))
-        .returning({ id: files.id })
-      return updated.length
-    },
-
-    clearOrphanedAt: async (ids: readonly string[]) => {
-      if (ids.length === 0) return 0
-      const updated = await db
-        .update(files)
-        .set({ orphanedAt: null })
-        .where(and(inArray(files.id, [...ids]), inWorkspace, isNotNull(files.orphanedAt)))
-        .returning({ id: files.id })
-      return updated.length
-    },
-
-    hardDelete: async (ids: readonly string[]) => {
-      if (ids.length === 0) return 0
-      const removed = await db
-        .delete(files)
-        .where(and(inArray(files.id, [...ids]), inWorkspace))
-        .returning({ id: files.id })
-      await db
-        .delete(deletions)
+        .set({ ...changes, status: "ready", orphanedAt: null })
         .where(
+          and(
+            eq(files.id, id),
+            eq(files.storageKey, storageKey),
+            ...(expectedCreatedAt ? [eq(files.createdAt, expectedCreatedAt)] : []),
+            live,
+            eq(files.status, "pending")
+          )
+        )
+        .returning()
+      return row ?? null
+    },
+
+    clearOrphanedAt: (ids: readonly string[]) =>
+      updateEachChunk(ids, (chunk) =>
+        db
+          .update(files)
+          .set({ orphanedAt: null })
+          .where(
+            and(inArray(files.id, chunk), inWorkspace, notPurging, isNotNull(files.orphanedAt))
+          )
+          .returning({ id: files.id })
+      ),
+
+    clearReferencedOrphans: async () =>
+      (
+        await db
+          .update(files)
+          .set({ orphanedAt: null })
+          .where(and(liveReady, isNotNull(files.orphanedAt), hasLiveReference))
+          .returning({ id: files.id })
+      ).length,
+
+    markUnreferencedOrphans: async (orphanedAt: UtcDatetime) =>
+      (
+        await db
+          .update(files)
+          .set({ orphanedAt })
+          .where(and(liveReady, isNull(files.orphanedAt), not(hasLiveReference)))
+          .returning({ id: files.id })
+      ).length,
+
+    // Claiming flips the row out of every read in one statement, so nothing can attach,
+    // finalize or restore it once GC has decided to delete its blob.
+    claimExpiredPending: async (cutoff: UtcDatetime, claimedAt: UtcDatetime, limit: number) =>
+      (
+        await db
+          .update(files)
+          .set({ status: "purging", updatedAt: claimedAt })
+          .where(
+            inArray(
+              files.id,
+              db
+                .select({ id: files.id })
+                .from(files)
+                .where(and(inWorkspace, eq(files.status, "pending"), lt(files.updatedAt, cutoff)))
+                .orderBy(asc(files.id))
+                .limit(limit)
+            )
+          )
+          .returning({ id: files.id })
+      ).map((row) => row.id),
+
+    claimPurgeable: async (graceCutoff: UtcDatetime, claimedAt: UtcDatetime, limit: number) =>
+      (
+        await db
+          .update(files)
+          .set({ status: "purging", updatedAt: claimedAt })
+          .where(
+            inArray(
+              files.id,
+              db
+                .select({ id: files.id })
+                .from(files)
+                .where(
+                  and(
+                    inWorkspace,
+                    eq(files.status, "ready"),
+                    or(
+                      and(
+                        isNotNull(files.orphanedAt),
+                        lt(files.orphanedAt, graceCutoff),
+                        not(hasLiveReference)
+                      ),
+                      deletedBefore(graceCutoff)
+                    )
+                  )
+                )
+                .orderBy(asc(files.id))
+                .limit(limit)
+            )
+          )
+          .returning({ id: files.id })
+      ).map((row) => row.id),
+
+    listPurging: (afterId: string | null, limit: number): Promise<FileRow[]> =>
+      db
+        .select()
+        .from(files)
+        .where(
+          and(
+            inWorkspace,
+            eq(files.status, "purging"),
+            afterId === null ? undefined : gt(files.id, afterId)
+          )
+        )
+        .orderBy(asc(files.id))
+        .limit(limit),
+
+    // A claim stamps updatedAt, so matching it too means a late GC run removes only the row it
+    // claimed, never a newer row that took the same id and key after the claimed one was purged.
+    hardDeletePurging: async (
+      rows: readonly Pick<FileRow, "id" | "storageKey" | "updatedAt">[]
+    ): Promise<string[]> => {
+      const removed: string[] = []
+      for (const chunk of chunksOf(rows, ID_CHUNK_SIZE / 2)) {
+        const ids = (
+          await db
+            .delete(files)
+            .where(
+              and(
+                inWorkspace,
+                eq(files.status, "purging"),
+                or(
+                  ...chunk.map((row) =>
+                    and(
+                      eq(files.id, row.id),
+                      eq(files.storageKey, row.storageKey),
+                      eq(files.updatedAt, row.updatedAt)
+                    )
+                  )
+                )
+              )
+            )
+            .returning({ id: files.id })
+        ).map((row) => row.id)
+        if (ids.length === 0) continue
+        await db.delete(deletions).where(
           and(
             inArray(
               deletions.ownerKey,
@@ -242,51 +437,10 @@ export const createFilesRepo = (db: DataDb, workspaceId: string) => {
             eq(deletions.workspaceId, workspaceId)
           )
         )
-      return removed.length
+        removed.push(...ids)
+      }
+      return removed
     },
-
-    listExpiredPending: (cutoff: UtcDatetime): Promise<FileRow[]> =>
-      db
-        .select()
-        .from(files)
-        .where(and(inWorkspace, eq(files.status, "pending"), lt(files.createdAt, cutoff))),
-
-    listUnreferencedReady: (): Promise<FileRow[]> =>
-      db
-        .select()
-        .from(files)
-        .where(and(liveReady, isNull(files.orphanedAt), not(hasLiveReference))),
-
-    listReferencedOrphans: (): Promise<FileRow[]> =>
-      db
-        .select()
-        .from(files)
-        .where(and(liveReady, isNotNull(files.orphanedAt), hasLiveReference)),
-
-    listPurgeable: (cutoff: UtcDatetime): Promise<FileRow[]> =>
-      db
-        .select()
-        .from(files)
-        .where(
-          and(
-            inWorkspace,
-            or(
-              and(isNotNull(files.orphanedAt), lt(files.orphanedAt, cutoff), not(hasLiveReference)),
-              exists(
-                db
-                  .select({ one: sql`1` })
-                  .from(deletions)
-                  .where(
-                    and(
-                      eq(deletions.ownerKey, sql`${"file:"} || ${files.id}`),
-                      eq(deletions.workspaceId, workspaceId),
-                      lt(deletions.deletedAt, cutoff)
-                    )
-                  )
-              )
-            )
-          )
-        ),
   }
 }
 

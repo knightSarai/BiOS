@@ -10,7 +10,7 @@ import {
 import * as Y from "yjs"
 import { diagramPreviewsOf, pruneDiagramPreviews } from "./diagram-previews"
 import { replaceTitleInDoc, seedDocument } from "./document-content"
-import { startAndInsert } from "./file-drop-plugin"
+import { fileIdsOf, startAndInsert } from "./file-drop-plugin"
 import {
   bindEditorView,
   PRUNE_DELAY_MS,
@@ -61,18 +61,6 @@ const bodyHasContent = (doc: Node) => {
     if (!isBlankParagraph(doc.child(index))) return true
   }
   return false
-}
-
-const fileIdsOf = (doc: Node) => {
-  const ids: string[] = []
-  doc.descendants((node) => {
-    if (node.type === nodes.image || node.type === nodes.file) {
-      const fileId: unknown = node.attrs.fileId
-      if (typeof fileId === "string" && fileId) ids.push(fileId)
-    }
-    return !node.isTextblock
-  })
-  return ids
 }
 
 // The whole draft as one update, its title paragraph holding the activity's title.
@@ -130,8 +118,11 @@ const mountDraftEditor = (options: DraftEditorOptions) => {
   const view = () => current.bound.view
   const stopFileIdTracking = trackFileIds(options.files, view)
 
+  // A draft that is reset or closed never reaches the server, so its uploads stop here; the
+  // form only resets after a create once every upload has finished.
   const close = () => {
     clearTimeout(pruneTimer)
+    for (const fileId of fileIdsOf(view().state.doc)) options.files?.clearUpload(fileId)
     current.bound.destroy()
     current.ydoc.destroy()
   }

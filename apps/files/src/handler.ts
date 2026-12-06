@@ -1,5 +1,5 @@
 import { now } from "@knight-os/core/datetime"
-import { BadRequestError } from "@knight-os/core/errors"
+import { BadRequestError, ConflictError } from "@knight-os/core/errors"
 import {
   BlobAlreadyExistsError,
   blobStore as defaultBlobStore,
@@ -12,6 +12,7 @@ import {
   verifyLocalUploadToken,
   verifyMediaToken,
   type BlobStore,
+  type ByteRange,
 } from "@knight-os/server/files-server"
 import { z } from "zod"
 
@@ -112,6 +113,52 @@ const resolveAccess = (
 const storageKeyOf = (target: { workspaceId: string; fileId: string }) =>
   `ws-${target.workspaceId}/${target.fileId}`
 
+type RangeRequest =
+  | { kind: "whole" }
+  | { kind: "part"; range: ByteRange }
+  | { kind: "unsatisfiable" }
+
+const SINGLE_RANGE = /^bytes=(\d*)-(\d*)$/
+
+// One range only; a multi-range or malformed header is ignored and the whole file is sent.
+export const parseRangeHeader = (header: string | null, totalBytes: number): RangeRequest => {
+  if (header === null) return { kind: "whole" }
+  const match = SINGLE_RANGE.exec(header.trim())
+  if (!match) return { kind: "whole" }
+  const [, startText = "", endText = ""] = match
+  if (startText === "" && endText === "") return { kind: "whole" }
+  const last = totalBytes - 1
+
+  if (startText === "") {
+    const suffix = Number(endText)
+    if (!Number.isSafeInteger(suffix)) return { kind: "whole" }
+    if (suffix === 0 || totalBytes === 0) return { kind: "unsatisfiable" }
+    return { kind: "part", range: { start: Math.max(0, totalBytes - suffix), end: last } }
+  }
+
+  const start = Number(startText)
+  const end = endText === "" ? null : Number(endText)
+  if (!Number.isSafeInteger(start)) return { kind: "whole" }
+  if (end !== null && (!Number.isSafeInteger(end) || end < start)) return { kind: "whole" }
+  if (start >= totalBytes) return { kind: "unsatisfiable" }
+  return { kind: "part", range: { start, end: Math.min(end ?? last, last) } }
+}
+
+const servingHeadersOf = (
+  request: Request,
+  meta: { contentType?: string | undefined; filename?: string | undefined }
+) => {
+  const { headers } = fileServingPolicy(meta.contentType ?? OCTET_STREAM, {
+    download: new URL(request.url).searchParams.get("download") === "1",
+    filename: meta.filename,
+    isolatedOrigin: true,
+  })
+  return { ...headers, "Accept-Ranges": "bytes" }
+}
+
+const discard = (stream: { body: ReadableStream<Uint8Array> }) =>
+  stream.body.cancel().catch(() => undefined)
+
 const handleFileServe = async (request: Request, splat: string, deps: ResolvedDeps) => {
   const target = parseFileSplat(splat)
   if (!target) return status(404)
@@ -120,21 +167,54 @@ const handleFileServe = async (request: Request, splat: string, deps: ResolvedDe
   if (access === "unauthenticated") return status(401)
   if (access === "forbidden") return status(404)
 
-  const stream = await deps.blobStore.getStream(storageKeyOf(target))
-  if (!stream) return status(404)
-  if (!stream.ready) {
-    await stream.body.cancel().catch(() => undefined)
-    return status(404)
+  const key = storageKeyOf(target)
+  const rangeHeader = request.headers.get("range")
+
+  // Only HEAD and ranged reads need the size up front; a plain GET learns it from the stream.
+  if (request.method.toUpperCase() === "HEAD" || rangeHeader !== null) {
+    const head = await deps.blobStore.head(key)
+    if (!head?.ready) return status(404)
+    const headers = servingHeadersOf(request, head)
+
+    if (request.method.toUpperCase() === "HEAD") {
+      return new Response(null, {
+        status: 200,
+        headers: { ...headers, "Content-Length": String(head.sizeBytes) },
+      })
+    }
+
+    const requested = parseRangeHeader(rangeHeader, head.sizeBytes)
+    if (requested.kind === "unsatisfiable") {
+      return status(416, { "Accept-Ranges": "bytes", "Content-Range": `bytes */${head.sizeBytes}` })
+    }
+    if (requested.kind === "part") {
+      const { start, end } = requested.range
+      const stream = await deps.blobStore.getStream(key, requested.range)
+      if (!stream) return status(404)
+      if (!stream.ready) {
+        await discard(stream)
+        return status(404)
+      }
+      return new Response(stream.body, {
+        status: 206,
+        headers: {
+          ...headers,
+          "Content-Range": `bytes ${start}-${end}/${head.sizeBytes}`,
+          "Content-Length": String(end - start + 1),
+        },
+      })
+    }
   }
 
-  const { headers } = fileServingPolicy(stream.contentType ?? OCTET_STREAM, {
-    download: new URL(request.url).searchParams.get("download") === "1",
-    filename: stream.filename,
-    isolatedOrigin: true,
-  })
+  const stream = await deps.blobStore.getStream(key)
+  if (!stream) return status(404)
+  if (!stream.ready) {
+    await discard(stream)
+    return status(404)
+  }
   return new Response(stream.body, {
     status: 200,
-    headers: { ...headers, "Content-Length": String(stream.sizeBytes) },
+    headers: { ...servingHeadersOf(request, stream), "Content-Length": String(stream.sizeBytes) },
   })
 }
 
@@ -144,12 +224,62 @@ const matchingOrigin = (request: Request, appOrigin: string) =>
 const cookieCors = (origin: string) => ({
   "Access-Control-Allow-Origin": origin,
   "Access-Control-Allow-Credentials": "true",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Methods": "POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type",
   Vary: "Origin",
 })
 
 const cookieBodySchema = z.object({ token: z.string().min(1) })
+
+export const MAX_COOKIE_BODY_BYTES = 8192
+
+class BodyTooLargeError extends Error {
+  constructor() {
+    super("Request body is too large")
+    this.name = "BodyTooLargeError"
+  }
+}
+
+// The exchange is reachable before any auth check, so it never buffers more than a token's worth.
+const readCappedText = async (request: Request, maxBytes: number) => {
+  const declared = Number(request.headers.get("content-length") ?? "0")
+  if (Number.isFinite(declared) && declared > maxBytes) throw new BodyTooLargeError()
+  if (!request.body) return ""
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.length
+      if (total > maxBytes) throw new BodyTooLargeError()
+      chunks.push(value)
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined)
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks))
+}
+
+const parseJson = (text: string): unknown => {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
+// Host-only on purpose: no Domain attribute, so the cookie never reaches the app's host.
+const mediaCookie = (value: string, maxAge: number, secure: boolean) =>
+  [
+    `${MEDIA_COOKIE_NAME}=${value}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${maxAge}`,
+    ...(secure ? ["Secure"] : []),
+  ].join("; ")
 
 const isSecureRequest = (request: Request, deps: ResolvedDeps) =>
   deps.secureCookies ??
@@ -167,7 +297,14 @@ const handleCookieExchange = async (request: Request, deps: ResolvedDeps) => {
   if (origin === null) return status(403)
   const cors = cookieCors(origin)
 
-  const body = cookieBodySchema.safeParse(await request.json().catch(() => null))
+  let text: string
+  try {
+    text = await readCappedText(request, MAX_COOKIE_BODY_BYTES)
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) return status(413, cors)
+    throw error
+  }
+  const body = cookieBodySchema.safeParse(parseJson(text))
   if (!body.success) return status(400, cors)
 
   const payload = verifyMediaToken(body.data.token, deps.secret)
@@ -175,17 +312,16 @@ const handleCookieExchange = async (request: Request, deps: ResolvedDeps) => {
   if (payload.fileId !== undefined) return status(400, cors)
 
   const maxAge = Math.max(1, payload.exp - nowUnixSeconds())
-  // Host-only on purpose: no Domain attribute, so the cookie never reaches the app's host.
-  const cookie = [
-    `${MEDIA_COOKIE_NAME}=${body.data.token}`,
-    "Path=/",
-    "HttpOnly",
-    "SameSite=Lax",
-    `Max-Age=${maxAge}`,
-    ...(isSecureRequest(request, deps) ? ["Secure"] : []),
-  ].join("; ")
-
+  const cookie = mediaCookie(body.data.token, maxAge, isSecureRequest(request, deps))
   return status(204, { ...cors, "Set-Cookie": cookie })
+}
+
+// Sign-out calls this so the browser drops the cookie before its token would expire.
+const handleCookieDelete = (request: Request, deps: ResolvedDeps) => {
+  const origin = matchingOrigin(request, deps.appOrigin)
+  if (origin === null) return status(403)
+  const cookie = mediaCookie("", 0, isSecureRequest(request, deps))
+  return status(204, { ...cookieCors(origin), "Set-Cookie": cookie })
 }
 
 const uploadCors = (origin: string) => ({
@@ -200,7 +336,7 @@ const handleUploadOptions = (request: Request, deps: ResolvedDeps) => {
   return status(204, {
     ...uploadCors(origin),
     "Access-Control-Allow-Methods": "PUT, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Content-Length",
+    "Access-Control-Allow-Headers": "Content-Type, Content-Length, If-None-Match",
   })
 }
 
@@ -219,7 +355,10 @@ const handleUploadPut = async (request: Request, token: string, deps: ResolvedDe
   try {
     await receiveLocalUpload(blobsDir, payload, request.body ?? new Uint8Array())
   } catch (error) {
-    if (error instanceof BlobAlreadyExistsError) return status(409, cors)
+    // The same answer S3 gives a second If-None-Match PUT, so clients handle one status.
+    if (error instanceof BlobAlreadyExistsError) return status(412, cors)
+    // Another PUT is still publishing these bytes; a retry settles it either way.
+    if (error instanceof ConflictError) return status(409, cors)
     if (error instanceof BadRequestError) return status(400, cors)
     throw error
   }
@@ -252,15 +391,16 @@ export const createFilesFetchHandler = (deps: FilesHandlerDeps = {}) => {
     }
 
     if (pathname.startsWith("/f/")) {
-      return method === "GET"
+      return method === "GET" || method === "HEAD"
         ? handleFileServe(request, pathname.slice("/f/".length), resolved)
-        : notAllowed("GET")
+        : notAllowed("GET, HEAD")
     }
 
     if (pathname === "/auth/cookie") {
       if (method === "OPTIONS") return handleCookieOptions(request, resolved)
       if (method === "POST") return handleCookieExchange(request, resolved)
-      return notAllowed("POST, OPTIONS")
+      if (method === "DELETE") return handleCookieDelete(request, resolved)
+      return notAllowed("POST, DELETE, OPTIONS")
     }
 
     if (pathname.startsWith("/upload/")) {

@@ -14,9 +14,11 @@ import { readCapped } from "./read-capped"
 import {
   BlobNotFoundError,
   BlobTooLargeError,
+  isValidByteRange,
   type BlobFinalizedMeta,
   type BlobStore,
   type BlobStream,
+  type ByteRange,
 } from "./types"
 
 export type S3BlobStoreOptions = {
@@ -151,8 +153,14 @@ export const createS3BlobStore = (options: S3BlobStoreOptions): BlobStore => {
       return readCapped(output.Body.transformToWebStream(), end - start + 1, "truncate")
     },
 
-    getStream: async (key): Promise<BlobStream | null> => {
-      const output = await getObject(key)
+    getStream: async (key, range?: ByteRange): Promise<BlobStream | null> => {
+      if (range !== undefined && !isValidByteRange(range)) {
+        throw new BadRequestError("Invalid byte range")
+      }
+      const output = await getObject(
+        key,
+        range === undefined ? undefined : `bytes=${range.start}-${range.end}`
+      )
       if (!output?.Body) return null
       return {
         body: output.Body.transformToWebStream(),

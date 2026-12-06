@@ -24,6 +24,12 @@ export class FieldNameTakenError extends ConflictError {
   }
 }
 
+export class FileUsedElsewhereError extends ConflictError {
+  constructor() {
+    super("This file is used elsewhere; detach it instead.")
+  }
+}
+
 export class FolderLoopError extends BadRequestError {
   constructor() {
     super("A folder can't go inside itself.")

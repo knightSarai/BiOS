@@ -1,6 +1,11 @@
 import { addSeconds, isCivilDate, now, parseUtc } from "@knight-os/core/datetime"
-import { BadRequestError, NotFoundError } from "@knight-os/core/errors"
-import { replaceTitleInDoc, stampSchemaVersion } from "@knight-os/editor-core"
+import { BadRequestError, ConflictError, NotFoundError } from "@knight-os/core/errors"
+import {
+  isNewerSchemaVersion,
+  replaceTitleInDoc,
+  SCHEMA_VERSION,
+  stampSchemaVersion,
+} from "@knight-os/editor-core"
 import * as Y from "yjs"
 import {
   base64ToBytes,
@@ -21,7 +26,12 @@ import type {
 import type { ActivityFieldRow } from "../schema/activity-types"
 import type { ContentOwner } from "../schema/content-updates"
 import { uuidV7 } from "../schema/helpers"
-import { appendOwnerContent, contentHeadOf, seedOwnerContent } from "./content"
+import {
+  appendOwnerContent,
+  contentHeadOf,
+  replaceFileRefs,
+  seedOwnerContent,
+} from "./content"
 import { IdTakenError } from "./errors"
 import { resolveFieldsOfType } from "./type-field-support"
 
@@ -115,8 +125,14 @@ const draftedContentUpdate = (content: string, title: string) => {
   const ydoc = new Y.Doc()
   try {
     Y.applyUpdateV2(ydoc, bytes)
+    // Rewriting the title of a newer body would drop the parts this version doesn't know.
+    if (isNewerSchemaVersion(ydoc, SCHEMA_VERSION)) {
+      throw new ConflictError(
+        "This body was written in a newer version of the app and can't be saved here."
+      )
+    }
     replaceTitleInDoc(ydoc, title)
-    stampSchemaVersion(ydoc)
+    stampSchemaVersion(ydoc, SCHEMA_VERSION)
     return Y.encodeStateAsUpdateV2(ydoc)
   } finally {
     ydoc.destroy()
@@ -135,10 +151,7 @@ const seedDraftedContent = async (
   if (derived === null) return
   const sourceKey = `activity:${owner.id}` as const
   await repos.mentions.replaceForSource(sourceKey, derived.mentions)
-  await repos.fileRefs.replaceForSource(sourceKey, derived.fileRefs)
-  if (derived.fileRefs.length > 0) {
-    await repos.files.clearOrphanedAt(derived.fileRefs.map((ref) => ref.fileId))
-  }
+  await replaceFileRefs(repos, sourceKey, derived)
 }
 
 export const seedContent: WriteContent = (repos, owner, activity) =>

@@ -5,8 +5,10 @@ import { nowUnixSeconds, signCompactToken, verifyCompactToken } from "./signed-t
 
 export const DEFAULT_MEDIA_TOKEN_TTL_SECONDS = 30 * 60
 
-const DEV_FALLBACK_SECRET = "knight-os-dev-files-signing-secret"
+// Test runs only: dev and production read a real secret from .env or fail.
+const TEST_FALLBACK_SECRET = "knight-os-test-files-signing-secret"
 
+// The files server opens no database, so a token carries every workspace it may read.
 const mediaTokenPayloadSchema = z.object({
   sub: z.string().min(1),
   ws: z.array(z.string().min(1)),
@@ -19,7 +21,7 @@ export type MediaTokenPayload = z.infer<typeof mediaTokenPayloadSchema>
 
 export class FilesSigningSecretMissingError extends Error {
   constructor() {
-    super("FILES_SIGNING_SECRET (or BETTER_AUTH_SECRET) must be set in production")
+    super("FILES_SIGNING_SECRET (or BETTER_AUTH_SECRET) must be set to sign file URLs")
     this.name = "FilesSigningSecretMissingError"
   }
 }
@@ -27,7 +29,7 @@ export class FilesSigningSecretMissingError extends Error {
 // Derived rather than reused, so a leaked file token key never signs Better Auth sessions.
 export const resolveFilesSigningSecret = (
   env: Partial<
-    Record<"FILES_SIGNING_SECRET" | "BETTER_AUTH_SECRET" | "NODE_ENV", string>
+    Record<"FILES_SIGNING_SECRET" | "BETTER_AUTH_SECRET" | "NODE_ENV" | "VITEST", string>
   > = process.env
 ) => {
   const explicit = env.FILES_SIGNING_SECRET?.trim()
@@ -36,8 +38,8 @@ export const resolveFilesSigningSecret = (
   if (authSecret) {
     return createHmac("sha256", authSecret).update("knight-os/files-signing").digest("hex")
   }
-  if (env.NODE_ENV === "production") throw new FilesSigningSecretMissingError()
-  return DEV_FALLBACK_SECRET
+  if (env.NODE_ENV === "test" || Boolean(env.VITEST)) return TEST_FALLBACK_SECRET
+  throw new FilesSigningSecretMissingError()
 }
 
 export const signMediaToken = (

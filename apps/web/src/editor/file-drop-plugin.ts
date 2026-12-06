@@ -1,3 +1,4 @@
+import type { Node } from "prosemirror-model"
 import {
   Plugin,
   Selection,
@@ -133,8 +134,67 @@ const replaceFileId = (state: EditorState, from: string, to: string) => {
   return tr.docChanged ? tr : null
 }
 
+const fileIdsOf = (doc: Node) => {
+  const ids: string[] = []
+  doc.descendants((node) => {
+    if (node.type === nodes.image || node.type === nodes.file) {
+      const fileId: unknown = node.attrs.fileId
+      if (typeof fileId === "string" && fileId) ids.push(fileId)
+    }
+    return !node.isTextblock
+  })
+  return ids
+}
+
+// Long enough for Undo to bring a deleted block back before its upload is dropped.
+const REMOVED_UPLOAD_GRACE_MS = 10_000
+
+// However a block leaves (Backspace, cut, its Remove button), an upload nothing shows anymore
+// is canceled and its local copy released.
+const cancelRemovedUploads = (bridge: FileBridge, view: EditorView) => {
+  let present = new Set(fileIdsOf(view.state.doc))
+  const removed = new Map<string, ReturnType<typeof setTimeout>>()
+
+  const cancelIfStillGone = (fileId: string) => {
+    removed.delete(fileId)
+    if (!view.isDestroyed && fileIdsOf(view.state.doc).includes(fileId)) return
+    bridge.clearUpload(fileId)
+  }
+
+  return {
+    update: (current: EditorView, previous: EditorState) => {
+      if (current.state.doc === previous.doc) return
+      const next = new Set(fileIdsOf(current.state.doc))
+      // A block Undo brought back drops its pending cancel, so removing it again gets the full grace.
+      for (const fileId of next) {
+        const timer = removed.get(fileId)
+        if (timer === undefined) continue
+        clearTimeout(timer)
+        removed.delete(fileId)
+      }
+      for (const fileId of present) {
+        if (next.has(fileId)) continue
+        removed.set(
+          fileId,
+          setTimeout(() => cancelIfStillGone(fileId), REMOVED_UPLOAD_GRACE_MS)
+        )
+      }
+      present = next
+    },
+    // Undo history goes with the editor, so a block removed before it closed can't come back.
+    destroy: () => {
+      for (const [fileId, timer] of removed) {
+        clearTimeout(timer)
+        if (!present.has(fileId)) bridge.clearUpload(fileId)
+      }
+      removed.clear()
+    },
+  }
+}
+
 const fileDropPlugin = (bridge: FileBridge) =>
   new Plugin({
+    view: (view) => cancelRemovedUploads(bridge, view),
     props: {
       handlePaste(view, event) {
         const files = pastedFilesOf(event.clipboardData)
@@ -162,8 +222,11 @@ const fileDropPlugin = (bridge: FileBridge) =>
   })
 
 export {
+  cancelRemovedUploads,
   FILE_PICK_META,
   fileDropPlugin,
+  fileIdsOf,
+  REMOVED_UPLOAD_GRACE_MS,
   handleFilePickRequest,
   insertFileBlocks,
   insertFileBlocksAt,

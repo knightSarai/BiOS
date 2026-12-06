@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest"
 import * as Y from "yjs"
 import { now, parseUtc } from "@knight-os/core/datetime"
-import { DOCUMENT_FRAGMENT, META_MAP, versionKey } from "@knight-os/editor-core"
+import { DOCUMENT_FRAGMENT, META_MAP, SCHEMA_VERSION, versionKey } from "@knight-os/editor-core"
 import { base64ToBytes, bytesToBase64 } from "../content"
 import { makeRepos } from "../repositories"
 import type { ContentOwner } from "../schema/content-updates"
@@ -323,6 +323,45 @@ describe("sub-activities", () => {
       ["Round 2", parent.id, "KNI-3"],
       ["Set 1", first.id, "KNI-4"],
     ])
+  })
+
+  it("caps how many repeats and how much body one series request carries", async () => {
+    const { caller, draft, home, parent } = await setupFamily()
+    const holder = draft(home.id, "Scales")
+    const repeat = (index: number, content?: string) =>
+      draft(home.id, `Scales ${index}`, { generated: "step", ...(content && { content }) })
+
+    await expect(
+      caller.activities.addSeries({
+        ...mine,
+        parentId: parent.id,
+        holder,
+        repeats: Array.from({ length: 501 }, (_, index) => repeat(index)),
+      })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" })
+
+    const fourMegabytes = "A".repeat(4 * 1024 * 1024)
+    await expect(
+      caller.activities.addSeries({
+        ...mine,
+        parentId: parent.id,
+        holder,
+        repeats: [1, 2, 3].map((index) => repeat(index, fourMegabytes)),
+      })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" })
+    expect(await caller.activities.subActivities({ ...mine, parentId: parent.id })).toHaveLength(2)
+  })
+
+  it("caps how much body one createMany request carries", async () => {
+    const { draft, createMany, home } = await setupFamily()
+    const fourMegabytes = "A".repeat(4 * 1024 * 1024)
+
+    await expect(
+      createMany([1, 2, 3].map((index) => draft(home.id, `Big ${index}`, { content: fourMegabytes })))
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" })
+    await expect(
+      createMany(Array.from({ length: 501 }, (_, index) => draft(home.id, `Many ${index}`)))
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" })
   })
 
   it("makes an empty parent the series of repeats", async () => {
@@ -752,7 +791,7 @@ describe("title from the body (SL6)", () => {
     const [created] = await createMany([draft(home.id, "Run 5 km")])
     const id = created!.id
     const appended = await editBody(caller, id, (ydoc) => {
-      ydoc.getMap(META_MAP).set(versionKey(2), true)
+      ydoc.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true)
       retitle("From the future")(ydoc)
     })
     expect(appended).toMatchObject({ inserted: true, derived: null, derivedChanged: false })

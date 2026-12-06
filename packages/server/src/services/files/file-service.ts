@@ -6,8 +6,10 @@ import {
   fileOwnerKeyOf,
   fileStorageKey,
   isValidUuid,
+  isWorkspaceStorageKey,
   keyBetween,
   sanitizeFilename,
+  UPLOAD_URL_TTL_SECONDS,
   uuidV7,
   type FileOwner,
   type FileRow,
@@ -16,6 +18,7 @@ import {
 } from "@knight-os/data"
 import type { WorkspaceRegistry } from "#db/workspace-registry"
 import type { BlobStore } from "../blob-store/types"
+import { logger } from "../logger"
 import {
   DEFAULT_MEDIA_TOKEN_TTL_SECONDS,
   resolveFilesSigningSecret,
@@ -26,14 +29,14 @@ import {
   MAX_IMAGE_DIMENSION,
   normalizeMimeType,
   OCTET_STREAM,
-  parseImageDimensions,
+  readImageDimensions,
   sniffMimeFromBytes,
   SNIFF_BYTES,
   type ImageDimensions,
 } from "./mime-and-dimensions"
 
 export const DEFAULT_MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
-export const UPLOAD_URL_TTL_SECONDS = 15 * 60
+export { UPLOAD_URL_TTL_SECONDS }
 export const SINGLE_FILE_MEDIA_TOKEN_TTL_SECONDS = 5 * 60
 export const MAX_THUMBHASH_LENGTH = 256
 export const DEFAULT_PENDING_MAX_AGE_HOURS = 24
@@ -92,17 +95,39 @@ export class FileIdTakenError extends ConflictError {
   }
 }
 
-export const prepareUpload = (
-  deps: FileServiceDeps,
-  input: {
-    workspaceId: string
-    userId: string
-    id?: string
-    filename: string
-    mimeType: string
-    sizeBytes: number
+// Drivers wrap SQLite errors differently, so the constraint code is looked for down the cause chain.
+const isConstraintViolation = (error: unknown) => {
+  const seen = new Set<object>()
+  let current: unknown = error
+  while (typeof current === "object" && current !== null && !seen.has(current)) {
+    const { code, message } = current as { code?: unknown; message?: unknown }
+    if (typeof code === "string" && code.startsWith("SQLITE_CONSTRAINT")) return true
+    if (typeof message === "string" && /UNIQUE constraint failed/i.test(message)) return true
+    seen.add(current)
+    current = (current as { cause?: unknown }).cause
   }
-) =>
+  return false
+}
+
+type PrepareUploadInput = {
+  workspaceId: string
+  userId: string
+  id?: string
+  filename: string
+  mimeType: string
+  sizeBytes: number
+}
+
+// A retry after a lost response asks for the same id again; the same uploader with the same
+// size gets a fresh URL for the row it already holds, anyone else gets a conflict.
+const isRetryOf = (row: FileRow, input: PrepareUploadInput, live: boolean) =>
+  live &&
+  row.status === "pending" &&
+  row.uploadedByUserId === input.userId &&
+  row.sizeBytes === input.sizeBytes &&
+  isWorkspaceStorageKey(input.workspaceId, row.storageKey)
+
+export const prepareUpload = (deps: FileServiceDeps, input: PrepareUploadInput) =>
   withWorkspace(deps.registry, input.workspaceId, async (ctx) => {
     const maxFileSizeBytes = deps.maxFileSizeBytes ?? resolveMaxFileSizeBytes()
     if (!Number.isSafeInteger(input.sizeBytes) || input.sizeBytes < 1) {
@@ -112,38 +137,54 @@ export const prepareUpload = (
       throw new BadRequestError(`File is larger than ${maxFileSizeBytes} bytes`)
     }
     const requestedId = input.id?.toLowerCase()
-    if (requestedId !== undefined) {
-      if (!isValidUuid(requestedId)) throw new BadRequestError("File id must be a UUID")
-      if (await ctx.repos.files.existsIncludingDeleted(requestedId)) throw new FileIdTakenError()
+    if (requestedId !== undefined && !isValidUuid(requestedId)) {
+      throw new BadRequestError("File id must be a UUID")
     }
 
     const fileId = requestedId ?? uuidV7()
-    const storageKey = fileStorageKey(input.workspaceId, fileId)
+    const filename = sanitizeFilename(input.filename)
     const mimeType = normalizeMimeType(input.mimeType) ?? OCTET_STREAM
-    const createdAt = parseUtc(now())
+    const current = parseUtc(now())
 
-    await ctx.repos.files.insert({
-      id: fileId,
-      storageKey,
-      filename: sanitizeFilename(input.filename),
-      mimeType,
-      sizeBytes: input.sizeBytes,
-      status: "pending",
-      uploadedByUserId: input.userId,
-      createdAt,
-      updatedAt: createdAt,
+    const row = await ctx.withTransaction(async (repos) => {
+      if (!(await repos.files.existsIncludingDeleted(fileId))) {
+        return repos.files.insert({
+          id: fileId,
+          storageKey: fileStorageKey(input.workspaceId, fileId),
+          filename,
+          mimeType,
+          sizeBytes: input.sizeBytes,
+          status: "pending",
+          uploadedByUserId: input.userId,
+          createdAt: current,
+          updatedAt: current,
+        })
+      }
+      const existing = await repos.files.byIdIncludingDeleted(fileId)
+      const live = (await repos.files.byId(fileId)) !== null
+      if (!existing || !isRetryOf(existing, input, live)) throw new FileIdTakenError()
+      const refreshed = await repos.files.refreshPending(fileId, {
+        filename,
+        mimeType,
+        updatedAt: current,
+      })
+      if (!refreshed) throw new FileIdTakenError()
+      return refreshed
+    }).catch((error: unknown) => {
+      if (isConstraintViolation(error)) throw new FileIdTakenError()
+      throw error
     })
 
     const prepared = await deps.blobStore.preparePut({
-      key: storageKey,
-      contentType: mimeType,
-      contentLength: input.sizeBytes,
+      key: row.storageKey,
+      contentType: row.mimeType,
+      contentLength: row.sizeBytes,
       expiresInSeconds: UPLOAD_URL_TTL_SECONDS,
     })
 
     return {
-      fileId,
-      storageKey,
+      fileId: row.id,
+      storageKey: row.storageKey,
       uploadUrl: prepared.url,
       method: "PUT" as const,
       headers: prepared.headers,
@@ -156,6 +197,8 @@ const isDimension = (value: number | undefined): value is number =>
   Number.isInteger(value) &&
   value >= 1 &&
   value <= MAX_IMAGE_DIMENSION
+
+const isHeaderSide = (value: number) => Number.isInteger(value) && value >= 1
 
 const resolveDimensions = (
   mimeType: string,
@@ -172,10 +215,14 @@ const resolveDimensions = (
   }
   const visual = mimeType.startsWith("image/") || mimeType.startsWith("video/")
   if (!visual) return null
+  // The header is what browsers will decode, so it wins over whatever the client measured. Sides
+  // past MAX_IMAGE_DIMENSION are kept as declared so the client can refuse to decode them inline.
+  const declared = readImageDimensions(bytes, mimeType)
+  if (declared && isHeaderSide(declared.width) && isHeaderSide(declared.height)) return declared
   if (isDimension(client.width) && isDimension(client.height)) {
     return { width: client.width, height: client.height }
   }
-  return parseImageDimensions(bytes, mimeType)
+  return null
 }
 
 const validateThumbhash = (thumbhash: string | undefined) => {
@@ -186,12 +233,16 @@ const validateThumbhash = (thumbhash: string | undefined) => {
   return thumbhash
 }
 
+// A missing or deleted owner keeps the finalized file and reports attached: false, so the
+// uploaded bytes survive for a retry against a live owner. A link that already exists counts as
+// attached, so a retry after a lost response reads the same as the first finalize.
 const attachInTransaction = async (repos: Repos, fileId: string, owner: FileOwner) => {
   const ownerKey = fileOwnerKeyOf(owner)
+  if (!(await repos.files.isLiveOwner(ownerKey))) return false
   const sortKey = keyBetween(await repos.fileLinks.lastSortKey(ownerKey), null)
-  const attached = await repos.fileLinks.attach(fileId, ownerKey, sortKey, parseUtc(now()))
+  await repos.fileLinks.attach(fileId, ownerKey, sortKey, parseUtc(now()))
   await repos.files.clearOrphanedAt([fileId])
-  return attached
+  return true
 }
 
 export type FinalizeUploadResult = { file: FileRow; attached: boolean }
@@ -211,15 +262,21 @@ export const finalizeUpload = (
     const maxFileSizeBytes = deps.maxFileSizeBytes ?? resolveMaxFileSizeBytes()
     const { attachToOwner } = input
     const row = await ctx.repos.files.byId(input.fileId)
-    if (!row) throw new FileNotFoundError()
+    if (!row || !isWorkspaceStorageKey(input.workspaceId, row.storageKey)) {
+      throw new FileNotFoundError()
+    }
 
-    const finishReady = (file: FileRow) =>
-      ctx.withTransaction(async (repos) => ({
-        file,
-        attached: attachToOwner ? await attachInTransaction(repos, file.id, attachToOwner) : false,
-      }))
-
-    if (row.status === "ready") return finishReady(row)
+    if (row.status === "ready") {
+      return ctx.withTransaction(async (repos) => {
+        // GC may have claimed the row since the read above.
+        const file = await repos.files.byIdReadyForKey(row.id, row.storageKey, row.createdAt)
+        if (!file) throw new FileNotFoundError()
+        return {
+          file,
+          attached: attachToOwner ? await attachInTransaction(repos, file.id, attachToOwner) : false,
+        }
+      })
+    }
 
     const head = await deps.blobStore.head(row.storageKey)
     if (!head) throw new BadRequestError("The upload has not arrived yet")
@@ -244,16 +301,21 @@ export const finalizeUpload = (
     await deps.blobStore.finalize(row.storageKey, { contentType: mimeType, filename: row.filename })
 
     return ctx.withTransaction(async (repos) => {
-      const ready = await repos.files.markReady(row.id, {
-        mimeType,
-        sizeBytes: head.sizeBytes,
-        width: dimensions?.width ?? null,
-        height: dimensions?.height ?? null,
-        thumbhash,
-        updatedAt: parseUtc(now()),
-      })
+      const ready = await repos.files.markReady(
+        row.id,
+        row.storageKey,
+        {
+          mimeType,
+          sizeBytes: head.sizeBytes,
+          width: dimensions?.width ?? null,
+          height: dimensions?.height ?? null,
+          thumbhash,
+          updatedAt: parseUtc(now()),
+        },
+        row.createdAt
+      )
       // A concurrent finalize may have won the race; its result stands.
-      const file = ready ?? (await repos.files.byIdReady(row.id))
+      const file = ready ?? (await repos.files.byIdReadyForKey(row.id, row.storageKey, row.createdAt))
       if (!file) throw new FileNotFoundError()
       return {
         file,
@@ -300,19 +362,77 @@ export const mintMediaTokenForUser = async (
   }
 }
 
+export const GC_BATCH_SIZE = 100
+
 export type WorkspaceFileGcResult = {
   workspaceId: string
   expiredPendingPurged: number
   orphansMarked: number
   orphansCleared: number
   filesPurged: number
+  purgeFailures: number
 }
 
-const deleteBlobs = async (blobStore: BlobStore, rows: readonly FileRow[]) => {
-  for (const row of rows) await blobStore.delete(row.storageKey)
+// Claimed rows are already invisible, so a blob delete that fails leaves its row purging and
+// the next run retries it; nothing live ever points at a deleted blob.
+const drainPurging = async (
+  ctx: UseCaseContext,
+  blobStore: BlobStore,
+  workspaceId: string,
+  expiredPendingIds: ReadonlySet<string>
+) => {
+  const totals = { expiredPendingPurged: 0, filesPurged: 0, purgeFailures: 0 }
+  let afterId: string | null = null
+  while (true) {
+    const batch = await ctx.repos.files.listPurging(afterId, GC_BATCH_SIZE)
+    if (batch.length === 0) return totals
+    afterId = batch.at(-1)!.id
+
+    const deleted: FileRow[] = []
+    for (const row of batch) {
+      if (!isWorkspaceStorageKey(workspaceId, row.storageKey)) {
+        logger.warn(
+          { workspaceId, fileId: row.id },
+          "File row points outside its workspace; dropping the row and keeping the blob"
+        )
+        deleted.push(row)
+        continue
+      }
+      try {
+        await blobStore.delete(row.storageKey)
+        deleted.push(row)
+      } catch (error) {
+        totals.purgeFailures += 1
+        logger.warn({ workspaceId, fileId: row.id, err: error }, "File blob delete failed")
+      }
+    }
+    if (deleted.length === 0) continue
+
+    // Links and refs go only for rows this run actually removed: a stale run whose row was
+    // already purged and recreated under the same id must leave the new row's links alone.
+    const removed = await ctx.withTransaction(async (repos) => {
+      const ids = await repos.files.hardDeletePurging(deleted)
+      await repos.fileLinks.deleteAllForFiles(ids)
+      await repos.fileRefs.deleteAllForFiles(ids)
+      return ids
+    })
+    for (const id of removed) {
+      if (expiredPendingIds.has(id)) totals.expiredPendingPurged += 1
+      else totals.filesPurged += 1
+    }
+  }
 }
 
-export const runWorkspaceFileGc = (
+const claimInBatches = async (claim: () => Promise<string[]>) => {
+  const claimed: string[] = []
+  while (true) {
+    const batch = await claim()
+    claimed.push(...batch)
+    if (batch.length < GC_BATCH_SIZE) return claimed
+  }
+}
+
+const sweepWorkspaceFiles = (
   deps: Pick<FileServiceDeps, "registry" | "blobStore">,
   input: { workspaceId: string; pendingMaxAgeHours?: number; graceDays?: number }
 ): Promise<WorkspaceFileGcResult> =>
@@ -327,36 +447,59 @@ export const runWorkspaceFileGc = (
       -(input.graceDays ?? DEFAULT_GC_GRACE_DAYS) * DAY_SECONDS
     )
 
-    const expiredPending = await ctx.repos.files.listExpiredPending(pendingCutoff)
-    await deleteBlobs(deps.blobStore, expiredPending)
-    const expiredPendingPurged = await ctx.repos.files.hardDelete(
-      expiredPending.map((row) => row.id)
+    const expiredPendingIds = new Set(
+      await claimInBatches(() =>
+        ctx.withTransaction((repos) =>
+          repos.files.claimExpiredPending(pendingCutoff, current, GC_BATCH_SIZE)
+        )
+      )
+    )
+    const { orphansCleared, orphansMarked } = await ctx.withTransaction(async (repos) => ({
+      orphansCleared: await repos.files.clearReferencedOrphans(),
+      orphansMarked: await repos.files.markUnreferencedOrphans(current),
+    }))
+    await claimInBatches(() =>
+      ctx.withTransaction((repos) =>
+        repos.files.claimPurgeable(graceCutoff, current, GC_BATCH_SIZE)
+      )
     )
 
-    const referencedOrphans = await ctx.repos.files.listReferencedOrphans()
-    const orphansCleared = await ctx.repos.files.clearOrphanedAt(
-      referencedOrphans.map((row) => row.id)
-    )
-    const unreferenced = await ctx.repos.files.listUnreferencedReady()
-    const orphansMarked = await ctx.repos.files.setOrphanedAt(
-      unreferenced.map((row) => row.id),
-      current
-    )
-
-    const purgeable = await ctx.repos.files.listPurgeable(graceCutoff)
-    await deleteBlobs(deps.blobStore, purgeable)
-    const purgeIds = purgeable.map((row) => row.id)
-    const filesPurged = await ctx.withTransaction(async (repos) => {
-      await repos.fileLinks.deleteAllForFiles(purgeIds)
-      await repos.fileRefs.deleteAllForFiles(purgeIds)
-      return repos.files.hardDelete(purgeIds)
-    })
+    const drained = await drainPurging(ctx, deps.blobStore, input.workspaceId, expiredPendingIds)
 
     return {
       workspaceId: input.workspaceId,
-      expiredPendingPurged,
       orphansMarked,
       orphansCleared,
-      filesPurged,
+      ...drained,
     }
   })
+
+const gcQueues = new WeakMap<FileServiceDeps["registry"], Map<string, Promise<void>>>()
+
+// One queue per registry and workspace keeps this process's runs from overlapping. Runs in
+// different processes only stay safe for rows: hardDeletePurging matches the claim, but the blob
+// key is derived from the file id, so such a run could still delete a reused id's new blob.
+const serializeWorkspaceGc = <T>(
+  registry: FileServiceDeps["registry"],
+  workspaceId: string,
+  run: () => Promise<T>
+): Promise<T> => {
+  const queue = gcQueues.get(registry) ?? new Map<string, Promise<void>>()
+  gcQueues.set(registry, queue)
+  const current = (queue.get(workspaceId) ?? Promise.resolve()).then(run)
+  const settled = current.then(
+    () => undefined,
+    () => undefined
+  )
+  queue.set(workspaceId, settled)
+  void settled.then(() => {
+    if (queue.get(workspaceId) === settled) queue.delete(workspaceId)
+  })
+  return current
+}
+
+export const runWorkspaceFileGc = (
+  deps: Pick<FileServiceDeps, "registry" | "blobStore">,
+  input: { workspaceId: string; pendingMaxAgeHours?: number; graceDays?: number }
+): Promise<WorkspaceFileGcResult> =>
+  serializeWorkspaceGc(deps.registry, input.workspaceId, () => sweepWorkspaceFiles(deps, input))

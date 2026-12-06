@@ -4,6 +4,7 @@ import * as Y from "yjs"
 import {
   DOCUMENT_FRAGMENT,
   META_MAP,
+  SCHEMA_VERSION,
   seedDocument,
   titledContentUpdate,
   versionKey,
@@ -383,7 +384,7 @@ describe("schema version gate", () => {
     expect(v1.derived?.title).toBe("Boxing plan")
 
     const before = Y.encodeStateVector(client)
-    client.getMap(META_MAP).set(versionKey(2), true)
+    client.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true)
     const v2 = await caller.content.append({
       ...mine,
       id: "v2",
@@ -419,9 +420,9 @@ const appendEdit = async (
   })
 }
 
-// A later schema's body: stamped v2, with an inline node this version doesn't know.
+// A later schema's body: stamped past this version, with an inline node it doesn't know.
 const makeNewer = (ydoc: Y.Doc) => {
-  ydoc.getMap(META_MAP).set(versionKey(2), true)
+  ydoc.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true)
   const paragraph = new Y.XmlElement("paragraph")
   const sparkle = new Y.XmlElement("sparkle")
   sparkle.setAttribute("glow", "bright")
@@ -711,7 +712,11 @@ describe("workspace isolation", () => {
 })
 
 describe("file_refs write-back", () => {
-  const insertReadyFile = async (repos: ReturnType<typeof makeRepos>, orphaned: boolean) => {
+  const insertReadyFile = async (
+    repos: ReturnType<typeof makeRepos>,
+    orphaned: boolean,
+    status: "ready" | "pending" | "purging" = "ready"
+  ) => {
     const id = uuidV7()
     const createdAt = parseUtc(now())
     return repos.files.insert({
@@ -720,7 +725,7 @@ describe("file_refs write-back", () => {
       filename: "photo.png",
       mimeType: "image/png",
       sizeBytes: 1024,
-      status: "ready",
+      status,
       width: 640,
       height: 480,
       uploadedByUserId: "user-1",
@@ -795,6 +800,35 @@ describe("file_refs write-back", () => {
 
     await appendEdit(caller, docOwner, "remove-all", (ydoc) => removeBlock(ydoc, "file"))
     expect(await repos.fileRefs.listForSource("document:doc-1")).toEqual([])
+  })
+
+  it("leaves a file GC is purging out of file_refs while the block stays in the body", async () => {
+    const { caller, handle } = await setup()
+    const repos = makeRepos(handle.db, WORKSPACES.mine)
+    const ready = await insertReadyFile(repos, false)
+    const pending = await insertReadyFile(repos, false, "pending")
+    const purging = await insertReadyFile(repos, false, "purging")
+    const unprepared = uuidV7()
+    await caller.content.append({
+      ...mine,
+      id: "seed",
+      owner: docOwner,
+      update: encode(titledContentUpdate("Files")),
+    })
+
+    const added = await appendEdit(caller, docOwner, "add", (ydoc) =>
+      insertBlocks(ydoc, [
+        fileBlock("image", "b-ready", ready.id),
+        fileBlock("image", "b-pending", pending.id),
+        fileBlock("image", "b-purging", purging.id),
+        fileBlock("file", "b-unprepared", unprepared),
+      ])
+    )
+
+    expect(added.derived?.fileRefs.map((ref) => ref.fileId)).toContain(purging.id)
+    expect(
+      (await repos.fileRefs.listForSource("document:doc-1")).map((row) => row.fileId).sort()
+    ).toEqual([ready.id, pending.id, unprepared].sort())
   })
 
   it("rebuilds activity file_refs and copies them onto a duplicate", async () => {
@@ -928,7 +962,7 @@ describe("activities created with a drafted body", () => {
     const ydoc = docFrom(loaded.update)
     expect(titleText(ydoc)).toBe("<title>Sparring</title>")
     expect(blockNamesOf(ydoc)).toEqual(["title", "image", "paragraph"])
-    expect(ydoc.getMap(META_MAP).get(versionKey(1))).toBe(true)
+    expect(ydoc.getMap(META_MAP).get(versionKey(SCHEMA_VERSION))).toBe(true)
 
     expect(await repos.fileRefs.listForSource(`activity:${id}`)).toMatchObject([
       { fileId: image.id, blockId: "b-img" },

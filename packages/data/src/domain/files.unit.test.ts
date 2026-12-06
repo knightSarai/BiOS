@@ -7,6 +7,7 @@ import {
   fileRefId,
   fileStorageKey,
   isValidUuid,
+  isWorkspaceStorageKey,
   parseFileOwnerKey,
   sanitizeFilename,
 } from "./files"
@@ -50,6 +51,62 @@ describe("sanitizeFilename", () => {
     expect(sanitizeFilename("b".repeat(250))).toBe("b".repeat(200))
     const longExtension = `name.${"x".repeat(240)}`
     expect(sanitizeFilename(longExtension)).toBe(longExtension.slice(0, 200))
+  })
+})
+
+describe("sanitizeFilename with Unicode", () => {
+  const isWellFormed = (value: string) => value.isWellFormed()
+
+  it("never splits an emoji at the length cap and survives URL encoding", () => {
+    const name = `${"a".repeat(199)}${"😀".repeat(5)}`
+    const cleaned = sanitizeFilename(name)
+
+    expect(Array.from(cleaned)).toHaveLength(200)
+    expect(cleaned.endsWith("😀")).toBe(true)
+    expect(isWellFormed(cleaned)).toBe(true)
+    expect(decodeURIComponent(encodeURIComponent(cleaned))).toBe(cleaned)
+  })
+
+  it("keeps the extension when emoji push a name over the cap", () => {
+    const cleaned = sanitizeFilename(`${"🥊".repeat(250)}.png`)
+
+    expect(Array.from(cleaned)).toHaveLength(200)
+    expect(cleaned.endsWith("🥊.png")).toBe(true)
+    expect(isWellFormed(cleaned)).toBe(true)
+  })
+
+  it("repairs a lone surrogate so the name can be encoded", () => {
+    const cleaned = sanitizeFilename("photo\uD83D.png")
+
+    expect(isWellFormed(cleaned)).toBe(true)
+    expect(() => encodeURIComponent(cleaned)).not.toThrow()
+  })
+
+  it("strips bidi overrides that would disguise the extension", () => {
+    expect(sanitizeFilename("invoice\u202Egpj.exe")).toBe("invoicegpj.exe")
+    expect(sanitizeFilename("\u2066report\u2069\u200B.pdf")).toBe("report.pdf")
+  })
+})
+
+describe("isWorkspaceStorageKey", () => {
+  it("accepts only one plain segment under the workspace's own prefix", () => {
+    const id = "0193a8d2-7b6c-7def-8abc-0123456789ab"
+    expect(isWorkspaceStorageKey("ws1", fileStorageKey("ws1", id))).toBe(true)
+    for (const key of [
+      fileStorageKey("ws2", id),
+      `ws-ws1/${id}.meta.json`,
+      `ws-ws1/${id}.0193a8d2.upload`,
+      `ws-ws1/../ws-ws2/${id}`,
+      `ws-ws1/a/b`,
+      `ws-ws1/`,
+      `ws-ws1/..`,
+      `ws-ws1/.hidden`,
+      `ws-ws10/${id}`,
+      `ws-ws1/${"a".repeat(201)}`,
+      `/ws-ws1/${id}`,
+    ]) {
+      expect(isWorkspaceStorageKey("ws1", key)).toBe(false)
+    }
   })
 })
 

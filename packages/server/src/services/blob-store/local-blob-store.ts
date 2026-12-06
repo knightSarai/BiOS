@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto"
+import { constants } from "node:fs"
 import {
+  copyFile,
   link,
   mkdir,
   open,
@@ -14,7 +16,7 @@ import { dirname, isAbsolute, resolve, sep } from "node:path"
 import { z } from "zod"
 import { resolveDataPath } from "@knight-os/auth/sqlite"
 import { fromUnixSeconds } from "@knight-os/core/datetime"
-import { BadRequestError } from "@knight-os/core/errors"
+import { BadRequestError, ConflictError } from "@knight-os/core/errors"
 import { resolveFilesBaseUrl } from "../files/files-origin"
 import { resolveFilesSigningSecret } from "../files/media-token"
 import { nowUnixSeconds, signCompactToken, verifyCompactToken } from "../files/signed-token"
@@ -23,10 +25,12 @@ import {
   BlobNotFoundError,
   BlobTooLargeError,
   InvalidBlobKeyError,
+  isValidByteRange,
   type BlobFinalizedMeta,
   type BlobHead,
   type BlobStore,
   type BlobStream,
+  type ByteRange,
 } from "./types"
 
 export const LOCAL_UPLOAD_PATH = "/upload"
@@ -48,6 +52,13 @@ export type LocalUploadPayload = z.infer<typeof localUploadPayloadSchema>
 export class UploadSizeMismatchError extends BadRequestError {
   constructor() {
     super("Upload size does not match the prepared size")
+  }
+}
+
+// Another PUT has placed the bytes but not yet published them; retrying settles it either way.
+export class UploadInProgressError extends ConflictError {
+  constructor() {
+    super("Upload is already in progress")
   }
 }
 
@@ -75,11 +86,33 @@ export const resolveBlobPath = (dir: string, key: string) => {
   return path
 }
 
-const isMissing = (error: unknown) =>
-  error instanceof Error && "code" in error && error.code === "ENOENT"
+const hasCode = (error: unknown, code: string) =>
+  error instanceof Error && "code" in error && error.code === code
 
-const isAlreadyExisting = (error: unknown) =>
-  error instanceof Error && "code" in error && error.code === "EEXIST"
+const isMissing = (error: unknown) => hasCode(error, "ENOENT")
+
+// Filesystems without hard links refuse link() with one of these.
+const NO_HARD_LINKS = ["EPERM", "ENOTSUP", "EXDEV"] as const
+
+// Both link() and an exclusive copy refuse an existing path, so the first upload wins and a
+// replayed URL can't swap bytes.
+const placeCreateOnly = async (from: string, to: string) => {
+  try {
+    await link(from, to)
+    return
+  } catch (error) {
+    if (hasCode(error, "EEXIST")) throw new BlobAlreadyExistsError()
+    if (!NO_HARD_LINKS.some((code) => hasCode(error, code))) throw error
+  }
+  try {
+    await copyFile(from, to, constants.COPYFILE_EXCL)
+  } catch (error) {
+    if (hasCode(error, "EEXIST")) throw new BlobAlreadyExistsError()
+    // The exclusive copy created the path, so a half-written one is ours to take away.
+    await rm(to, { force: true })
+    throw error
+  }
+}
 
 const statOrNull = async (path: string) => {
   try {
@@ -91,17 +124,22 @@ const statOrNull = async (path: string) => {
   }
 }
 
-const readMeta = async (path: string): Promise<BlobMeta> => {
+// The metadata file is renamed into place only after the bytes are complete, so a blob counts
+// as stored only once it exists; null means unpublished, whatever bytes are on disk.
+const readPublishedMeta = async (path: string): Promise<BlobMeta | null> => {
   try {
     const parsed = blobMetaSchema.safeParse(
       JSON.parse(await readFile(`${path}${META_SUFFIX}`, "utf8"))
     )
     return parsed.success ? parsed.data : {}
   } catch (error) {
-    if (isMissing(error)) return {}
+    if (isMissing(error)) return null
     throw error
   }
 }
+
+const isPublished = async (path: string) =>
+  (await statOrNull(`${path}${META_SUFFIX}`)) !== null
 
 const servingMetaOf = (meta: BlobMeta) => ({
   ...(meta.contentType !== undefined && { contentType: meta.contentType }),
@@ -121,13 +159,17 @@ const writeMetaAtomically = async (path: string, meta: BlobMeta) => {
 
 const STREAM_CHUNK_BYTES = 64 * 1024
 
-const streamFile = (handle: FileHandle) => {
-  let position = 0
+const streamFile = (handle: FileHandle, start: number, end: number) => {
+  let position = start
   return new ReadableStream<Uint8Array>({
     pull: async (controller) => {
       try {
-        const buffer = new Uint8Array(STREAM_CHUNK_BYTES)
-        const { bytesRead } = await handle.read(buffer, 0, buffer.length, position)
+        const remaining = end - position + 1
+        const buffer = new Uint8Array(Math.min(STREAM_CHUNK_BYTES, Math.max(remaining, 0)))
+        const { bytesRead } =
+          buffer.length === 0
+            ? { bytesRead: 0 }
+            : await handle.read(buffer, 0, buffer.length, position)
         if (bytesRead === 0) {
           controller.close()
           await handle.close()
@@ -183,6 +225,7 @@ export const receiveLocalUpload = async (
   const suffix = `.${randomUUID()}${TEMP_SUFFIX}`
   const tempBlob = `${path}${suffix}`
   const tempMeta = `${path}${META_SUFFIX}${suffix}`
+  let placedBlob = false
 
   try {
     const handle = await open(tempBlob, "wx")
@@ -200,19 +243,23 @@ export const receiveLocalUpload = async (
 
     const meta: BlobMeta = { contentType: payload.contentType, ready: false }
     await writeFile(tempMeta, JSON.stringify(meta), { flag: "wx" })
-    // link() fails with EEXIST atomically, unlike rename(), so a finalized blob is never replaced.
     try {
-      await link(tempBlob, path)
+      await placeCreateOnly(tempBlob, path)
     } catch (error) {
-      if (isAlreadyExisting(error)) throw new BlobAlreadyExistsError()
+      if (error instanceof BlobAlreadyExistsError && !(await isPublished(path))) {
+        throw new UploadInProgressError()
+      }
       throw error
     }
-    // Only the writer that won the link reaches the sidecar, and it never replaces a finalized one.
-    try {
-      await link(tempMeta, `${path}${META_SUFFIX}`)
-    } catch (error) {
-      if (!isAlreadyExisting(error)) throw error
-    }
+    placedBlob = true
+    // Only the writer that placed the bytes gets here, so any metadata it replaces is a leftover
+    // whose blob is gone, and the new bytes must start unready.
+    await rename(tempMeta, `${path}${META_SUFFIX}`)
+  } catch (error) {
+    // Bytes placed without their metadata would read as an upload in progress forever, refusing
+    // every retry; taking them back lets the next PUT start over.
+    if (placedBlob) await rm(path, { force: true })
+    throw error
   } finally {
     await rm(tempBlob, { force: true })
     await rm(tempMeta, { force: true })
@@ -256,9 +303,11 @@ export const createLocalBlobStore = (
 
     head: async (key) => {
       const path = resolveBlobPath(dir, key)
+      const meta = await readPublishedMeta(path)
+      if (!meta) return null
       const stats = await statOrNull(path)
       if (!stats) return null
-      return { sizeBytes: stats.size, ...servingMetaOf(await readMeta(path)) }
+      return { sizeBytes: stats.size, ...servingMetaOf(meta) }
     },
 
     readRange: async (key, start, end) => {
@@ -266,6 +315,7 @@ export const createLocalBlobStore = (
       if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
         throw new BadRequestError("Invalid byte range")
       }
+      if (!(await isPublished(path))) return null
       let handle
       try {
         handle = await open(path, "r")
@@ -285,8 +335,13 @@ export const createLocalBlobStore = (
       }
     },
 
-    getStream: async (key): Promise<BlobStream | null> => {
+    getStream: async (key, range?: ByteRange): Promise<BlobStream | null> => {
       const path = resolveBlobPath(dir, key)
+      if (range !== undefined && !isValidByteRange(range)) {
+        throw new BadRequestError("Invalid byte range")
+      }
+      const meta = await readPublishedMeta(path)
+      if (!meta) return null
       let handle
       try {
         handle = await open(path, "r")
@@ -296,8 +351,17 @@ export const createLocalBlobStore = (
       }
       try {
         const { size } = await handle.stat()
-        const meta = await readMeta(path)
-        return { body: streamFile(handle), sizeBytes: size, ...servingMetaOf(meta) }
+        if (range !== undefined && range.start >= size) {
+          await handle.close()
+          return null
+        }
+        const start = range?.start ?? 0
+        const end = range === undefined ? size - 1 : Math.min(range.end, size - 1)
+        return {
+          body: streamFile(handle, start, end),
+          sizeBytes: Math.max(0, end - start + 1),
+          ...servingMetaOf(meta),
+        }
       } catch (error) {
         await handle.close()
         throw error
@@ -306,6 +370,7 @@ export const createLocalBlobStore = (
 
     getBytes: async (key, { maxBytes }) => {
       const path = resolveBlobPath(dir, key)
+      if (!(await isPublished(path))) return null
       const stats = await statOrNull(path)
       if (!stats) return null
       if (stats.size > maxBytes) throw new BlobTooLargeError(maxBytes)
@@ -321,13 +386,15 @@ export const createLocalBlobStore = (
 
     finalize: async (key, { contentType, filename }: BlobFinalizedMeta) => {
       const path = resolveBlobPath(dir, key)
-      if (!(await statOrNull(path))) throw new BlobNotFoundError()
+      if (!(await readPublishedMeta(path)) || !(await statOrNull(path))) {
+        throw new BlobNotFoundError()
+      }
       await writeMetaAtomically(path, { contentType, filename, ready: true })
     },
 
     delete: async (key) => {
       const path = resolveBlobPath(dir, key)
-      // Sidecar first: a crash in between leaves an unservable blob, never a stale ready sidecar.
+      // Metadata first: a crash in between leaves unpublished bytes, never a stale ready sidecar.
       await rm(`${path}${META_SUFFIX}`, { force: true })
       await rm(path, { force: true })
     },

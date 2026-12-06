@@ -1,3 +1,4 @@
+import { now, parseUtc } from "@knight-os/core/datetime"
 import type { AppRouter } from "@knight-os/server/trpc"
 import { QueryObserver, type QueryClient } from "@tanstack/react-query"
 import type { TRPCClient } from "@trpc/client"
@@ -8,7 +9,7 @@ import type { FileBlockKind, FileBridge } from "@/editor/file-bridge"
 import { fileBlockState, NO_URLS, type FileUrls } from "./file-block-state"
 import { buildFileUrl } from "./file-url"
 import { isInlineImageMime } from "./image-meta"
-import { mediaSessionQueryOptions } from "./media-session"
+import { mediaSessionQueryOptions, refreshMediaSession } from "./media-session"
 import {
   clearUploadEntry,
   fileUploadsAtom,
@@ -40,12 +41,22 @@ const createFileBridge = ({
   const idListeners = new Set<(from: string, to: string) => void>()
   const watchers = new Map<string, number>()
 
-  // A finished upload's local copy is dropped once no block shows it; the server copy takes over.
-  const releaseIfUnwatched = (fileId: string) => {
-    const entry = store.get(fileUploadsAtom)[fileId]
-    if (entry?.status === "ready" && !watchers.get(fileId)) {
+  const releaseIfReady = (fileId: string) => {
+    if (store.get(fileUploadsAtom)[fileId]?.status === "ready") {
       clearUploadEntry(store, fileId)
     }
+  }
+
+  // A finished upload's local copy is dropped once no block shows it; the server copy takes over.
+  const releaseIfUnwatched = (fileId: string) => {
+    if (!watchers.get(fileId)) releaseIfReady(fileId)
+  }
+
+  // Only an image keeps a local preview worth holding until the server copy has loaded.
+  const releaseAfterFinalize = (fileId: string) => {
+    const entry = store.get(fileUploadsAtom)[fileId]
+    if (entry && entry.objectUrl === null) releaseIfReady(fileId)
+    else releaseIfUnwatched(fileId)
   }
 
   const urlsOf = (
@@ -80,7 +91,9 @@ const createFileBridge = ({
         lastUpload = upload
         const file = fileObserver.getCurrentResult().data
         const baseUrl = sessionObserver.getCurrentResult().data?.filesBaseUrl
-        onChange(fileBlockState(upload, file, urlsOf(fileId, file, baseUrl)))
+        onChange(
+          fileBlockState(upload, file, urlsOf(fileId, file, baseUrl), parseUtc(now()))
+        )
       }
       const emitIfUploadChanged = () => {
         if (store.get(fileUploadsAtom)[fileId] !== lastUpload) emit()
@@ -116,7 +129,7 @@ const createFileBridge = ({
         })
         // A failed upload shows on its block, with retry.
         done.then(
-          (finalized) => releaseIfUnwatched(finalized.file.id),
+          (finalized) => releaseAfterFinalize(finalized.file.id),
           () => undefined
         )
         return { fileId, kind }
@@ -134,6 +147,10 @@ const createFileBridge = ({
       input.click()
     },
     clearUpload: (fileId) => clearUploadEntry(store, fileId),
+    releaseUpload: releaseIfReady,
+    refreshMedia: async () => {
+      await refreshMediaSession(queryClient)
+    },
     onFileIdChange: (listener) => {
       idListeners.add(listener)
       return () => idListeners.delete(listener)

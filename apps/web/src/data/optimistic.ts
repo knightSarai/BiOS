@@ -19,6 +19,8 @@ type Pending = { patches: readonly Patch[] }
 type InFlight = {
   base: Map<string, readonly [QueryKey, unknown]>
   pending: Pending[]
+  // Reads a settled change asked for that would land on top of a change still on screen.
+  deferredInvalidations: QueryKey[]
 }
 
 const inFlight = new WeakMap<QueryClient, InFlight>()
@@ -26,7 +28,7 @@ const inFlight = new WeakMap<QueryClient, InFlight>()
 const inFlightOf = (queryClient: QueryClient) => {
   const existing = inFlight.get(queryClient)
   if (existing) return existing
-  const created: InFlight = { base: new Map(), pending: [] }
+  const created: InFlight = { base: new Map(), pending: [], deferredInvalidations: [] }
   inFlight.set(queryClient, created)
   return created
 }
@@ -42,6 +44,20 @@ const patch = <T>(queryKey: QueryKey, update: (data: T) => T): Patch => ({
 
 const touches = (pending: Pending, queryKey: QueryKey) =>
   pending.patches.some((change) => partialMatchKey(queryKey, change.queryKey))
+
+// Refetching anything under either key would replace what the pending change shows.
+const overlaps = (pending: Pending, queryKey: QueryKey) =>
+  pending.patches.some(
+    (change) =>
+      partialMatchKey(queryKey, change.queryKey) ||
+      partialMatchKey(change.queryKey, queryKey)
+  )
+
+const releaseIfIdle = (queryClient: QueryClient, state: InFlight) => {
+  if (state.pending.length === 0 && state.deferredInvalidations.length === 0) {
+    inFlight.delete(queryClient)
+  }
+}
 
 const replay = (queryClient: QueryClient, pending: readonly Pending[]) => {
   for (const each of pending) {
@@ -86,7 +102,7 @@ const settle = (queryClient: QueryClient, settled: Pending, kept: boolean) => {
     replay(queryClient, state.pending)
   }
   keepBaseFor(state)
-  if (state.pending.length === 0) inFlight.delete(queryClient)
+  releaseIfIdle(queryClient, state)
 }
 
 // In-flight reads are cancelled first, so a response that left before the change can't land
@@ -121,6 +137,29 @@ const invalidateAll = (queryClient: QueryClient, keys: readonly QueryKey[]) =>
   Promise.all(
     keys.map((queryKey) => queryClient.invalidateQueries({ queryKey }))
   )
+
+const uniqueKeys = (keys: readonly QueryKey[]) => [
+  ...new Map(keys.map((queryKey) => [hashKey(queryKey), queryKey])).values(),
+]
+
+// A key some change still in flight shows a patch under waits until the last such change
+// settles, which then reads it along with its own.
+const invalidateWhenClear = (
+  queryClient: QueryClient,
+  keys: readonly QueryKey[]
+) => {
+  const state = inFlight.get(queryClient)
+  if (!state) return invalidateAll(queryClient, uniqueKeys(keys))
+  const waiting = uniqueKeys([...state.deferredInvalidations, ...keys])
+  const isBlocked = (queryKey: QueryKey) =>
+    state.pending.some((each) => overlaps(each, queryKey))
+  state.deferredInvalidations = waiting.filter(isBlocked)
+  releaseIfIdle(queryClient, state)
+  return invalidateAll(
+    queryClient,
+    waiting.filter((queryKey) => !isBlocked(queryKey))
+  )
+}
 
 type OptimisticMutationOptions<TVariables, TData> = {
   mutationFn: (
@@ -181,7 +220,7 @@ const optimisticMutationOptions = <TVariables, TData>(
     _result: { pending: Pending } | undefined,
     { client }: { client: QueryClient }
   ) => {
-    await invalidateAll(client, options.invalidates(variables))
+    await invalidateWhenClear(client, options.invalidates(variables))
     await options.afterSettled?.(client)
   },
 })

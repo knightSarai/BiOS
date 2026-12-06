@@ -1,9 +1,13 @@
 import { BadRequestError } from "@knight-os/core/errors"
 import {
+  coreMarks,
   DOCUMENT_FRAGMENT,
   deriveContentFromYDoc,
   docSchemaVersion,
+  isNewerSchemaVersion,
+  isSafeHref,
   replaceTitleInDoc,
+  SCHEMA_VERSION,
   type EditorContent,
 } from "@knight-os/editor-core"
 import * as Y from "yjs"
@@ -28,6 +32,30 @@ export const decodeValidUpdateV2 = (bytes: Uint8Array) => {
     return Y.decodeUpdateV2(bytes)
   } catch {
     throw new BadRequestError("Invalid content update.")
+  }
+}
+
+// y-prosemirror stores a mark that can overlap itself under `<name>--<hash>` and reads it back as
+// `<name>`, so both spellings render as a link.
+const isLinkAttribute = (key: string) =>
+  key === coreMarks.link.name || key.startsWith(`${coreMarks.link.name}--`)
+
+// A null value ends a formatted range rather than starting one.
+const isSafeLinkValue = (value: unknown) =>
+  value === null ||
+  (typeof value === "object" &&
+    "href" in value &&
+    typeof value.href === "string" &&
+    isSafeHref(value.href))
+
+// Every mark on inline text, at any depth, is a format item in the update that adds it, so
+// checking the update's own items needs no stored state and can't be split across updates.
+export const rejectUnsafeLinks = (decoded: ReturnType<typeof Y.decodeUpdateV2>) => {
+  for (const struct of decoded.structs) {
+    if (!(struct instanceof Y.Item) || !(struct.content instanceof Y.ContentFormat)) continue
+    if (isLinkAttribute(struct.content.key) && !isSafeLinkValue(struct.content.value)) {
+      throw new BadRequestError("Content update has an unsafe link.")
+    }
   }
 }
 
@@ -57,6 +85,9 @@ export const deriveContentFromUpdates = (
     derived: deriveContentFromYDoc(ydoc),
     schemaVersion: docSchemaVersion(ydoc),
   }))
+
+export const isNewerSchemaContent = (updates: readonly Uint8Array[]) =>
+  withDoc(updates, (ydoc) => isNewerSchemaVersion(ydoc, SCHEMA_VERSION))
 
 export const buildReplaceTitleUpdate = (existingUpdates: readonly Uint8Array[], title: string) =>
   withDoc(existingUpdates, (ydoc) => replaceTitleInDoc(ydoc, title))

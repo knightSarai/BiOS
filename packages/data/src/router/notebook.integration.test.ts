@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest"
+import { now, parseUtc } from "@knight-os/core/datetime"
 import * as Y from "yjs"
 import { DOCUMENT_FRAGMENT } from "@knight-os/editor-core"
 import { base64ToBytes, bytesToBase64 } from "../content"
@@ -1112,6 +1113,7 @@ describe("undoing moves", () => {
         move: {
           folderId: AREAS_FOLDER_ID,
           previous: { parentId: knowledge.id, sortKey: "a0", followsOwner: false },
+          expected: { parentId: ROOT_FOLDER_ID, sortKey: "a0" },
           attachedOwner: null,
           attachedDocumentIds: [],
         },
@@ -1171,6 +1173,60 @@ describe("undoing moves", () => {
   })
 })
 
+describe("undoing a move after a newer one", () => {
+  it("leaves a folder where a later move put it", async () => {
+    const { caller } = await setup()
+    const a = await caller.folders.create({ ...mine, name: "A" })
+    const b = await caller.folders.create({ ...mine, name: "B" })
+    const c = await caller.folders.create({ ...mine, name: "C" })
+    const f = await caller.folders.create({ ...mine, parentId: a.id, name: "F" })
+
+    const first = await caller.folders.move({ ...mine, folderId: f.id, parentId: b.id })
+    const second = await caller.folders.move({ ...mine, folderId: f.id, parentId: c.id })
+    await caller.folders.undoMove({ ...mine, move: first!.move })
+
+    const moved = (await caller.folders.byId({ ...mine, id: f.id }))?.folder
+    expect(moved).toMatchObject({ parentId: c.id, sortKey: second!.move.expected.sortKey })
+
+    await caller.folders.undoMove({ ...mine, move: second!.move })
+    expect((await caller.folders.byId({ ...mine, id: f.id }))?.folder.parentId).toBe(b.id)
+  })
+
+  it("leaves a document where a later move put it, with its attachments", async () => {
+    const { caller, repos, activityId, createDocumentFor, documentFolder } = await setup()
+    const activityFolder = (await documentFolder(
+      await createDocumentFor({ kind: "activity", id: activityId })
+    ))!
+    const b = await caller.folders.create({ ...mine, name: "B" })
+    const c = await caller.folders.create({ ...mine, name: "C" })
+    const document = await caller.documents.create({ ...mine, folderId: activityFolder })
+
+    const first = await caller.documents.move({ ...mine, documentId: document.id, folderId: b.id })
+    expect(first?.move.attachedOwner).toBe(`activity:${activityId}`)
+    await caller.documents.move({ ...mine, documentId: document.id, folderId: c.id })
+    await caller.documents.undoMove({ ...mine, move: first!.move })
+
+    expect(await documentFolder(document.id)).toBe(c.id)
+    expect(await repos.attachments.forDocument(document.id)).toMatchObject([
+      { ownerKey: `activity:${activityId}` },
+    ])
+  })
+})
+
+describe("reserved folder ids", () => {
+  it("refuses a folder that takes the root's id or is its own parent", async () => {
+    const { caller } = await setup()
+    await expect(
+      caller.folders.create({ ...mine, id: ROOT_FOLDER_ID, name: "Bad" })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST", message: "Invalid folder id." })
+    await expect(
+      caller.folders.create({ ...mine, id: "loop", parentId: "loop", name: "Loop" })
+    ).rejects.toMatchObject({ code: "BAD_REQUEST", message: "Invalid folder id." })
+    expect((await caller.folders.list(mine)).some((row) => row.id === ROOT_FOLDER_ID)).toBe(false)
+    expect(await caller.notebook.tree(mine)).toBeDefined()
+  })
+})
+
 describe("deep folder trees", () => {
   it("hides every folder under a deleted root, however deep", async () => {
     const { caller } = await setup()
@@ -1187,5 +1243,35 @@ describe("deep folder trees", () => {
     const ids = (await caller.folders.list(mine)).map((folder) => folder.id)
     expect(ids).not.toContain(chain[chain.length - 1])
     expect(ids.some((id) => chain.includes(id))).toBe(false)
+  })
+
+  it("hides a child whose id holds a comma once its parent is deleted", async () => {
+    const { caller } = await setup()
+    await caller.folders.create({ ...mine, id: "parent-id", name: "Parent" })
+    await caller.folders.create({ ...mine, id: "child,parent-id", parentId: "parent-id", name: "Child" })
+    await caller.folders.create({ ...mine, id: "x,y", parentId: "child,parent-id", name: "Grandchild" })
+
+    await caller.folders.delete({ ...mine, id: "parent-id" })
+
+    const ids = (await caller.folders.list(mine)).map((folder) => folder.id)
+    expect(ids).not.toContain("child,parent-id")
+    expect(ids).not.toContain("x,y")
+  })
+
+  it("ends the walk over folder rows that form a cycle", async () => {
+    const { caller, repos } = await setup()
+    const a = await caller.folders.create({ ...mine, name: "A" })
+    const b = await caller.folders.create({ ...mine, parentId: a.id, name: "B" })
+    const kept = await caller.folders.create({ ...mine, name: "Kept" })
+    await repos.folders.update(a.id, { parentId: b.id, updatedAt: parseUtc(now()) })
+
+    const before = (await caller.folders.list(mine)).map((folder) => folder.id)
+    expect(before).toEqual(expect.arrayContaining([a.id, b.id, kept.id]))
+
+    await caller.folders.delete({ ...mine, id: a.id })
+    const after = (await caller.folders.list(mine)).map((folder) => folder.id)
+    expect(after).not.toContain(a.id)
+    expect(after).not.toContain(b.id)
+    expect(after).toContain(kept.id)
   })
 })

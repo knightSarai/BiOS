@@ -106,6 +106,8 @@ const HAND_OVER_RETRY_MS = 1000
 const isArmed = (workspaceId: string, activityId: string) =>
   armed.get(workspaceId)?.ids.has(activityId) ?? false
 
+const hasArmed = (workspaceId: string) => armed.has(workspaceId)
+
 // Disconnecting silences sounds already playing and never throws, unlike a second stop().
 const release = (current: Armed, keep: Sounding[] = []) => {
   for (const cue of current.cues) {
@@ -273,6 +275,7 @@ const armRoutine = ({
 export {
   armRoutine,
   disarmPending,
+  hasArmed,
   disarmRoutine,
   isArmed,
   previewSound,

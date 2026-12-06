@@ -13,6 +13,7 @@ import {
   armRoutine,
   disarmPending,
   disarmRoutine,
+  hasArmed,
   isArmed,
 } from "@/activities/timer-runner"
 import { isTRPCClientError } from "@/lib/errors"
@@ -20,7 +21,11 @@ import { dataClient } from "@/trpc/data-client"
 import { isNetworkError } from "./connection"
 import { dataKeys } from "./keys"
 import { invalidateAll, patch, type Patch } from "./optimistic"
-import { calibrateServerClock, serverNowSeconds } from "./server-clock"
+import {
+  calibrateServerClock,
+  rawClientSeconds,
+  serverNowSeconds,
+} from "./server-clock"
 import type { RoutineSession, RoutineState } from "./types"
 
 type RoutineRequest = {
@@ -127,6 +132,7 @@ const applyRoutine = async (
   workspace: string,
   { activityId, action, within = null, reopen = null }: RoutineRequest
 ) => {
+  const sentAt = rawClientSeconds()
   const session = await dataClient.routines.act.mutate({
     workspace,
     activityId,
@@ -134,7 +140,7 @@ const applyRoutine = async (
     within,
     reopen,
   })
-  calibrateServerClock(session.now)
+  calibrateServerClock(session.now, (sentAt + rawClientSeconds()) / 2)
   settleRoutineSession(queryClient, workspace, session)
   armRoutine({
     workspaceId: workspace,
@@ -176,9 +182,17 @@ const syncRoutine = (
     })
     .finally(() => invalidateRoutineData(queryClient, workspace))
 
+const isCachedAsRunning = (queryClient: QueryClient, workspace: string) => {
+  const active = queryClient.getQueryData<RoutineState>(
+    dataKeys.activeRoutine(workspace)
+  )
+  return active ? Boolean(runningEntry(active.run)) : false
+}
+
 // Writes the hand-overs the running routine missed and arms the ones ahead. `force` re-arms
 // one already armed, after its timers or its tree changed; with nothing running, no
-// hand-over stays scheduled.
+// hand-over stays scheduled, and a timer still shown running (paused on another device) is
+// read again so it stops ticking. One already armed without `force` is only read again.
 const resyncRunningRoutine = async (
   queryClient: QueryClient,
   workspace: string,
@@ -188,10 +202,18 @@ const resyncRunningRoutine = async (
     workspace,
   })
   if (playing === null) {
+    const stale =
+      hasArmed(workspace) || isCachedAsRunning(queryClient, workspace)
     disarmPending(workspace)
+    if (stale) await invalidateRoutineData(queryClient, workspace)
     return
   }
-  if (!force && isArmed(workspace, playing)) return
+  if (!force && isArmed(workspace, playing)) {
+    await queryClient.invalidateQueries({
+      queryKey: dataKeys.routines(workspace),
+    })
+    return
+  }
   await syncRoutine(queryClient, workspace, playing)
 }
 

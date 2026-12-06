@@ -37,16 +37,18 @@ export const hasNoDeletedAncestor = ({
   const parentName = sql.identifier(parentId.name)
   const workspaceName = sql.identifier(workspaceIdColumn.name)
 
+  // UNION (not UNION ALL) drops a row the walk has already produced, so a cycle in stored rows
+  // ends the recursion whatever characters the ids hold.
   return sql`not exists (
-    with recursive "ancestors"("id", "parent_id", "visited") as (
-      select "self".${idName}, "self".${parentName}, ',' || "self".${idName} || ','
+    with recursive "ancestors"("id", "parent_id") as (
+      select "self".${idName}, "self".${parentName}
       from ${source} as "self"
       where "self".${idName} = ${start} and "self".${workspaceName} = ${workspaceId}
-      union all
-      select "parent".${idName}, "parent".${parentName}, "ancestors"."visited" || "parent".${idName} || ','
+      union
+      select "parent".${idName}, "parent".${parentName}
       from ${source} as "parent"
       join "ancestors" on "parent".${idName} = "ancestors"."parent_id"
-      where "parent".${workspaceName} = ${workspaceId} and instr("ancestors"."visited", ',' || "parent".${idName} || ',') = 0
+      where "parent".${workspaceName} = ${workspaceId}
     )
     select 1 from "ancestors"
     join ${deletions} on ${deletions.ownerKey} = ${keyPrefix(kind)} || "ancestors"."id" and ${deletions.workspaceId} = ${workspaceId}

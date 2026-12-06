@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { calibrateServerClock, serverNowSeconds } from "@/data/server-clock"
+import {
+  calibrateServerClock,
+  rawClientSeconds,
+  serverNowSeconds,
+} from "@/data/server-clock"
 import {
   armRoutine,
   disarmPending,
@@ -384,7 +388,7 @@ describe("a browser clock ahead of the server's", () => {
 
   it("schedules the hand-over on the server's clock once calibrated", () => {
     vi.setSystemTime((base + 1005) * 1000)
-    calibrateServerClock(base + 1000)
+    calibrateServerClock(base + 1000, rawClientSeconds())
     expect(serverNowSeconds()).toBeCloseTo(base + 1000, 3)
     const onHandOver = vi.fn()
     armRoutine({

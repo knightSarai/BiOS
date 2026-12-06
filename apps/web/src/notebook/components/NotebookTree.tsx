@@ -139,6 +139,7 @@ function NotebookTree({
   const nodesByKey = new Map<string, Node>()
   const collect = (nodes: Node[]) => {
     for (const node of nodes) {
+      if (nodesByKey.has(nodeKeyOf(node))) continue
       nodesByKey.set(nodeKeyOf(node), node)
       if (node.kind === "folder") collect(node.children)
     }

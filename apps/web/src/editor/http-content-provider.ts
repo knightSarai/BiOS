@@ -7,6 +7,7 @@ import {
   isNewerSchemaVersion,
   SCHEMA_VERSION,
   stampSchemaVersion,
+  updateSchemaVersion,
 } from "@knight-os/editor-core"
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server"
 import * as Y from "yjs"
@@ -37,6 +38,9 @@ export type ContentTransport = {
 
 // Browsers refuse a keepalive request once the in-flight keepalive bodies pass 64 KiB.
 export const KEEPALIVE_BODY_LIMIT = 60 * 1024
+
+// Raw bytes per append; base64 grows it by a third, which keeps it well under the server's 5 MB cap.
+export const MAX_BATCH_BYTES = 2 * 1024 * 1024
 
 export const REMOTE_ORIGIN = Symbol("http-content-provider/remote")
 export const STAMP_ORIGIN = Symbol("http-content-provider/stamp")
@@ -70,9 +74,10 @@ export class KeepaliveAppendError extends Error {
   }
 }
 
-const REJECTED_STATUSES: ReadonlySet<number> = new Set([400, 404, 413, 422])
+const REJECTED_STATUSES: ReadonlySet<number> = new Set([400, 403, 404, 413, 422])
 const REJECTED_CODES: ReadonlySet<string> = new Set([
   "BAD_REQUEST",
+  "FORBIDDEN",
   "NOT_FOUND",
   "PAYLOAD_TOO_LARGE",
   "UNPROCESSABLE_CONTENT",
@@ -86,8 +91,8 @@ const trpcErrorData = (error: unknown) => {
   return isRecord(data) ? data : null
 }
 
-// The server looked at the request and will never accept it; anything else (no connection,
-// 5xx, 401/403, 408, 429, an unreadable reply) is worth sending again.
+// The server looked at the request and will never accept it (403 means the member was removed);
+// anything else (no connection, 5xx, 401, 408, 429, an unreadable reply) is worth sending again.
 export const isRejectedRequest = (error: unknown) => {
   if (error instanceof KeepaliveAppendError) {
     return error.status !== null && REJECTED_STATUSES.has(error.status)
@@ -212,6 +217,7 @@ export type HttpContentProviderOptions = {
   pollIntervalMs?: number
   retryDelayMs?: number
   maxRetryDelayMs?: number
+  maxBatchBytes?: number
   onError?: (message: string) => void
   onDerivedChange?: (change: { derived: AppendContentResult["derived"] | null }) => void
   onNewerVersion?: () => void
@@ -232,6 +238,7 @@ export const createHttpContentProvider = ({
   pollIntervalMs = 5000,
   retryDelayMs = 2000,
   maxRetryDelayMs = 30_000,
+  maxBatchBytes = MAX_BATCH_BYTES,
   onError,
   onDerivedChange,
   onNewerVersion,
@@ -247,6 +254,9 @@ export const createHttpContentProvider = ({
   // across retries so a resend the server already stored is a no-op.
   let outbox: Batch[] = []
   let waitingForReconnect = false
+  // The server refused outbox[0] for good. Later batches build on it, so nothing is sent past it
+  // until the outbox empties.
+  let sendHalted = false
   let failures = 0
   let reportedFailureId: string | null = null
   let pullErrorReported = false
@@ -281,15 +291,32 @@ export const createHttpContentProvider = ({
     retryTimer = null
   }
 
-  const takePending = () => {
-    if (pending.length === 0) return
-    const update = pending.length === 1 ? pending[0] : Y.mergeUpdatesV2(pending)
-    pending = []
+  const pushBatch = (updates: Uint8Array[]) => {
+    const update = updates.length === 1 ? updates[0] : Y.mergeUpdatesV2(updates)
     outbox.push({ id: uuidV7(), update })
+  }
+
+  // Split in order, so each batch only builds on the ones before it; a single update over the
+  // budget still goes out alone.
+  const takePending = () => {
+    let group: Uint8Array[] = []
+    let groupBytes = 0
+    for (const update of pending) {
+      if (group.length > 0 && groupBytes + update.byteLength > maxBatchBytes) {
+        pushBatch(group)
+        group = []
+        groupBytes = 0
+      }
+      group.push(update)
+      groupBytes += update.byteLength
+    }
+    if (group.length > 0) pushBatch(group)
+    pending = []
   }
 
   const removeFromOutbox = (id: string) => {
     outbox = outbox.filter((batch) => batch.id !== id)
+    if (outbox.length === 0) sendHalted = false
   }
 
   const appendInput = (batch: Batch): AppendContentInput => ({
@@ -311,15 +338,6 @@ export const createHttpContentProvider = ({
     if (isNewerSchemaVersion(ydoc, SCHEMA_VERSION)) enterNewerVersion()
   }
 
-  const makesNewerVersion = (bytes: Uint8Array) => {
-    const probe = new Y.Doc()
-    Y.applyUpdateV2(probe, Y.encodeStateAsUpdateV2(ydoc))
-    Y.applyUpdateV2(probe, bytes)
-    const newer = isNewerSchemaVersion(probe, SCHEMA_VERSION)
-    probe.destroy()
-    return newer
-  }
-
   // Flagged before the update lands, so an editor bound to the doc can let go of it first and
   // never rewrites blocks it doesn't know.
   const applyRemote = (encoded: string) => {
@@ -328,7 +346,7 @@ export const createHttpContentProvider = ({
       checkVersion()
       return
     }
-    if (!newerVersion && makesNewerVersion(bytes)) enterNewerVersion()
+    if (!newerVersion && updateSchemaVersion(bytes) > SCHEMA_VERSION) enterNewerVersion()
     Y.applyUpdateV2(ydoc, bytes, REMOTE_ORIGIN)
     checkVersion()
   }
@@ -368,7 +386,8 @@ export const createHttpContentProvider = ({
       scheduleRetry()
       return
     }
-    if (!isRejectedRequest(error)) scheduleRetry()
+    if (isRejectedRequest(error)) sendHalted = true
+    else scheduleRetry()
     if (reportedFailureId === batch.id) return
     reportedFailureId = batch.id
     onError?.(SAVE_ERROR_MESSAGE)
@@ -398,7 +417,13 @@ export const createHttpContentProvider = ({
   const drain = () => {
     if (draining) return draining
     draining = (async () => {
-      while (!destroyed && loaded && !waitingForReconnect && hasUnsavedChanges()) {
+      while (
+        !destroyed &&
+        loaded &&
+        !waitingForReconnect &&
+        !sendHalted &&
+        hasUnsavedChanges()
+      ) {
         clearBatchTimers()
         if (!(await sendNext())) break
       }
@@ -471,6 +496,7 @@ export const createHttpContentProvider = ({
     clearBatchTimers()
     takePending()
     notifySync()
+    if (sendHalted) return
     for (const batch of outbox) {
       transport
         .appendKeepalive(appendInput(batch))
@@ -482,7 +508,9 @@ export const createHttpContentProvider = ({
           }
           notifySync()
         })
-        .catch(() => undefined)
+        .catch((error: unknown) => {
+          if (!destroyed) handleSendError(error, batch)
+        })
     }
   }
 
@@ -509,10 +537,10 @@ export const createHttpContentProvider = ({
 
   const handleVisibility = () => {
     if (document.visibilityState === "hidden") sendKeepalive()
-    else void pullNow()
+    else void resume()
   }
 
-  const handleFocus = () => void pullNow()
+  const handleFocus = () => void resume()
 
   const pageHidden = () =>
     typeof document !== "undefined" && document.visibilityState === "hidden"
@@ -586,10 +614,14 @@ export const createHttpContentProvider = ({
     if (destroyed) return
     destroyed = true
     takePending()
-    for (const batch of outbox) {
-      const handed = { transport, input: appendInput(batch), onError }
-      if (waitingForReconnect) park(handed)
-      else handOff(handed)
+    if (sendHalted) {
+      if (reportedFailureId !== outbox[0]?.id) onError?.(SAVE_ERROR_MESSAGE)
+    } else {
+      for (const batch of outbox) {
+        const handed = { transport, input: appendInput(batch), onError }
+        if (waitingForReconnect) park(handed)
+        else handOff(handed)
+      }
     }
     outbox = []
     clearBatchTimers()

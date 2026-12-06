@@ -596,7 +596,7 @@ describe("offline", () => {
     expect(paragraphs(server.doc())).toEqual(["Jab"])
   })
 
-  it("reports a rejected save once and keeps the batch", async () => {
+  it("reports a rejected save once, keeps it and stops sending past it", async () => {
     const { server, ydoc, provider, onError } = await loaded()
 
     server.state.failure = 400
@@ -604,18 +604,42 @@ describe("offline", () => {
     await vi.advanceTimersByTimeAsync(250)
     typeInto(ydoc, " cross")
     await vi.advanceTimersByTimeAsync(250)
+    typeInto(ydoc, " hook")
+    await vi.advanceTimersByTimeAsync(60_000)
+    browser.dispatchEvent(new Event("focus"))
+    browser.dispatchEvent(new Event("online"))
+    await settle()
 
-    expect(onError).toHaveBeenCalledTimes(1)
-    expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")
-    expect(server.calls.append.map((call) => call.id)).toEqual([
-      server.calls.append[0].id,
-      server.calls.append[0].id,
-    ])
+    const saveErrors = onError.mock.calls.filter(
+      ([message]) => message === "Changes couldn't be saved."
+    )
+    expect(saveErrors).toHaveLength(1)
+    expect(server.calls.append).toHaveLength(1)
     expect(provider.hasUnsavedChanges()).toBe(true)
+    expect(beforeUnload()).toBe(true)
+    expect(paragraphs(server.doc())).toEqual([])
+  })
+
+  it("hands off nothing behind a rejected batch when destroyed", async () => {
+    const { server, ydoc, provider, onError, hasParkedContent } = await loaded()
+
+    server.state.failure = 400
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    expect(server.calls.append).toHaveLength(1)
 
     server.state.failure = null
-    await provider.flush()
-    expect(paragraphs(server.doc())).toEqual(["Jab cross"])
+    typeInto(ydoc, " cross")
+    browser.dispatchEvent(new Event("pagehide"))
+    provider.destroy()
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    expect(server.calls.append).toHaveLength(1)
+    expect(server.calls.keepalive).toEqual([])
+    expect(hasParkedContent()).toBe(false)
+    expect(paragraphs(server.doc())).toEqual([])
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")
   })
 
   it("retries a save the server failed, with a growing delay, reporting it once", async () => {
@@ -644,6 +668,42 @@ describe("offline", () => {
     expect(paragraphs(server.doc())).toEqual(["Jab"])
     expect(provider.hasUnsavedChanges()).toBe(false)
     expect(saveErrors()).toHaveLength(1)
+  })
+
+  it("splits a burst of edits into batches that stay under the byte budget", async () => {
+    const { server, ydoc } = await loaded(seeded(), { maxBatchBytes: 400 })
+
+    for (const word of ["Jab", "Cross", "Hook", "Uppercut", "Slip", "Roll"]) {
+      typeParagraph(ydoc, `${word} ${"x".repeat(150)}`)
+    }
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(server.calls.append.length).toBeGreaterThan(1)
+    for (const call of server.calls.append) {
+      expect(base64ToBytes(call.update).byteLength).toBeLessThanOrEqual(400)
+    }
+    expect(new Set(server.calls.append.map((call) => call.id)).size).toBe(
+      server.calls.append.length
+    )
+    expect(paragraphs(server.doc()).map((text) => text.split(" ")[0])).toEqual([
+      "Jab",
+      "Cross",
+      "Hook",
+      "Uppercut",
+      "Slip",
+      "Roll",
+    ])
+  })
+
+  it("sends a single update over the byte budget on its own", async () => {
+    const { server, ydoc } = await loaded(seeded(), { maxBatchBytes: 100 })
+
+    typeParagraph(ydoc, "x".repeat(500))
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+
+    expect(server.calls.append).toHaveLength(2)
+    expect(paragraphs(server.doc())).toEqual(["x".repeat(500), "Jab"])
   })
 
   it("doesn't warn on leaving when everything is saved", async () => {
@@ -692,6 +752,43 @@ describe("keepalive", () => {
     browser.dispatchEvent(new Event("pagehide"))
     await settle()
     expect(server.calls.keepalive.map((call) => call.id)).toEqual([failedId])
+  })
+
+  it("retries a hidden-page send the server failed once the page is visible again", async () => {
+    const { server, ydoc, provider } = await loaded(seeded(), { retryDelayMs: 60_000 })
+
+    typeParagraph(ydoc, "Jab")
+    server.state.failure = 503
+    page.visibilityState = "hidden"
+    page.dispatchEvent(new Event("visibilitychange"))
+    await settle()
+    expect(server.calls.keepalive).toHaveLength(1)
+    expect(provider.hasUnsavedChanges()).toBe(true)
+
+    server.state.failure = null
+    page.visibilityState = "visible"
+    page.dispatchEvent(new Event("visibilitychange"))
+    await settle()
+
+    expect(server.calls.append.map((call) => call.id)).toEqual([server.calls.keepalive[0].id])
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+    expect(provider.hasUnsavedChanges()).toBe(false)
+  })
+
+  it("sends stranded edits when the window regains focus", async () => {
+    const { server, ydoc, provider } = await loaded(seeded(), { retryDelayMs: 60_000 })
+
+    server.state.failure = 503
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    expect(provider.hasUnsavedChanges()).toBe(true)
+
+    server.state.failure = null
+    browser.dispatchEvent(new Event("focus"))
+    await settle()
+
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+    expect(provider.hasUnsavedChanges()).toBe(false)
   })
 
   it("sends nothing when there is nothing to send", async () => {
@@ -783,11 +880,11 @@ describe("isRejectedRequest", () => {
   it("only treats a request the server will never accept as rejected", async () => {
     const { isRejectedRequest, KeepaliveAppendError } = await load()
 
-    for (const status of [400, 404, 413, 422]) {
+    for (const status of [400, 403, 404, 413, 422]) {
       expect(isRejectedRequest(failureFor(status))).toBe(true)
       expect(isRejectedRequest(new KeepaliveAppendError(status))).toBe(true)
     }
-    for (const status of [401, 403, 408, 429, 500, 502, 503]) {
+    for (const status of [401, 408, 429, 500, 502, 503]) {
       expect(isRejectedRequest(failureFor(status))).toBe(false)
       expect(isRejectedRequest(new KeepaliveAppendError(status))).toBe(false)
     }
@@ -1127,6 +1224,28 @@ describe("destroy", () => {
     expect(beforeUnload()).toBe(false)
     expect(onError).toHaveBeenCalledTimes(1)
     expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")
+  })
+
+  it("drops a held batch the server refuses because the member was removed", async () => {
+    const { server, ydoc, provider, hasParkedContent, onError } = await loaded()
+
+    server.state.failure = "network"
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    provider.destroy()
+    await settle()
+    expect(hasParkedContent()).toBe(true)
+
+    server.state.failure = 403
+    await vi.advanceTimersByTimeAsync(5000)
+    const sent = server.calls.append.length
+    expect(hasParkedContent()).toBe(false)
+    expect(beforeUnload()).toBe(false)
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(server.calls.append).toHaveLength(sent)
   })
 
   it("reports a hand-off the server rejects without holding it", async () => {

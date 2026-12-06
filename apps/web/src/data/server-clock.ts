@@ -10,8 +10,12 @@ const serverSecondsAt = (instant: UtcDatetime) =>
 
 const serverNowSeconds = () => serverSecondsAt(parseUtc(now()))
 
-const calibrateServerClock = (serverSeconds: number) => {
-  offsetSeconds = serverSeconds - toSeconds(parseUtc(now()))
+const rawClientSeconds = () => toSeconds(parseUtc(now()))
+
+// `clientSeconds` is when the browser thinks the server read its clock: the midpoint of the
+// request, so the trip there and back isn't taken for skew.
+const calibrateServerClock = (serverSeconds: number, clientSeconds: number) => {
+  offsetSeconds = serverSeconds - clientSeconds
 }
 
-export { calibrateServerClock, serverNowSeconds, serverSecondsAt }
+export { calibrateServerClock, rawClientSeconds, serverNowSeconds, serverSecondsAt }

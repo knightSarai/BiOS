@@ -148,3 +148,34 @@ describe("paths and ownership", () => {
     ).toEqual(["health", "activities"])
   })
 })
+
+describe("cyclic folder rows", () => {
+  const cyclic = [
+    folder("root", "root"),
+    folder("a", "b"),
+    folder("b", "a"),
+    folder("self", "self"),
+    folder("ok", "root"),
+    folder("inner", "ok"),
+  ]
+
+  it("builds a finite tree that leaves the cycles out", () => {
+    expect(labels(buildTree(cyclic, [doc("d", "ok")]))).toEqual([
+      { ok: [{ inner: [] }, "d"] },
+    ])
+    expect(foldersInTreeOrder(cyclic).map(({ folder: row }) => row.id)).toEqual([
+      "ok",
+      "inner",
+    ])
+  })
+
+  it("walks paths, owners and subtrees without looping", () => {
+    const byId = indexFolders(cyclic)
+    expect(pathTo("a", byId).map((row) => row.id)).toEqual(["b", "a"])
+    expect(pathTo("self", byId).map((row) => row.id)).toEqual(["self"])
+    expect(ownerOfFolder("a", byId)).toBeNull()
+    expect(subtreeFolderIds("a", cyclic)).toEqual(["a", "b"])
+    expect(subtreeFolderIds("root", cyclic)).toEqual(["root", "ok", "inner"])
+    expect(subtreeFolderIds("self", cyclic)).toEqual(["self"])
+  })
+})

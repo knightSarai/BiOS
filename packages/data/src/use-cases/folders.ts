@@ -1,5 +1,5 @@
 import { now, parseUtc } from "@knight-os/core/datetime"
-import { NotFoundError } from "@knight-os/core/errors"
+import { BadRequestError, NotFoundError } from "@knight-os/core/errors"
 import type { OwnerKey } from "../domain/owners"
 import { keyBetween } from "../domain/sort-keys"
 import {
@@ -20,6 +20,7 @@ import { FolderLoopError, IdTakenError, SystemFolderMoveError } from "./errors"
 export type FolderMove = {
   folderId: string
   previous: { parentId: string; sortKey: string; followsOwner: boolean }
+  expected: { parentId: string; sortKey: string }
   attachedOwner: OwnerKey | null
   attachedDocumentIds: string[]
 }
@@ -49,6 +50,7 @@ export const createFolder = (
 ) => {
   const id = input.id ?? uuidV7()
   const parentId = input.parentId ?? ROOT_FOLDER_ID
+  if (id === ROOT_FOLDER_ID || id === parentId) throw new BadRequestError("Invalid folder id.")
   return ctx.withTransaction(async (repos) => {
     if (await repos.folders.existsIncludingDeleted(id)) throw new IdTakenError(id)
     await requireParent(repos, parentId)
@@ -94,9 +96,10 @@ export const moveFolder = (
     const fromOwner = folder.ownerKey ? null : ownerOfFolder(folder.parentId, byId)
     const toOwner = ownerOfFolder(input.parentId, byId)
     const timestamp = parseUtc(now())
+    const sortKey = input.sortKey ?? (await nextSortKeyIn(repos, input.parentId))
     await repos.folders.update(input.folderId, {
       parentId: input.parentId,
-      sortKey: input.sortKey ?? (await nextSortKeyIn(repos, input.parentId)),
+      sortKey,
       ...(folder.parentId === input.parentId ? {} : { followsOwner: false }),
       updatedAt: timestamp,
     })
@@ -118,18 +121,23 @@ export const moveFolder = (
         sortKey: folder.sortKey,
         followsOwner: folder.followsOwner,
       },
+      expected: { parentId: input.parentId, sortKey },
       attachedOwner: attachedDocumentIds.length > 0 ? fromOwner : null,
       attachedDocumentIds,
     }
     return { move, targetLabel: await folderLabelInTx(repos, input.parentId) }
   })
 
+// A folder moved again since leaves this undo with nothing to put back.
 export const undoFolderMove = (ctx: UseCaseContext, input: { move: FolderMove }) =>
   ctx.withTransaction(async (repos) => {
     const { move } = input
     const folder = await repos.folders.byId(move.folderId)
     if (!folder) return
     if (!isMovableFolder(folder)) throw new SystemFolderMoveError()
+    if (folder.parentId !== move.expected.parentId || folder.sortKey !== move.expected.sortKey) {
+      return
+    }
     await requireParent(repos, move.previous.parentId)
     const byId = indexFolders(await repos.folders.list())
     if (!canMoveFolder(move.folderId, move.previous.parentId, byId)) throw new FolderLoopError()

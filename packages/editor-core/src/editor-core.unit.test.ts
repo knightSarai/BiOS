@@ -145,6 +145,23 @@ describe("links", () => {
     expect(normalizeHref("javascript:alert(1)")).toBe("")
     expect(normalizeHref("  ")).toBe("")
   })
+
+  it("reads the scheme the way a browser does", () => {
+    expect(isSafeHref(" javascript:alert(1)")).toBe(false)
+    expect(isSafeHref("\u0000javascript:alert(1)")).toBe(false)
+    expect(isSafeHref("\u001fjavascript:alert(1) ")).toBe(false)
+    expect(isSafeHref("java\tscript:alert(1)")).toBe(false)
+    expect(isSafeHref("java\nscript:alert(1)")).toBe(false)
+    expect(isSafeHref("\r\njava\rscript:alert(1)")).toBe(false)
+    expect(isSafeHref("JavaScript:alert(1)")).toBe(false)
+    expect(isSafeHref(" https://a.test")).toBe(true)
+    expect(isSafeHref("http://a.test")).toBe(true)
+    expect(isSafeHref("mailto:a@b.test")).toBe(true)
+    expect(isSafeHref("tel:+15551234")).toBe(true)
+    expect(isSafeHref("#top")).toBe(true)
+    expect(isSafeHref("notes/today")).toBe(true)
+    expect(isSafeHref("my notes:today")).toBe(true)
+  })
 })
 
 describe("seeding", () => {

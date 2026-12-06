@@ -22,6 +22,7 @@ import { IdTakenError } from "./errors"
 export type DocumentMove = {
   documentId: string
   previous: { folderId: string; sortKey: string }
+  expected: { folderId: string; sortKey: string }
   attachedOwner: OwnerKey | null
   removedAttachment: OwnerKey | null
 }
@@ -109,9 +110,10 @@ export const moveDocument = (
     const fromOwner = ownerOfFolder(document.folderId, byId)
     const toOwner = ownerOfFolder(input.folderId, byId)
     const timestamp = parseUtc(now())
+    const sortKey = input.sortKey ?? (await nextSortKeyIn(repos, input.folderId))
     await repos.documents.update(input.documentId, {
       folderId: input.folderId,
-      sortKey: input.sortKey ?? (await nextSortKeyIn(repos, input.folderId)),
+      sortKey,
       updatedAt: timestamp,
     })
     let attachedOwner: OwnerKey | null = null
@@ -127,6 +129,7 @@ export const moveDocument = (
     const move: DocumentMove = {
       documentId: input.documentId,
       previous: { folderId: document.folderId, sortKey: document.sortKey },
+      expected: { folderId: input.folderId, sortKey },
       attachedOwner,
       removedAttachment,
     }
@@ -138,10 +141,18 @@ export const moveDocument = (
     }
   })
 
+// A document moved again since leaves this undo with nothing to put back.
 export const undoDocumentMove = (ctx: UseCaseContext, input: { move: DocumentMove }) =>
   ctx.withTransaction(async (repos) => {
     const { move } = input
-    if (!(await repos.documents.byId(move.documentId))) return
+    const document = await repos.documents.byId(move.documentId)
+    if (!document) return
+    if (
+      document.folderId !== move.expected.folderId ||
+      document.sortKey !== move.expected.sortKey
+    ) {
+      return
+    }
     await requireFolder(repos, move.previous.folderId)
     const timestamp = parseUtc(now())
     await repos.documents.update(move.documentId, {

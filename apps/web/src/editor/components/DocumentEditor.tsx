@@ -77,8 +77,13 @@ function DocumentEditor({
             kind: ownerKind,
             id: ownerId,
           }),
-        onNewerVersion: () =>
-          toast.warning(NEWER_VERSION_MESSAGE, { id: NEWER_VERSION_MESSAGE }),
+        // An open drawing is bound to the live doc, which the preview no longer edits.
+        onNewerVersion: () => {
+          store.get(atoms.drawingEditor)?.destroy()
+          store.set(atoms.drawingEditor, null)
+          store.set(atoms.drawingOpen, false)
+          toast.warning(NEWER_VERSION_MESSAGE, { id: NEWER_VERSION_MESSAGE })
+        },
         activities,
         mentions,
         height,

@@ -10,6 +10,13 @@ import { WorkspaceNotFoundError } from "./procedures"
 
 export type LeasedDataContext = DataContext & { release: () => void }
 
+export class RequestReleasedError extends Error {
+  constructor() {
+    super("The request ended before its workspace opened.")
+    this.name = "RequestReleasedError"
+  }
+}
+
 export const createDataContext = ({
   user,
   session,
@@ -20,6 +27,7 @@ export const createDataContext = ({
   registry?: Pick<WorkspaceRegistry, "acquire">
 }): LeasedDataContext => {
   const releases: Array<() => void> = []
+  let released = false
 
   return {
     resolveWorkspace: async (slug) => {
@@ -28,9 +36,15 @@ export const createDataContext = ({
       const membership = await getWorkspaceMembership(user.id, slug)
       if (!membership) throw new WorkspaceNotFoundError()
 
+      if (released) throw new RequestReleasedError()
       const { database, release } = await registry.acquire(
         membership.workspace.id
       )
+      // A cancelled response released the request while this lease was on its way.
+      if (released) {
+        release()
+        throw new RequestReleasedError()
+      }
       releases.push(release)
 
       return {
@@ -41,6 +55,7 @@ export const createDataContext = ({
       }
     },
     release: () => {
+      released = true
       for (const release of releases.splice(0)) release()
     },
   }

@@ -7,5 +7,7 @@ export {
   decodeValidUpdateV2,
   deriveContentFromUpdates,
   diffUpdatesV2,
+  isNewerSchemaContent,
   mergeUpdatesV2,
+  rejectUnsafeLinks,
 } from "./yjs"

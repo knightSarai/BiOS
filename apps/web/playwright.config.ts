@@ -34,7 +34,8 @@ export default defineConfig({
     cwd: import.meta.dirname,
     url: `${baseURL}/api/health`,
     env: serverEnv,
-    reuseExistingServer: !process.env.CI,
+    // A dev server already on the port may be wired to real Turso, so E2E always starts its own.
+    reuseExistingServer: false,
     timeout: 120_000,
   },
 })

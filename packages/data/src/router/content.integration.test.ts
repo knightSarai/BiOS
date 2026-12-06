@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest"
+import { now, parseUtc } from "@knight-os/core/datetime"
 import * as Y from "yjs"
 import {
   DOCUMENT_FRAGMENT,
@@ -391,6 +392,137 @@ describe("schema version gate", () => {
   })
 })
 
+type Caller = Awaited<ReturnType<typeof setup>>["caller"]
+
+const loadedDoc = async (caller: Caller, owner: ContentOwner) => {
+  const loaded = await caller.content.load({ ...mine, owner })
+  if (loaded.unchanged) throw new Error("expected content")
+  return { head: loaded.head, ydoc: docFrom(loaded.update) }
+}
+
+const appendEdit = async (
+  caller: Caller,
+  owner: ContentOwner,
+  id: string,
+  edit: (ydoc: Y.Doc) => void
+) => {
+  const { ydoc } = await loadedDoc(caller, owner)
+  const before = Y.encodeStateVector(ydoc)
+  edit(ydoc)
+  return caller.content.append({
+    ...mine,
+    id,
+    owner,
+    update: encode(Y.encodeStateAsUpdateV2(ydoc, before)),
+  })
+}
+
+// A later schema's body: stamped v2, with an inline node this version doesn't know.
+const makeNewer = (ydoc: Y.Doc) => {
+  ydoc.getMap(META_MAP).set(versionKey(2), true)
+  const paragraph = new Y.XmlElement("paragraph")
+  const sparkle = new Y.XmlElement("sparkle")
+  sparkle.setAttribute("glow", "bright")
+  paragraph.insert(0, [new Y.XmlText("Shiny "), sparkle])
+  const fragment = ydoc.getXmlFragment(DOCUMENT_FRAGMENT)
+  fragment.insert(fragment.length, [paragraph])
+}
+
+const createActivity = async (caller: Caller, id: string, title: string) => {
+  const area = await caller.areas.create({ ...mine, name: "Health", key: "HLT", color: "chart-2" })
+  await caller.activities.createMany({
+    ...mine,
+    activities: [{ id, areaId: area.id, title, status: "todo" }],
+  })
+  return { kind: "activity", id } satisfies ContentOwner
+}
+
+const sparkleGlows = (ydoc: Y.Doc) =>
+  [
+    ...ydoc
+      .getXmlFragment(DOCUMENT_FRAGMENT)
+      .createTreeWalker((node) => node instanceof Y.XmlElement && node.nodeName === "sparkle"),
+  ].map((node) => (node instanceof Y.XmlElement ? node.getAttribute("glow") : null))
+
+describe("renaming a newer body", () => {
+  it("refuses to rename a document a newer version wrote and leaves its body alone", async () => {
+    const { caller } = await setup()
+    await caller.content.append({ ...mine, id: "v1", owner: docOwner, update: fullUpdate(richClientDoc()) })
+    await appendEdit(caller, docOwner, "v2", makeNewer)
+    const before = await loadedDoc(caller, docOwner)
+    const stored = await caller.documents.byId({ ...mine, id: docOwner.id })
+
+    await expect(
+      caller.documents.rename({ ...mine, id: docOwner.id, title: "Renamed" })
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "This item was edited in a newer version of the app and can't be renamed here.",
+    })
+
+    const after = await loadedDoc(caller, docOwner)
+    expect(after.head).toBe(before.head)
+    expect(titleText(after.ydoc)).toBe("<title>Boxing plan</title>")
+    expect(sparkleGlows(after.ydoc)).toEqual(["bright"])
+    expect(await caller.documents.byId({ ...mine, id: docOwner.id })).toEqual(stored)
+  })
+
+  it("refuses to rename an activity a newer version wrote and leaves its body alone", async () => {
+    const { caller } = await setup()
+    const activity = await createActivity(caller, "act-new", "Sparring")
+    await appendEdit(caller, activity, "v2", makeNewer)
+    const before = await loadedDoc(caller, activity)
+
+    await expect(
+      caller.activities.rename({ ...mine, id: activity.id, title: "Renamed" })
+    ).rejects.toMatchObject({ code: "CONFLICT" })
+
+    const after = await loadedDoc(caller, activity)
+    expect(after.head).toBe(before.head)
+    expect(titleText(after.ydoc)).toBe("<title>Sparring</title>")
+    expect(sparkleGlows(after.ydoc)).toEqual(["bright"])
+    expect((await caller.activities.byId({ ...mine, id: activity.id }))?.title).toBe("Sparring")
+  })
+})
+
+describe("appending to a deleted owner", () => {
+  it("keeps edits that land after a document is deleted, so undo brings them back", async () => {
+    const { caller } = await setup()
+    await caller.content.append({ ...mine, id: "v1", owner: docOwner, update: fullUpdate(richClientDoc()) })
+    await caller.documents.delete({ ...mine, id: docOwner.id })
+
+    const late = await appendEdit(caller, docOwner, "late", (ydoc) => typeAt(ydoc, 9, "Late edit"))
+    expect(late).toMatchObject({ inserted: true, derivedChanged: false })
+
+    await caller.documents.restore({ ...mine, id: docOwner.id })
+    const { ydoc } = await loadedDoc(caller, docOwner)
+    expect(ydoc.getXmlFragment(DOCUMENT_FRAGMENT).toString()).toContain("Late edit")
+  })
+
+  it("keeps edits that land after an activity is deleted, so undo brings them back", async () => {
+    const { caller } = await setup()
+    const activity = await createActivity(caller, "act-gone", "Sparring")
+    await caller.activities.delete({ ...mine, id: activity.id })
+
+    await appendEdit(caller, activity, "late", (ydoc) => typeAt(ydoc, 9, "Late edit"))
+
+    await caller.activities.restore({ ...mine, id: activity.id })
+    const { ydoc } = await loadedDoc(caller, activity)
+    expect(ydoc.getXmlFragment(DOCUMENT_FRAGMENT).toString()).toContain("Late edit")
+  })
+
+  it("still refuses an activity that never existed", async () => {
+    const { caller } = await setup()
+    await expect(
+      caller.content.append({
+        ...mine,
+        id: "orphan",
+        owner: { kind: "activity", id: "missing" },
+        update: fullUpdate(richClientDoc()),
+      })
+    ).rejects.toMatchObject({ code: "NOT_FOUND" })
+  })
+})
+
 describe("invalid input", () => {
   it("rejects bad base64, bad Yjs bytes and a bad state vector", async () => {
     const { caller } = await setup()
@@ -419,6 +551,130 @@ describe("invalid input", () => {
       // @ts-expect-error goals carry no content
       caller.content.load({ ...mine, owner: { kind: "goal", id: "g" } })
     ).rejects.toMatchObject({ code: "BAD_REQUEST" })
+  })
+})
+
+const linkedDoc = (href: string) => {
+  const ydoc = new Y.Doc()
+  Y.applyUpdateV2(ydoc, titledContentUpdate("Links"))
+  const paragraph = new Y.XmlElement("paragraph")
+  const body = new Y.XmlText()
+  body.applyDelta([{ insert: "Read " }, { insert: "this", attributes: { link: { href } } }])
+  paragraph.insert(0, [body])
+  ydoc.getXmlFragment(DOCUMENT_FRAGMENT).insert(1, [paragraph])
+  return ydoc
+}
+
+const nestedLinkDoc = (href: string) => {
+  const ydoc = new Y.Doc()
+  Y.applyUpdateV2(ydoc, titledContentUpdate("Nested"))
+  const list = new Y.XmlElement("bullet_list")
+  const item = new Y.XmlElement("list_item")
+  const quote = new Y.XmlElement("blockquote")
+  const paragraph = new Y.XmlElement("paragraph")
+  const body = new Y.XmlText()
+  body.applyDelta([{ insert: "deep", attributes: { link: { href }, strong: {} } }])
+  paragraph.insert(0, [body])
+  quote.insert(0, [paragraph])
+  const lead = new Y.XmlElement("paragraph")
+  lead.insert(0, [new Y.XmlText("item")])
+  item.insert(0, [lead, quote])
+  list.insert(0, [item])
+  ydoc.getXmlFragment(DOCUMENT_FRAGMENT).insert(1, [list])
+  return ydoc
+}
+
+const rowIds = (handle: { db: Parameters<typeof makeRepos>[0] }) =>
+  makeRepos(handle.db, WORKSPACES.mine).contentUpdates.listIds(docOwner)
+
+describe("unsafe links", () => {
+  const appendDoc = (
+    caller: Awaited<ReturnType<typeof setup>>["caller"],
+    id: string,
+    update: string
+  ) => caller.content.append({ ...mine, id, owner: docOwner, update })
+
+  it("rejects a link to an unsafe address and stores nothing", async () => {
+    const { caller, handle } = await setup()
+    for (const href of ["javascript:alert(1)", " javascript:alert(1)", "java\tscript:alert(1)"]) {
+      await expect(appendDoc(caller, "bad", fullUpdate(linkedDoc(href)))).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      })
+    }
+    expect(await rowIds(handle)).toEqual([])
+  })
+
+  it("rejects an unsafe link inside a nested block", async () => {
+    const { caller, handle } = await setup()
+    await expect(
+      appendDoc(caller, "bad", fullUpdate(nestedLinkDoc("javascript:alert(1)")))
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" })
+    expect(await rowIds(handle)).toEqual([])
+  })
+
+  it("accepts safe links and derives content as before", async () => {
+    const { caller } = await setup()
+    const hrefs = ["https://example.com", "mailto:me@example.com", "/notes/1", "#top"]
+    for (const [index, href] of hrefs.entries()) {
+      const owner: ContentOwner = { kind: "document", id: `doc-${index + 10}` }
+      await caller.documents.create({ ...mine, id: owner.id })
+      const appended = await caller.content.append({
+        ...mine,
+        id: `ok-${index}`,
+        owner,
+        update: fullUpdate(linkedDoc(href)),
+      })
+      expect(appended).toMatchObject({
+        inserted: true,
+        derived: { title: "Links", excerpt: "Read this" },
+      })
+    }
+    const nested = await appendDoc(
+      caller,
+      "nested",
+      fullUpdate(nestedLinkDoc("https://example.com"))
+    )
+    expect(nested).toMatchObject({ inserted: true, derived: { title: "Nested" } })
+  })
+
+  it("rejects the link when its text and its formatting arrive in separate appends", async () => {
+    const { caller, handle } = await setup()
+    const client = new Y.Doc()
+    Y.applyUpdateV2(client, titledContentUpdate("Split"))
+    const paragraph = new Y.XmlElement("paragraph")
+    const body = new Y.XmlText("click me")
+    paragraph.insert(0, [body])
+    client.getXmlFragment(DOCUMENT_FRAGMENT).insert(1, [paragraph])
+    await appendDoc(caller, "text", fullUpdate(client))
+
+    const before = Y.encodeStateVector(client)
+    body.format(0, 5, { link: { href: "javascript:alert(1)" } })
+    await expect(
+      appendDoc(caller, "format", encode(Y.encodeStateAsUpdateV2(client, before)))
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" })
+    expect(await rowIds(handle)).toEqual(["text"])
+  })
+
+  it("still saves a harmless edit to a document that already holds an unsafe link", async () => {
+    const { caller, handle } = await setup()
+    const client = linkedDoc("javascript:alert(1)")
+    await makeRepos(handle.db, WORKSPACES.mine).contentUpdates.append({
+      id: "legacy",
+      ownerKind: docOwner.kind,
+      ownerId: docOwner.id,
+      update: Y.encodeStateAsUpdateV2(client),
+      createdAt: parseUtc(now()),
+    })
+
+    const before = Y.encodeStateVector(client)
+    typeAt(client, 9, "Later edit")
+    const appended = await appendDoc(
+      caller,
+      "edit",
+      encode(Y.encodeStateAsUpdateV2(client, before))
+    )
+    expect(appended).toMatchObject({ inserted: true, derived: { excerpt: "Read this" } })
+    expect(await rowIds(handle)).toEqual(["edit", "legacy"])
   })
 })
 

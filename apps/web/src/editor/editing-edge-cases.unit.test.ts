@@ -1,7 +1,10 @@
-import { Fragment, Slice, type Node } from "prosemirror-model"
+import { DOMSerializer, Fragment, Slice, type Node } from "prosemirror-model"
 import { AllSelection, TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
-import { yXmlFragmentToProseMirrorRootNode } from "y-prosemirror"
+import {
+  prosemirrorToYXmlFragment,
+  yXmlFragmentToProseMirrorRootNode,
+} from "y-prosemirror"
 import * as Y from "yjs"
 import { blockIdsPlugin } from "./block-ids"
 import { deleteBlockAt, setLink, turnInto } from "./commands"
@@ -248,5 +251,100 @@ describe("block ids", () => {
       )
       expect(owner?.textContent).toBe("much longer text")
     }
+  })
+})
+
+type FakeElement = {
+  tag: string
+  attributes: Record<string, string>
+  children: (FakeElement | string)[]
+  setAttribute: (name: string, value: string) => void
+  appendChild: (child: FakeElement | string) => void
+}
+
+const fakeElement = (tag: string): FakeElement => {
+  const element: FakeElement = {
+    tag,
+    attributes: {},
+    children: [],
+    setAttribute: (name, value) => {
+      element.attributes[name] = value
+    },
+    appendChild: (child) => {
+      element.children.push(child)
+    },
+  }
+  return element
+}
+
+const fakeDocument = {
+  createDocumentFragment: () => fakeElement("#fragment"),
+  createElement: fakeElement,
+  createTextNode: (value: string) => value,
+}
+
+const renderedLink = (paragraph: Node) => {
+  const rendered = DOMSerializer.fromSchema(schema).serializeFragment(
+    paragraph.content,
+    { document: fakeDocument as unknown as Document }
+  ) as unknown as FakeElement
+  const link = rendered.children[0]
+  if (typeof link !== "object") throw new Error("No link rendered")
+  return link
+}
+
+const linkedParagraph = (href: string) =>
+  schema.nodeFromJSON({
+    type: "paragraph",
+    content: [
+      {
+        type: "text",
+        text: "click me",
+        marks: [{ type: "link", attrs: { href } }],
+      },
+    ],
+  })
+
+describe("link rendering", () => {
+  it.each([
+    "javascript:alert(1)",
+    " javascript:alert(1)",
+    "\u0001javascript:alert(1)",
+    "java\tscript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+  ])("renders a stored %j link as inert text", (href) => {
+    const link = renderedLink(linkedParagraph(href))
+    expect(link.tag).toBe("span")
+    expect(link.attributes).toEqual({})
+    expect(link.children).toEqual(["click me"])
+  })
+
+  it.each(["https://example.com", "mailto:a@b.test", "/relative", "#top"])(
+    "keeps the address of a stored %j link",
+    (href) => {
+      const link = renderedLink(linkedParagraph(href))
+      expect(link.tag).toBe("a")
+      expect(link.attributes.href).toBe(href)
+      expect(link.attributes.title).toBe(href)
+      expect(link.attributes.rel).toBe("noopener noreferrer nofollow")
+    }
+  )
+
+  it("renders an unsafe link that arrives through Yjs as inert text", () => {
+    const source = new Y.Doc()
+    prosemirrorToYXmlFragment(
+      doc(linkedParagraph("javascript:alert(1)")),
+      source.getXmlFragment(DOCUMENT_FRAGMENT)
+    )
+    const received = new Y.Doc()
+    Y.applyUpdate(received, Y.encodeStateAsUpdate(source))
+    const read = yXmlFragmentToProseMirrorRootNode(
+      received.getXmlFragment(DOCUMENT_FRAGMENT),
+      schema
+    )
+    const link = renderedLink(read.child(1))
+    expect(link.tag).toBe("span")
+    expect(link.attributes).not.toHaveProperty("href")
+    expect(link.attributes).not.toHaveProperty("title")
   })
 })

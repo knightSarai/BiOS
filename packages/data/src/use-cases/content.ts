@@ -1,5 +1,5 @@
 import { now, parseUtc, type UtcDatetime } from "@knight-os/core/datetime"
-import { NotFoundError } from "@knight-os/core/errors"
+import { ConflictError, NotFoundError } from "@knight-os/core/errors"
 import { titledContentUpdate, type EditorContent } from "@knight-os/editor-core"
 import {
   base64ToBytes,
@@ -10,7 +10,9 @@ import {
   decodeValidUpdateV2,
   deriveContentFromUpdates,
   diffUpdatesV2,
+  isNewerSchemaContent,
   mergeUpdatesV2,
+  rejectUnsafeLinks,
 } from "../content"
 import type { Repos } from "../repositories"
 import type { ContentOwner } from "../schema/content-updates"
@@ -92,6 +94,12 @@ const storedDerivedFrom = async (repos: Repos, owner: ContentOwner) => {
   return row ? { derivedFrom: row.derivedFrom } : null
 }
 
+// A soft-deleted owner still takes appends, so edits that land after a delete survive its undo.
+const ownerExists = (repos: Repos, owner: ContentOwner) =>
+  owner.kind === "activity"
+    ? repos.activities.existsIncludingDeleted(owner.id)
+    : repos.documents.existsIncludingDeleted(owner.id)
+
 // Catches up an owner whose stored fields trail its content (an append that landed through
 // sync, not through appendContent), without counting it as an edit.
 const repairDerived = async (ctx: UseCaseContext, owner: ContentOwner, head: string) => {
@@ -137,10 +145,10 @@ export const appendContent = (
   input: { id: string; owner: ContentOwner; update: string }
 ) => {
   const update = base64ToBytes(input.update)
-  decodeValidUpdateV2(update)
+  rejectUnsafeLinks(decodeValidUpdateV2(update))
 
   return ctx.withTransaction(async (repos) => {
-    if (!(await storedDerivedFrom(repos, input.owner))) {
+    if (!(await ownerExists(repos, input.owner))) {
       throw new NotFoundError("That content no longer exists.")
     }
     const previousHead = await headOf(repos, input.owner)
@@ -177,8 +185,15 @@ export const seedOwnerContent = (
   notes?: string
 ) => appendOwnerContent(repos, owner, titledContentUpdate(title, notes))
 
+// Rewriting the title paragraph of a newer body would drop the parts this version doesn't know.
 export const renameOwnerContent = async (repos: Repos, owner: ContentOwner, title: string) => {
-  const delta = buildReplaceTitleUpdate(await updatesOf(repos, owner), title)
+  const updates = await updatesOf(repos, owner)
+  if (isNewerSchemaContent(updates)) {
+    throw new ConflictError(
+      "This item was edited in a newer version of the app and can't be renamed here."
+    )
+  }
+  const delta = buildReplaceTitleUpdate(updates, title)
   if (delta.length === 0) return false
   return appendOwnerContent(repos, owner, delta)
 }

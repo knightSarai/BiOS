@@ -10,7 +10,7 @@ import { CURRENT_SCHEMA_VERSION, deletionKey, deletions, schemaVersion } from "@
 import { createTestUser, sessionHeaders } from "#db/test-users"
 import { createFakeTursoCloud } from "#db/test-turso-cloud"
 import { createWorkspaceRegistry, type WorkspaceRegistry } from "#db/workspace-registry"
-import { createDataContext, releaseAfterResponse } from "./data-context"
+import { createDataContext, releaseAfterResponse, RequestReleasedError } from "./data-context"
 
 const registries: WorkspaceRegistry[] = []
 
@@ -193,6 +193,62 @@ describe("request workspace leases", () => {
     context.release()
 
     expect(cloud.calls.closes).toEqual(["group-token-1"])
+  })
+
+  it("releases a lease that arrives after the request was cancelled", async () => {
+    const { user, workspace } = await createUserWithWorkspace("late-lease")
+    const session = await auth.api.getSession({ headers: await sessionHeaders(user.email) })
+    if (!session) throw new Error("No session")
+    const registry = newRegistry()
+    const database = await registry.ensure(workspace.id)
+    const leaseRelease = vi.fn()
+    let grant: () => void = () => undefined
+    const acquired = new Promise<void>((resolve) => {
+      grant = resolve
+    })
+    const acquire = vi.fn(async () => {
+      await acquired
+      return { database, release: leaseRelease }
+    })
+    const context = createDataContext({
+      user: session.user,
+      session: session.session,
+      registry: { acquire },
+    })
+
+    const resolving = context.resolveWorkspace(workspace.slug)
+    await vi.waitFor(() => expect(acquire).toHaveBeenCalledTimes(1))
+    const response = releaseAfterResponse(new Response("never read"), context.release)
+    await response.body?.cancel()
+    expect(leaseRelease).not.toHaveBeenCalled()
+
+    grant()
+    await expect(resolving).rejects.toBeInstanceOf(RequestReleasedError)
+    expect(leaseRelease).toHaveBeenCalledTimes(1)
+    context.release()
+    expect(leaseRelease).toHaveBeenCalledTimes(1)
+  })
+
+  it("lets a refresh close the old handle when a cancelled request's lease arrives late", async () => {
+    const cloud = createFakeTursoCloud()
+    cloud.settings.groupTokenTtlSeconds = 30 * 60
+    const registry = createWorkspaceRegistry({
+      turso: { platform: cloud.platform, connect: cloud.connect },
+    })
+    registries.push(registry)
+    const { user, workspace } = await createUserWithWorkspace("late-refresh")
+    const session = await auth.api.getSession({ headers: await sessionHeaders(user.email) })
+    if (!session) throw new Error("No session")
+    await registry.ensure(workspace.id)
+    const context = createDataContext({ user: session.user, session: session.session, registry })
+
+    const resolving = context.resolveWorkspace(workspace.slug)
+    context.release()
+    await expect(resolving).rejects.toBeInstanceOf(RequestReleasedError)
+
+    cloud.settings.groupTokenTtlSeconds = 7 * 86_400
+    await registry.ensure(workspace.id)
+    await vi.waitFor(() => expect(cloud.calls.closes).toEqual(["group-token-1"]))
   })
 
   it("releases once the streamed body has been read to the end", async () => {

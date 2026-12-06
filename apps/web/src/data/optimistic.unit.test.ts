@@ -1,4 +1,8 @@
-import { MutationObserver, QueryClient } from "@tanstack/react-query"
+import {
+  MutationObserver,
+  QueryClient,
+  QueryObserver,
+} from "@tanstack/react-query"
 import { runningEntry } from "@knight-os/data/domain"
 import { dataRouter, type DataRouter } from "@knight-os/data/router"
 import { openDataCaller, WORKSPACES } from "@knight-os/data/testing"
@@ -21,6 +25,7 @@ import {
 import {
   activityListQuery,
   activityQuery,
+  activeRoutineQuery,
   activitySummaryQuery,
   areasQuery,
   routineQuery,
@@ -382,6 +387,65 @@ describe("the routine timer shows a tap at once", () => {
 
     await resyncRunningRoutine(queryClient, workspace, true)
     expect(isArmed(workspace, "r3")).toBe(false)
+  })
+
+  it("reads the routine again once a pause made elsewhere disarms it, so it stops ticking", async () => {
+    const caller = await open()
+    await timed(caller, "r4")
+    const queryClient = new QueryClient()
+    await applyRoutine(queryClient, workspace, {
+      activityId: "r4",
+      action: { kind: "playAll" },
+    })
+    await queryClient.fetchQuery(routineQuery(workspace, "r4"))
+    expect(running(queryClient, "r4")).toBe(true)
+
+    await caller.routines.act({ workspace, activityId: "r4", action: { kind: "pause" } })
+    await resyncRunningRoutine(queryClient, workspace, false)
+
+    expect(isArmed(workspace, "r4")).toBe(false)
+    expect(
+      queryClient.getQueryState(routineQuery(workspace, "r4").queryKey)?.isInvalidated
+    ).toBe(true)
+    await queryClient.fetchQuery(routineQuery(workspace, "r4"))
+    expect(running(queryClient, "r4")).toBe(false)
+  })
+
+  it("reads the routine again when it's only cached as running, with nothing armed", async () => {
+    const caller = await open()
+    await timed(caller, "r5")
+    await caller.routines.act({ workspace, activityId: "r5", action: { kind: "playAll" } })
+    const queryClient = new QueryClient()
+    await queryClient.fetchQuery(activeRoutineQuery(workspace))
+    expect(isArmed(workspace, "r5")).toBe(false)
+
+    await caller.routines.act({ workspace, activityId: "r5", action: { kind: "pause" } })
+    await resyncRunningRoutine(queryClient, workspace, false)
+
+    expect(
+      queryClient.getQueryState(activeRoutineQuery(workspace).queryKey)?.isInvalidated
+    ).toBe(true)
+  })
+
+  it("writes nothing on return while the same routine is still armed", async () => {
+    const caller = await open()
+    await timed(caller, "r6")
+    const queryClient = new QueryClient()
+    await applyRoutine(queryClient, workspace, {
+      activityId: "r6",
+      action: { kind: "playAll" },
+    })
+    await queryClient.fetchQuery(routineQuery(workspace, "r6"))
+
+    // A write would wait on this gate forever.
+    const gate = hold("routines.act")
+    await resyncRunningRoutine(queryClient, workspace, false)
+    gate.release()
+
+    expect(isArmed(workspace, "r6")).toBe(true)
+    expect(
+      queryClient.getQueryState(routineQuery(workspace, "r6").queryKey)?.isInvalidated
+    ).toBe(true)
   })
 
   it("stops showing it playing when the server refuses", async () => {
@@ -750,6 +814,51 @@ describe("changes in flight together", () => {
     tagged.calls.get("review")?.reject()
     await second.done
     expect(shown()).toEqual(["practice"])
+  })
+
+  it("holds a settled change's refetch until an overlapping change in flight settles", async () => {
+    const queryClient = new QueryClient()
+    const ITEM = ["overlap", "item"] as const
+    let stored = { name: "Practice", icon: "dot" }
+    const fetches = vi.fn(() => Promise.resolve({ ...stored }))
+    const observer = new QueryObserver(queryClient, { queryKey: [...ITEM], queryFn: fetches })
+    const unsubscribe = observer.subscribe(() => undefined)
+    await waitFor(() => queryClient.getQueryData([...ITEM]) !== undefined)
+    fetches.mockClear()
+
+    type Item = typeof stored
+    type Change = Partial<Item>
+    const gates = new Map<string, () => void>()
+    const options = optimisticMutationOptions<Change, null>({
+      mutationFn: (change) =>
+        new Promise<null>((resolve) => {
+          gates.set(Object.keys(change)[0], () => {
+            stored = { ...stored, ...change }
+            resolve(null)
+          })
+        }),
+      patches: (change) => [patch<Item>([...ITEM], (item) => ({ ...item, ...change }))],
+      invalidates: () => [["overlap"]],
+      onError: () => undefined,
+    })
+    const shown = () => queryClient.getQueryData<Item>([...ITEM])
+
+    const rename = start(queryClient, options, { name: "Review" })
+    await waitFor(() => gates.has("name"))
+    const icon = start(queryClient, options, { icon: "star" })
+    await waitFor(() => gates.has("icon"))
+    expect(shown()).toEqual({ name: "Review", icon: "star" })
+
+    gates.get("name")?.()
+    await rename
+    expect(fetches).not.toHaveBeenCalled()
+    expect(shown()).toEqual({ name: "Review", icon: "star" })
+
+    gates.get("icon")?.()
+    await icon
+    expect(fetches).toHaveBeenCalledTimes(1)
+    expect(shown()).toEqual({ name: "Review", icon: "star" })
+    unsubscribe()
   })
 
   it("leaves a key the refused change never touched as the server last left it", async () => {

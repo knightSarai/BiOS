@@ -50,9 +50,12 @@ export const buildTree = <F extends TreeFolder, D extends TreeDocument>(
     siblings.push(node)
     childrenOf.set(parentId, siblings)
   }
-  const folderIds = new Set(folders.map((folder) => folder.id))
+  // A stored row claiming the root's id would make the root its own child; every other cycle
+  // never reaches the root, so it isn't in the tree.
+  const placed = folders.filter((folder) => folder.id !== ROOT_FOLDER_ID)
+  const folderIds = new Set(placed.map((folder) => folder.id))
   const nodes = new Map<string, NotebookTreeNode<F, D> & { kind: "folder" }>()
-  for (const folder of folders) {
+  for (const folder of placed) {
     const node = { kind: "folder" as const, folder, children: [] }
     nodes.set(folder.id, node)
     push(folderIds.has(folder.parentId) ? folder.parentId : ROOT_FOLDER_ID, node)
@@ -73,9 +76,11 @@ export const buildTree = <F extends TreeFolder, D extends TreeDocument>(
 
 export const foldersInTreeOrder = <F extends TreeFolder>(folders: F[]) => {
   const ordered: { folder: F; depth: number }[] = []
+  const visited = new Set<string>()
   const walk = (nodes: NotebookTreeNode<F, TreeDocument>[], depth: number) => {
     for (const node of nodes) {
-      if (node.kind !== "folder") continue
+      if (node.kind !== "folder" || visited.has(node.folder.id)) continue
+      visited.add(node.folder.id)
       ordered.push({ folder: node.folder, depth })
       walk(node.children, depth + 1)
     }
@@ -139,9 +144,12 @@ export const subtreeFolderIds = <F extends TreeFolder>(
     children.set(folder.parentId, siblings)
   }
   const ids = [rootId]
+  const visited = new Set(ids)
   for (let index = 0; index < ids.length; index++) {
     for (const child of children.get(ids[index]!) ?? []) {
+      if (visited.has(child.id)) continue
       if (options.stopAtOtherOwners && child.ownerKey) continue
+      visited.add(child.id)
       ids.push(child.id)
     }
   }

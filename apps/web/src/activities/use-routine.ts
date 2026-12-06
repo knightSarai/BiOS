@@ -138,7 +138,7 @@ const catchUp = (
 // A reload forgets what was armed, so a routine still running catches up as soon as the
 // timer's chrome mounts, without waiting for a click; coming back online catches up the
 // hand-overs missed while away, and coming back to the page picks up a pause or a skip made
-// on another device.
+// on another device without writing when the same routine is still armed.
 const resumeAtomFor = (workspaceSlug: string, queryClient: QueryClient) => {
   const resume = atom(null)
   resume.onMount = () => {
@@ -147,7 +147,7 @@ const resumeAtomFor = (workspaceSlug: string, queryClient: QueryClient) => {
       () => void catchUp(queryClient, workspaceSlug, true)
     )
     const stopReturn = onReturn(
-      () => void catchUp(queryClient, workspaceSlug, true)
+      () => void catchUp(queryClient, workspaceSlug, false)
     )
     return () => {
       stopReconnect()

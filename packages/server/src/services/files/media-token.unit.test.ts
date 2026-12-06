@@ -59,6 +59,21 @@ describe("media tokens", () => {
     expect(verifyMediaToken("", SECRET)).toBeNull()
   })
 
+  it("accepts only the exact signature text, not other spellings of the same bytes", () => {
+    const { token } = signMediaToken({ sub: "user-1", ws: ["ws-a"] }, SECRET)
+    const [payload, signature] = token.split(".") as [string, string]
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    // A 32-byte HMAC leaves two unused low bits in the last base64url character.
+    const flippedUnusedBit = alphabet[alphabet.indexOf(signature.at(-1)!) ^ 1]!
+    const sameBytes = `${signature.slice(0, -1)}${flippedUnusedBit}`
+
+    expect(Buffer.from(sameBytes, "base64url")).toEqual(Buffer.from(signature, "base64url"))
+    expect(verifyMediaToken(`${payload}.${sameBytes}`, SECRET)).toBeNull()
+    expect(verifyMediaToken(`${token}=`, SECRET)).toBeNull()
+    expect(verifyMediaToken(`${token}=; Max-Age=99999999; SameSite=None`, SECRET)).toBeNull()
+    expect(verifyMediaToken(`${token}!`, SECRET)).toBeNull()
+  })
+
   it("rejects a token signed with another secret", () => {
     const { token } = signMediaToken({ sub: "user-1", ws: ["ws-a"] }, SECRET)
     expect(verifyMediaToken(token, "another-secret")).toBeNull()

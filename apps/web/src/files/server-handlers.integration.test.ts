@@ -384,6 +384,14 @@ describe("media cookie exchange", () => {
     ).token
     expect((await exchangeCookie(singleFile)).status).toBe(400)
   })
+
+  it("refuses a token carrying cookie attributes after its signature", async () => {
+    const token = workspaceToken("user-a", ["ws-a"])
+    const response = await exchangeCookie(`${token}=; Max-Age=99999999; SameSite=None; Path=/f`)
+
+    expect(response.status).toBe(401)
+    expect(response.headers.get("set-cookie")).toBeNull()
+  })
 })
 
 describe("local upload receiver", () => {

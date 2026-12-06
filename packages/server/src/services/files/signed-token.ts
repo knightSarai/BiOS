@@ -29,8 +29,10 @@ export const verifyCompactToken = (
   const [encodedPayload, encodedSignature] = parts as [string, string]
   if (!encodedPayload || !encodedSignature) return null
 
-  const expected = signature(purpose, encodedPayload, secret)
-  const actual = Buffer.from(encodedSignature, "base64url")
+  // Compared as text: base64url decoding skips stray characters, so a decoded comparison
+  // would accept a signature with anything appended, and the cookie exchange echoes the token.
+  const expected = Buffer.from(signature(purpose, encodedPayload, secret).toString("base64url"))
+  const actual = Buffer.from(encodedSignature)
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null
 
   try {

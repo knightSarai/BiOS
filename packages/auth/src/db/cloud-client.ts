@@ -147,15 +147,21 @@ export const enforceForeignKeys = async (
   let lastActivityAtMs: number | null = null
   let clientClosed = false
 
-  const markActive = () => {
-    hasLiveStream = true
-    lastActivityAtMs = nowMs()
-  }
-
   const forgetStream = () => {
     needsForeignKeys = true
     hasLiveStream = false
     lastActivityAtMs = null
+  }
+
+  // Compat may clear its baton while resolving a statement that succeeded, so the next call
+  // lands on a fresh stream that must have foreign keys re-enabled first.
+  const markActive = () => {
+    if (!hasActiveBaton(client, true)) {
+      forgetStream()
+      return
+    }
+    hasLiveStream = true
+    lastActivityAtMs = nowMs()
   }
 
   const resetStream = () => {
@@ -194,8 +200,15 @@ export const enforceForeignKeys = async (
     const carriedBaton = hasActiveBaton(client, hasLiveStream)
     const attempt = async () => {
       try {
-        if (needsForeignKeys) {
+        if (needsForeignKeys || !hasActiveBaton(client, hasLiveStream)) {
           await client.execute("PRAGMA foreign_keys = ON")
+          if (!hasActiveBaton(client, true)) {
+            forgetStream()
+            throw new LibsqlError(
+              "Failed to establish foreign-key-enforced database stream",
+              "EXECUTE_ERROR"
+            )
+          }
           needsForeignKeys = false
           hasLiveStream = true
         }

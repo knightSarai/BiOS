@@ -748,6 +748,94 @@ describe("enforceForeignKeys over the real compat client", () => {
     enforced.close()
   })
 
+  it("re-enables foreign keys after compat drops the baton on a statement that succeeded", async () => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient())
+    hrana.probeErrorOnce("select 1")
+    hrana.failOnce("pipeline:get_autocommit", unavailable)
+    await enforced.execute("select 1")
+    await enforced.execute("select 2")
+    hrana.probeErrorOnce("select 3")
+    hrana.failOnce("pipeline:get_autocommit", unavailable)
+    await enforced.execute("select 3")
+
+    const tx = await enforced.transaction("write")
+    await tx.commit()
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-1", sql: "select 1" },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-3", sql: "select 2" },
+      { baton: "baton-4", sql: "select 3" },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-6", sql: "BEGIN IMMEDIATE" },
+      { baton: "baton-7", sql: "COMMIT" },
+    ])
+    enforced.close()
+  })
+
+  it("re-enables foreign keys after compat drops the baton on a COMMIT that succeeded", async () => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient())
+    const tx = await enforced.transaction("write")
+    hrana.probeErrorOnce("COMMIT")
+    hrana.failOnce("pipeline:get_autocommit", unavailable)
+    await tx.commit()
+
+    await enforced.execute("select 1")
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-1", sql: "BEGIN IMMEDIATE" },
+      { baton: "baton-2", sql: "COMMIT" },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-4", sql: "select 1" },
+    ])
+    enforced.close()
+  })
+
+  it("refuses to run SQL when enabling foreign keys leaves compat without a baton", async () => {
+    const hrana = stubHrana()
+    hrana.failOnce("select 1", unavailable)
+    const enforced = await enforceForeignKeys(compatClient())
+    await expect(enforced.execute("select 1")).rejects.toThrow("status: 503")
+    hrana.probeErrorOnce(FOREIGN_KEYS_ON)
+    hrana.failOnce("pipeline:get_autocommit", unavailable)
+
+    await expect(enforced.execute("select 2")).rejects.toBeInstanceOf(LibsqlError)
+    await enforced.execute("select 3")
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-1", sql: "select 1" },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-3", sql: "select 3" },
+    ])
+    enforced.close()
+  })
+
+  it("rejects a transaction whose BEGIN lost the baton and releases the client", async () => {
+    const hrana = stubHrana()
+    const enforced = await enforceForeignKeys(compatClient())
+    hrana.probeErrorOnce("BEGIN IMMEDIATE")
+    hrana.failOnce("pipeline:get_autocommit", unavailable)
+
+    await expect(enforced.transaction("write")).rejects.toBeInstanceOf(
+      TransactionStreamLostError
+    )
+    await enforced.execute("select 1")
+
+    expect(hrana.requests).toEqual([
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-1", sql: "BEGIN IMMEDIATE" },
+      { baton: null, sql: FOREIGN_KEYS_ON },
+      { baton: "baton-3", sql: "select 1" },
+    ])
+    enforced.close()
+  })
+
   it.each([
     "value has already been used",
     "The stream has expired due to inactivity",

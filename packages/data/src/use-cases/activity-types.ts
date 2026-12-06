@@ -127,15 +127,6 @@ export const renameActivityTypeStatus = (
     })
   })
 
-// Everything deleting the type changes, binned activities included, so a confirmed delete
-// can refuse when any of it moved since the preview.
-export type ActivityTypeDeletionPlan = {
-  typeId: string
-  subtypeIds: string[]
-  untyped: { id: string; live: boolean }[]
-  unlinkedFieldIds: string[]
-}
-
 const planTypeDeletionInTx = async (repos: Repos, id: string) => {
   const type = await repos.activityTypes.byId(id)
   if (!type) return null
@@ -146,7 +137,7 @@ const planTypeDeletionInTx = async (repos: Repos, id: string) => {
     repos.activityTypeFields.forType(id),
   ])
   const liveIds = new Set(live)
-  const plan: ActivityTypeDeletionPlan = {
+  const plan = {
     typeId: id,
     subtypeIds: subtypeIds(types, id).sort(),
     untyped: typed.map((activityId) => ({ id: activityId, live: liveIds.has(activityId) })),
@@ -157,6 +148,10 @@ const planTypeDeletionInTx = async (repos: Repos, id: string) => {
 
 export const planActivityTypeDeletion = (ctx: UseCaseContext, input: { id: string }) =>
   ctx.withTransaction(async (repos) => (await planTypeDeletionInTx(repos, input.id))?.plan ?? null)
+
+export type ActivityTypeDeletionPlan = NonNullable<
+  Awaited<ReturnType<typeof planActivityTypeDeletion>>
+>
 
 export const deleteActivityType = (
   ctx: UseCaseContext,

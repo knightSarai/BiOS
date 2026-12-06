@@ -1,4 +1,4 @@
-import { now, parseUtc } from "@knight-os/core/datetime"
+import { now, parseUtc, type UtcDatetime } from "@knight-os/core/datetime"
 import { NotFoundError } from "@knight-os/core/errors"
 import { activityKey, type AreaColor } from "../domain/areas"
 import type { GoalStatus } from "../domain/goals"
@@ -49,7 +49,7 @@ export type SystemFolderSpec =
   | { role: "goals" }
   | { role: "area-activities"; areaId: string; parentId: string }
 
-type FolderPlacement = {
+export type FolderPlacement = {
   id: string
   parentId: string
   name: string
@@ -111,36 +111,75 @@ const folderNameFor = (summary: OwnerSummary) => {
   return goalFolderName(summary.title)
 }
 
+export const ownerFolderPlacement = (summary: OwnerSummary, parentId: string): FolderPlacement => ({
+  id: ownerFolderId(summary.ownerKey),
+  parentId,
+  name: folderNameFor(summary),
+  role: "plain",
+  ownerKey: summary.ownerKey,
+  followsOwner: true,
+})
+
 // A derived id that was deleted comes back for its entity. What was inside it stays deleted:
 // each item gets its own marker before the folder's is lifted, so nothing returns unasked.
-const reviveOrCreate = async (repos: Repos, placement: FolderPlacement): Promise<FolderRow> => {
-  const timestamp = parseUtc(now())
-  const sortKey = keyBetween(await repos.folders.lastSortKey(placement.parentId), null)
-  const fields = {
-    parentId: placement.parentId,
-    name: placement.name,
-    role: placement.role,
-    ownerKey: placement.ownerKey,
-    followsOwner: placement.followsOwner,
+export const planFolderPlacementInTx = async (
+  repos: Repos,
+  placement: FolderPlacement,
+  sortKey: string
+) => {
+  if (!(await repos.folders.existsIncludingDeleted(placement.id))) {
+    return { ...placement, sortKey, operation: "create" as const }
+  }
+  const [folders, documents] = await Promise.all([
+    repos.folders.directChildrenIncludingDeleted(placement.id),
+    repos.documents.directInFolderIncludingDeleted(placement.id),
+  ])
+  return {
+    ...placement,
     sortKey,
+    operation: "revive" as const,
+    markedFolderIds: folders.map((row) => row.id),
+    markedDocumentIds: documents.map((row) => row.id),
+  }
+}
+
+export type FolderPlacementStep = Awaited<ReturnType<typeof planFolderPlacementInTx>>
+
+export const placeFolderInTx = async (
+  repos: Repos,
+  step: FolderPlacementStep,
+  timestamp: UtcDatetime
+): Promise<FolderRow> => {
+  const fields = {
+    parentId: step.parentId,
+    name: step.name,
+    role: step.role,
+    ownerKey: step.ownerKey,
+    followsOwner: step.followsOwner,
+    sortKey: step.sortKey,
     updatedAt: timestamp,
   }
-  const existing = await repos.folders.byIdIncludingDeleted(placement.id)
-  if (!existing) {
-    return repos.folders.insert({ id: placement.id, ...fields, createdAt: timestamp })
+  if (step.operation === "create") {
+    return repos.folders.insert({ id: step.id, ...fields, createdAt: timestamp })
   }
-  for (const child of await repos.folders.directChildrenIncludingDeleted(placement.id)) {
-    await repos.deletions.mark(deletionKey("folder", child.id), timestamp)
+  for (const id of step.markedFolderIds) {
+    await repos.deletions.mark(deletionKey("folder", id), timestamp)
   }
-  for (const document of await repos.documents.directInFolderIncludingDeleted(placement.id)) {
-    await repos.deletions.mark(deletionKey("document", document.id), timestamp)
+  for (const id of step.markedDocumentIds) {
+    await repos.deletions.mark(deletionKey("document", id), timestamp)
   }
-  await repos.deletions.unmark(deletionKey("folder", placement.id))
-  const revived = await repos.folders.updateIncludingDeleted(placement.id, fields)
+  await repos.deletions.unmark(deletionKey("folder", step.id))
+  const revived = await repos.folders.updateIncludingDeleted(step.id, fields)
   return revived!
 }
 
-const systemFolderPlacement = (spec: SystemFolderSpec): FolderPlacement => {
+const reviveOrCreate = async (repos: Repos, placement: FolderPlacement) => {
+  const timestamp = parseUtc(now())
+  const sortKey = keyBetween(await repos.folders.lastSortKey(placement.parentId), null)
+  return placeFolderInTx(repos, await planFolderPlacementInTx(repos, placement, sortKey), timestamp)
+}
+
+export const systemFolderPlacement = (spec: SystemFolderSpec): FolderPlacement => {
   const common = { ownerKey: null, followsOwner: false }
   if (spec.role === "areas") {
     return { ...common, id: AREAS_FOLDER_ID, parentId: ROOT_FOLDER_ID, name: "Areas", role: "areas" }
@@ -180,14 +219,7 @@ export const ensureEntityFolderInTx = async (repos: Repos, owner: Owner): Promis
   if (existing) return existing
   const summary = await describeOwnerInTx(repos, owner)
   if (!summary) throw new NotFoundError("This item no longer exists.")
-  return reviveOrCreate(repos, {
-    id: ownerFolderId(ownerKey),
-    parentId: await parentFolderIdFor(repos, summary),
-    name: folderNameFor(summary),
-    role: "plain",
-    ownerKey,
-    followsOwner: true,
-  })
+  return reviveOrCreate(repos, ownerFolderPlacement(summary, await parentFolderIdFor(repos, summary)))
 }
 
 // The folder keeps following its entity until the user renames or moves it.

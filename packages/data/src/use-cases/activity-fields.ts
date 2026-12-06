@@ -187,34 +187,34 @@ export const removeFieldOption = (
     options.filter((option) => option.id !== input.optionId)
   )
 
-// The only way values go: the field is gone from every type and every activity.
-// Every link and stored value deleting the field removes, binned activities included.
-export type ActivityFieldDeletionPlan = {
-  fieldId: string
-  unlinkedTypes: { typeId: string; live: boolean }[]
-  values: { activityId: string; live: boolean }[]
-}
-
 const planFieldDeletionInTx = async (repos: Repos, fieldId: string) => {
   if (!(await repos.activityFields.byId(fieldId))) return null
   const [links, types, stored, live] = await Promise.all([
     repos.activityTypeFields.forField(fieldId),
     repos.activityTypes.list(),
-    repos.activityFieldValues.activityIdsForFieldIncludingDeleted(fieldId),
+    repos.activityFieldValues.listForFieldIncludingDeleted(fieldId),
     repos.activityFieldValues.listForField(fieldId),
   ])
   const liveIds = new Set(live.map((row) => row.activityId))
   const liveTypeIds = new Set(types.map((type) => type.id))
-  const plan: ActivityFieldDeletionPlan = {
+  return {
     fieldId,
     unlinkedTypes: links.map((link) => ({ typeId: link.typeId, live: liveTypeIds.has(link.typeId) })),
-    values: stored.map((activityId) => ({ activityId, live: liveIds.has(activityId) })),
+    values: stored.map((row) => ({
+      activityId: row.activityId,
+      live: liveIds.has(row.activityId),
+      value: row.value,
+      updatedAt: row.updatedAt,
+    })),
   }
-  return plan
 }
 
 export const planActivityFieldDeletion = (ctx: UseCaseContext, input: { fieldId: string }) =>
   ctx.withTransaction((repos) => planFieldDeletionInTx(repos, input.fieldId))
+
+export type ActivityFieldDeletionPlan = NonNullable<
+  Awaited<ReturnType<typeof planActivityFieldDeletion>>
+>
 
 export const deleteActivityField = (
   ctx: UseCaseContext,
@@ -226,6 +226,7 @@ export const deleteActivityField = (
     if (input.expectedPlan && !sameCanonicalJson(input.expectedPlan, plan)) {
       throw new ConflictError("The field changed since this delete was previewed. Preview it again.")
     }
+    // The only way values go: the field is gone from every type and every activity.
     await repos.activityTypeFields.deleteForField(input.fieldId)
     await repos.activityFieldValues.deleteForField(input.fieldId)
     await repos.deletions.mark(deletionKey("activity_field", input.fieldId), parseUtc(now()))

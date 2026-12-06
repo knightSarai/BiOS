@@ -310,7 +310,9 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
       const activities = plan.activities.length
       const documents = plan.documents.length
       const staying = plan.documents.filter((row) => row.stays).length
-      const detached = plan.detached.filter((row) => row.live && !own.has(row.documentId)).length
+      const attached = plan.detached.filter((row) => row.live)
+      const ownAttached = attached.filter((row) => own.has(row.documentId)).length
+      const binnedLinks = plan.detached.length - attached.length
       const areaFolder = plan.areaFolder ? (plan.areaFolder.followsOwner ? "follows" : "stays") : "none"
       const stayingReason = areaFolder === "stays" ? `${area.name}'s folder was renamed or moved, so ` : ""
       const consequences = [
@@ -320,7 +322,10 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
               `${stayingReason}${count(staying, "document", "documents")} in it ${staying === 1 ? "stays where it is and no longer belongs" : "stay where they are and no longer belong"} to ${area.name}`,
             ]
           : []),
-        `${count(detached, "attached note", "attached notes")} will lose the link to ${area.name}`,
+        `${count(attached.length, "attached note", "attached notes")}${ownAttached > 0 ? ` (${ownAttached} in its own folders)` : ""} will lose the link to ${area.name}`,
+        ...(binnedLinks > 0
+          ? [`${count(binnedLinks, "link", "links")} to binned notes will be removed and won't come back if they're restored`]
+          : []),
       ]
       return {
         what: area.name,
@@ -333,7 +338,8 @@ const planDeletion = async (ctx: McpServerContext, input: DeleteInput): Promise<
           areaFolder,
           documents,
           documentsStaying: staying,
-          attachedDocuments: detached,
+          attachedDocuments: attached.length,
+          binnedLinks,
           into: into.name,
         },
         plan,

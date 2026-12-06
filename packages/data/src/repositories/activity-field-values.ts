@@ -67,14 +67,12 @@ export const createActivityFieldValuesRepo = (db: DataDb, workspaceId: string) =
         .orderBy(asc(activityFieldValues.activityId)),
 
     // Every row deleteForField removes, values of binned activities included.
-    activityIdsForFieldIncludingDeleted: async (fieldId: string) =>
-      (
-        await db
-          .select({ activityId: activityFieldValues.activityId })
-          .from(activityFieldValues)
-          .where(and(inWorkspace, eq(activityFieldValues.fieldId, fieldId)))
-          .orderBy(asc(activityFieldValues.activityId))
-      ).map((row) => row.activityId),
+    listForFieldIncludingDeleted: (fieldId: string) =>
+      db
+        .select()
+        .from(activityFieldValues)
+        .where(and(inWorkspace, eq(activityFieldValues.fieldId, fieldId)))
+        .orderBy(asc(activityFieldValues.activityId)),
 
     countByField: () =>
       db

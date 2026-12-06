@@ -9,55 +9,37 @@ import {
   indexFolders,
   isSameOrInside,
   pathTo,
-  ROOT_FOLDER_ID,
   subtreeFolderIds,
   type TreeFolder,
 } from "../domain/tree"
 import type { Repos } from "../repositories"
 import { deletionKey } from "../schema/helpers"
-import {
-  AREAS_FOLDER_ID,
-  areaActivitiesFolderId,
-  ownerFolderId,
-  type FolderRow,
-} from "../schema/notebook"
+import { AREAS_FOLDER_ID, ownerFolderId, type FolderRow } from "../schema/notebook"
 import type { UseCaseContext } from "./context"
-import { ensureEntityFolderInTx, ensureSystemFolderInTx } from "./entity-folders"
-
-export type AreaFolderChange = {
-  id: string
-  change: "follow" | "release" | "trash"
-  name: string
-  parentId: string
-  toName: string
-  toParentId: string
-}
-
-// Everything deleting the area does, in the order it does it. The delete applies exactly
-// this, so a preview of the plan is a preview of the outcome.
-export type AreaDeletionPlan = {
-  areaId: string
-  intoAreaId: string
-  areaFolder: { id: string; followsOwner: boolean } | null
-  destination: { folderId: string; path: string[]; created: boolean } | null
-  destinationActivities: { folderId: string; parentId: string; created: boolean } | null
-  activities: { id: string; toNumber: number }[]
-  folderChanges: AreaFolderChange[]
-  carriedFolders: { id: string; parentId: string }[]
-  documents: { id: string; folderId: string; stays: boolean }[]
-  detached: { documentId: string; live: boolean }[]
-}
+import {
+  describeOwnerInTx,
+  ownerFolderPlacement,
+  placeFolderInTx,
+  planFolderPlacementInTx,
+  systemFolderPlacement,
+  type FolderPlacement,
+  type FolderPlacementStep,
+} from "./entity-folders"
 
 const byId = <T extends { id: string }>(a: T, b: T) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+
+const lastKeyOf = (keys: string[]) =>
+  keys.reduce<string | null>((last, key) => (last === null || key > last ? key : last), null)
 
 const planInTx = async (repos: Repos, input: { id: string; intoAreaId: string }) => {
   if (input.id === input.intoAreaId) throw new BadRequestError("Pick another area to move to.")
   if (isDefaultArea(input.id)) throw new BadRequestError("The first area can't be deleted.")
-  const [area, into] = await Promise.all([
+  const [area, into, intoSummary] = await Promise.all([
     repos.areas.byId(input.id),
     repos.areas.byId(input.intoAreaId),
+    describeOwnerInTx(repos, { kind: "area", id: input.intoAreaId }),
   ])
-  if (!area || !into) throw new NotFoundError("That area no longer exists.")
+  if (!area || !into || !intoSummary) throw new NotFoundError("That area no longer exists.")
 
   const areaKey = ownerKeyOf({ kind: "area", id: area.id })
   const intoKey = ownerKeyOf({ kind: "area", id: into.id })
@@ -87,63 +69,70 @@ const planInTx = async (repos: Repos, input: { id: string; intoAreaId: string })
   }
 
   const placed = new Map<string, TreeFolder>(stored)
-  const addCreated = (id: string, parentId: string) =>
-    placed.set(id, { id, parentId, name: "", sortKey: "", role: "plain", ownerKey: null })
+  const trashed = new Set<string>()
+  const childrenOf = (parentId: string) =>
+    [...placed.values()].filter((folder) => folder.parentId === parentId && !trashed.has(folder.id))
+  const nextSortKey = (parentId: string) =>
+    keyBetween(lastKeyOf(childrenOf(parentId).map((folder) => folder.sortKey)), null)
+  const moveTo = (id: string, parentId: string, sortKey: string) =>
+    placed.set(id, { ...placed.get(id)!, parentId, sortKey })
 
-  const needsDestination = areaFolder !== null || followingFolders.length > 0
-  const createdDestinationId = ownerFolderId(intoKey)
-  const areasPath = stored.has(AREAS_FOLDER_ID)
-    ? pathTo(AREAS_FOLDER_ID, stored).map((folder) => folder.id)
-    : [AREAS_FOLDER_ID]
-  const destination = !needsDestination
-    ? null
-    : intoFolder
-      ? {
-          folderId: intoFolder.id,
-          path: pathTo(intoFolder.id, stored).map((folder) => folder.id),
-          created: false,
-        }
-      : { folderId: createdDestinationId, path: [...areasPath, createdDestinationId], created: true }
-  if (destination?.created) {
-    if (!stored.has(AREAS_FOLDER_ID)) addCreated(AREAS_FOLDER_ID, ROOT_FOLDER_ID)
-    addCreated(destination.folderId, AREAS_FOLDER_ID)
+  const folderSteps: FolderPlacementStep[] = []
+  const ensure = async (placement: FolderPlacement) => {
+    if (placed.has(placement.id)) return
+    const step = await planFolderPlacementInTx(repos, placement, nextSortKey(placement.parentId))
+    folderSteps.push(step)
+    placed.set(step.id, step)
   }
 
-  const destinationActivitiesId = areaActivitiesFolderId(into.id)
-  const existingActivities = stored.get(destinationActivitiesId)
-  const destinationActivities =
-    !destination || followingFolders.length === 0
-      ? null
-      : existingActivities
-        ? { folderId: destinationActivitiesId, parentId: existingActivities.parentId, created: false }
-        : { folderId: destinationActivitiesId, parentId: destination.folderId, created: true }
-  if (destinationActivities?.created) addCreated(destinationActivitiesId, destinationActivities.parentId)
+  const needsDestination = areaFolder !== null || followingFolders.length > 0
+  const destinationId = intoFolder?.id ?? ownerFolderId(intoKey)
+  if (needsDestination && !intoFolder) {
+    await ensure(systemFolderPlacement({ role: "areas" }))
+    await ensure(ownerFolderPlacement(intoSummary, AREAS_FOLDER_ID))
+  }
+  const destination = needsDestination
+    ? { folderId: destinationId, path: pathTo(destinationId, placed).map((folder) => folder.id) }
+    : null
 
-  const folderChanges: AreaFolderChange[] = []
-  const moveTo = (id: string, parentId: string) => placed.set(id, { ...placed.get(id)!, parentId })
+  const activitiesPlacement = systemFolderPlacement({
+    role: "area-activities",
+    areaId: into.id,
+    parentId: destinationId,
+  })
+  if (destination && followingFolders.length > 0) await ensure(activitiesPlacement)
+  const destinationActivities =
+    destination && followingFolders.length > 0
+      ? { folderId: activitiesPlacement.id, parentId: placed.get(activitiesPlacement.id)!.parentId }
+      : null
 
   const plannedActivities = activities.map((row, index) => ({
     id: row.id,
     toNumber: highest + 1 + index,
   }))
-  for (const [index, row] of activities.entries()) {
+  const follows = activities.flatMap((row, index) => {
     const folder = activityFolders[index]
-    if (!folder?.followsOwner || !destinationActivities) continue
+    if (!folder?.followsOwner || !destinationActivities) return []
     const target = destinationActivities.folderId
     const toParentId =
       folder.parentId !== target && canMoveFolder(folder.id, target, placed)
         ? target
         : folder.parentId
-    folderChanges.push({
-      id: folder.id,
-      change: "follow",
-      name: folder.name,
-      parentId: folder.parentId,
-      toName: activityFolderName(activityKey(into.key, plannedActivities[index]!.toNumber), row.title),
-      toParentId,
-    })
-    moveTo(folder.id, toParentId)
-  }
+    const toSortKey = toParentId === folder.parentId ? folder.sortKey : nextSortKey(toParentId)
+    moveTo(folder.id, toParentId, toSortKey)
+    return [
+      {
+        id: folder.id,
+        change: "follow" as const,
+        name: folder.name,
+        parentId: folder.parentId,
+        toName: activityFolderName(activityKey(into.key, plannedActivities[index]!.toNumber), row.title),
+        toParentId,
+        toSortKey,
+        rekeyed: null,
+      },
+    ]
+  })
 
   const involved = new Set([
     ...areaSubtree,
@@ -151,36 +140,60 @@ const planInTx = async (repos: Repos, input: { id: string; intoAreaId: string })
   ])
   const documents = await repos.documents.inFolders([...involved])
   const holdsDocuments = new Set(documents.map((row) => row.folderId))
-  const trashed = new Set<string>()
-  const childrenOf = (parentId: string) =>
-    [...placed.values()].filter((folder) => folder.parentId === parentId && !trashed.has(folder.id))
   const isEmpty = (id: string) => childrenOf(id).length === 0 && !holdsDocuments.has(id)
 
-  if (areaFolder && destination) {
-    const areaChildren = childrenOf(areaFolder.id).filter((child) => child.role === "area-activities")
-    for (const child of [...areaChildren, areaFolder]) {
-      const change = isEmpty(child.id) ? "trash" : "release"
-      const follows = change === "release" && child.id === areaFolder.id && areaFolder.followsOwner
-      const toParentId = follows ? destination.folderId : child.parentId
-      folderChanges.push({
-        id: child.id,
-        change,
-        name: child.name,
-        parentId: child.parentId,
-        toName: child.name,
-        toParentId,
-      })
-      if (change === "trash") trashed.add(child.id)
-      else moveTo(child.id, toParentId)
+  const releasable =
+    areaFolder && destination
+      ? [
+          ...childrenOf(areaFolder.id).filter((child) => child.role === "area-activities"),
+          placed.get(areaFolder.id)!,
+        ]
+      : []
+  const pointingAt = await Promise.all(
+    releasable.map(async (folder) => ({
+      folders: await repos.folders.directChildrenIncludingDeleted(folder.id),
+      documents: await repos.documents.directInFolderIncludingDeleted(folder.id),
+    }))
+  )
+  // Releasing rekeys the folder and repoints every row inside it, binned ones too, so those
+  // rows are part of what the delete changes.
+  const rekeyedBy = (id: string, index: number) => ({
+    folderIds: [
+      ...new Set([
+        ...pointingAt[index]!.folders.filter((row) => !placed.has(row.id)).map((row) => row.id),
+        ...[...placed.values()].filter((folder) => folder.parentId === id).map((folder) => folder.id),
+      ]),
+    ].sort(),
+    documentIds: pointingAt[index]!.documents.map((row) => row.id).sort(),
+  })
+  const releases = releasable.map((child, index) => {
+    const change = isEmpty(child.id) ? ("trash" as const) : ("release" as const)
+    const followsArea = change === "release" && child.id === areaFolder?.id && areaFolder.followsOwner
+    const toParentId = followsArea && destination ? destination.folderId : child.parentId
+    const toSortKey = toParentId === child.parentId ? child.sortKey : nextSortKey(toParentId)
+    const rekeyed = change === "release" ? rekeyedBy(child.id, index) : null
+    if (change === "trash") trashed.add(child.id)
+    else moveTo(child.id, toParentId, toSortKey)
+    return {
+      id: child.id,
+      change,
+      name: child.name,
+      parentId: child.parentId,
+      toName: child.name,
+      toParentId,
+      toSortKey,
+      rekeyed,
     }
-  }
+  })
+  const folderChanges = [...follows, ...releases]
 
   const changed = new Set(folderChanges.map((folder) => folder.id))
   const liveAttached = new Set(liveAttachments.map((row) => row.documentId))
-  const plan: AreaDeletionPlan = {
+  const plan = {
     areaId: area.id,
     intoAreaId: into.id,
     areaFolder: areaFolder && { id: areaFolder.id, followsOwner: areaFolder.followsOwner },
+    folderSteps,
     destination,
     destinationActivities,
     activities: plannedActivities,
@@ -207,16 +220,11 @@ const planInTx = async (repos: Repos, input: { id: string; intoAreaId: string })
 export const planAreaDeletion = (ctx: UseCaseContext, input: { id: string; intoAreaId: string }) =>
   ctx.withTransaction(async (repos) => (await planInTx(repos, input)).plan)
 
+export type AreaDeletionPlan = Awaited<ReturnType<typeof planAreaDeletion>>
+
 const applyInTx = async (repos: Repos, plan: AreaDeletionPlan) => {
   const timestamp = parseUtc(now())
-  if (plan.destination) await ensureEntityFolderInTx(repos, { kind: "area", id: plan.intoAreaId })
-  if (plan.destination && plan.destinationActivities) {
-    await ensureSystemFolderInTx(repos, {
-      role: "area-activities",
-      areaId: plan.intoAreaId,
-      parentId: plan.destination.folderId,
-    })
-  }
+  for (const step of plan.folderSteps) await placeFolderInTx(repos, step, timestamp)
   for (const activity of plan.activities) {
     await repos.activities.update(activity.id, {
       areaId: plan.intoAreaId,
@@ -235,12 +243,7 @@ const applyInTx = async (repos: Repos, plan: AreaDeletionPlan) => {
     if (id === null || (!moves && folder.toName === folder.name)) continue
     await repos.folders.update(id, {
       ...(folder.toName === folder.name ? {} : { name: folder.toName }),
-      ...(moves
-        ? {
-            parentId: folder.toParentId,
-            sortKey: keyBetween(await repos.folders.lastSortKey(folder.toParentId), null),
-          }
-        : {}),
+      ...(moves ? { parentId: folder.toParentId, sortKey: folder.toSortKey } : {}),
       updatedAt: timestamp,
     })
   }
@@ -248,7 +251,6 @@ const applyInTx = async (repos: Repos, plan: AreaDeletionPlan) => {
   await repos.deletions.mark(deletionKey("area", plan.areaId), timestamp, plan.intoAreaId)
 }
 
-// Given the plan a caller agreed to, the delete refuses if the world no longer matches it.
 export const deleteArea = (
   ctx: UseCaseContext,
   input: { id: string; intoAreaId: string; expectedPlan?: AreaDeletionPlan }

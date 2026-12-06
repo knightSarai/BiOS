@@ -19,7 +19,7 @@ import {
   UnsupportedSchemaVersionError,
   type ContentPatchOp,
 } from "./patch"
-import { coreMarks, coreNodeSpecs, coreMarkSpecs, coreSchema } from "./schema"
+import { coreMarks, coreNodeSpecs, coreMarkSpecs, coreSchema, SCHEMA_VERSION } from "./schema"
 import { META_MAP, stampSchemaVersion, versionKey } from "./version-gate"
 
 const s = coreSchema
@@ -77,6 +77,9 @@ const kitchenSinkBlocks = () => [
     drawingId: "draw-1",
     snapshot: '{"shapes":[1]}',
   }),
+  s.node("image", { id: "b-img", fileId: "file-1", caption: 'Line one\nsays "hi" & <bye>', displayWidth: 320 }),
+  s.node("image", { id: "b-img2", fileId: "file-2", caption: "", displayWidth: null }),
+  s.node("file", { id: "b-file", fileId: "file-3", caption: "Report.pdf" }),
   s.node("bullet_list", { id: "b-ul" }, [
     item("b-li1", p("b-li1p", t("Bullet"))),
     item(
@@ -283,7 +286,7 @@ describe("markdown serialization", () => {
     const seeded = new Y.Doc()
     Y.applyUpdateV2(seeded, titledContentUpdate("Fresh"))
     expect(serializeYDocToMarkdown(seeded).markdown).toBe("")
-    ydoc.getMap(META_MAP).set(versionKey(2), true)
+    ydoc.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true)
     expect(serializeYDocToMarkdown(ydoc).unsupportedSchema).toBe(true)
   })
 })
@@ -547,6 +550,36 @@ describe("patchYDocBody", () => {
     ).toEqual(new Uint8Array())
   })
 
+  it("keeps image and file blocks through text edits and blocks deleting them unless allowed", () => {
+    const blocks = () => [
+      p("p1", t("Alpha")),
+      s.node("image", { id: "i1", fileId: "file-1", caption: "Chart", displayWidth: 480 }),
+      s.node("file", { id: "f1", fileId: "file-2", caption: "" }),
+      p("p2", t("Beta")),
+    ]
+    const shape = (ydoc: Y.Doc) => readBlocks(ydoc).blocks.map((block) => block.toJSON())
+    const edited = ydocOf(blocks())
+    patchYDocBody(edited, [{ op: "replace", oldText: "Alpha", newText: "Alpha two" }])
+    expect(shape(edited)).toEqual(
+      shape(ydocOf([p("p1", t("Alpha two")), ...blocks().slice(1)]))
+    )
+    const replaced = ydocOf(blocks())
+    expect(() => replaceYDocBody(replaced, "Alpha\n\nBeta")).toThrow(RichContentDeletionError)
+    const deleted = ydocOf(blocks())
+    let error: unknown = null
+    try {
+      patchYDocBody(deleted, [{ op: "delete_block", blockId: "i1" }, { op: "delete_block", blockId: "f1" }])
+    } catch (caught) {
+      error = caught
+    }
+    expect((error as RichContentDeletionError).blocks).toEqual([
+      { kind: "image", id: "file-1", blockId: "i1" },
+      { kind: "file", id: "file-2", blockId: "f1" },
+    ])
+    patchYDocBody(deleted, [{ op: "delete_block", blockId: "i1" }], { allowDeletingRichBlocks: true })
+    expect(readBlocks(deleted).blocks.map((block) => block.type.name)).toEqual(["paragraph", "file", "paragraph"])
+  })
+
   it("blocks deleting drawings and activities unless allowed", () => {
     const tryPatch = (patches: ContentPatchOp[], allow = false) => {
       const ydoc = ydocOf(baseBlocks())
@@ -591,7 +624,7 @@ describe("patchYDocBody", () => {
 
   it("refuses a doc stamped with a newer schema without touching it", () => {
     const ydoc = ydocOf(baseBlocks())
-    ydoc.getMap(META_MAP).set(versionKey(2), true)
+    ydoc.getMap(META_MAP).set(versionKey(SCHEMA_VERSION + 1), true)
     const before = snapshotOf(ydoc)
     expect(() => patchYDocBody(ydoc, [{ op: "append", text: "x" }])).toThrow(
       UnsupportedSchemaVersionError

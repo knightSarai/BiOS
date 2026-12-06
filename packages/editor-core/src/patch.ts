@@ -23,7 +23,7 @@ import { coreNodes, coreSchema, SCHEMA_VERSION } from "./schema"
 import { isNewerSchemaVersion, stampSchemaVersion } from "./version-gate"
 
 type RichBlockRef = {
-  kind: "drawing" | "activity"
+  kind: "drawing" | "activity" | "image" | "file"
   id: string
   blockId: string | null
 }
@@ -370,6 +370,10 @@ const richRefsOf = (blocks: readonly Node[]) => {
       if (node.type === coreNodes.drawing) {
         const id = (node.attrs.drawingId as string | null) ?? blockIdOf(node)
         if (id !== null) refs.push({ kind: "drawing", id, blockId })
+      } else if (node.type === coreNodes.image || node.type === coreNodes.file) {
+        const id = (node.attrs.fileId as string | null) ?? blockIdOf(node)
+        const kind = node.type === coreNodes.image ? "image" : "file"
+        if (id !== null) refs.push({ kind, id, blockId })
       } else if (node.type === coreNodes.activity) {
         refs.push({
           kind: "activity",

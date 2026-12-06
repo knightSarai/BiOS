@@ -49,7 +49,7 @@ export const toMcpToolError = (error: unknown): McpToolError => {
   if (error instanceof RichContentDeletionError) {
     return new McpToolError(error.code, error.message, {
       nextStep:
-        "Keep the <bios-drawing> and <bios-activity> tags in your edit. Only pass allowDeletingRichBlocks: true after the user explicitly confirms deleting them.",
+        "Keep the <bios-drawing>, <bios-image>, <bios-file> and <bios-activity> tags in your edit. Only pass allowDeletingRichBlocks: true after the user explicitly confirms deleting them.",
       details: { blocks: error.blocks },
     })
   }

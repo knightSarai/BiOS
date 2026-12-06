@@ -41,6 +41,15 @@ const escapeAttr = (value: string) =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
 
+// Tag attributes stay on the tag's one line.
+const escapeLineAttr = (value: string) =>
+  escapeAttr(value).replaceAll("\n", "&#10;").replaceAll("\r", "&#13;")
+
+const fileBlockTag = (tag: "bios-image" | "bios-file", attrs: [string, string | null][]) =>
+  `<${tag}${attrs
+    .flatMap(([name, value]) => (value ? [` ${name}="${escapeLineAttr(value)}"`] : []))
+    .join("")} />`
+
 const escapeHtmlText = (value: string) =>
   value
     .replaceAll("&", "&amp;")
@@ -336,6 +345,19 @@ const serializeBlock = (
         ? "<bios-drawing />"
         : `<bios-drawing id="${escapeAttr(drawingId)}" />`
     }
+    case "image": {
+      const width = node.attrs.displayWidth as number | null
+      return fileBlockTag("bios-image", [
+        ["id", node.attrs.fileId as string | null],
+        ["caption", node.attrs.caption as string],
+        ["width", width === null ? null : String(width)],
+      ])
+    }
+    case "file":
+      return fileBlockTag("bios-file", [
+        ["id", node.attrs.fileId as string | null],
+        ["caption", node.attrs.caption as string],
+      ])
     case "bullet_list":
     case "ordered_list":
     case "task_list":
@@ -1209,6 +1231,8 @@ const FENCE_OPEN = /^( {0,3})(`{3,}|~{3,})(.*)$/
 const THEMATIC_BREAK = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/
 const BLOCKQUOTE = /^ {0,3}>/
 const DRAWING = /^ {0,3}<bios-drawing\b([^>]*?)\/?>(?:\s*<\/bios-drawing>)?\s*$/i
+const IMAGE = /^ {0,3}<bios-image\b([^>]*?)\/?>(?:\s*<\/bios-image>)?\s*$/i
+const FILE = /^ {0,3}<bios-file\b([^>]*?)\/?>(?:\s*<\/bios-file>)?\s*$/i
 const DETAILS_OPEN = /^ {0,3}<details\b([^>]*)>(.*)$/i
 const DETAILS_CLOSE = /^ {0,3}<\/details>\s*$/i
 const SUMMARY = /^\s*<summary>(.*)<\/summary>\s*$/i
@@ -1260,6 +1284,8 @@ const startsBlock = (line: string) =>
   THEMATIC_BREAK.test(line) ||
   BLOCKQUOTE.test(line) ||
   DRAWING.test(line) ||
+  IMAGE.test(line) ||
+  FILE.test(line) ||
   DETAILS_OPEN.test(line) ||
   DETAILS_CLOSE.test(line) ||
   BLOCK_ID_COMMENT.test(line) ||
@@ -1519,6 +1545,29 @@ function parseBlockLines(lines: LineView, context: BuildContext): Node[] {
       const snapshot =
         drawingId === null ? null : (context.existingDrawings.get(drawingId) ?? null)
       push(coreNodes.drawing.create({ drawingId, snapshot }))
+      index++
+      continue
+    }
+
+    const image = IMAGE.exec(line)
+    if (image) {
+      const attrs = parseAttributes(image[1] ?? "")
+      const width = Number(attrs.get("width") ?? Number.NaN)
+      push(
+        coreNodes.image.create({
+          fileId: attrs.get("id") || null,
+          caption: attrs.get("caption") ?? "",
+          displayWidth: Number.isFinite(width) ? width : null,
+        })
+      )
+      index++
+      continue
+    }
+
+    const file = FILE.exec(line)
+    if (file) {
+      const attrs = parseAttributes(file[1] ?? "")
+      push(coreNodes.file.create({ fileId: attrs.get("id") || null, caption: attrs.get("caption") ?? "" }))
       index++
       continue
     }

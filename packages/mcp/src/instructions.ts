@@ -6,7 +6,7 @@ const REFERENCES = `- Pass names and keys directly: area "Fitness" or "FIT", act
 - Errors are JSON with error, message and often nextStep and candidates: follow nextStep.
 - Never guess schema: if a type, field or option doesn't exist, don't create one or pick a near match. Ask the user: create it, use an existing one, or go without.`
 
-const BODIES = `- Bodies are Markdown; keep <bios-drawing>, <bios-activity> and <bios-mention> tags exactly. Prefer patch[] to content, with expectedHead (your last contentHead). Text anchors must match once; for repeated lines read includeBlockIds and use block ops.`
+const BODIES = `- Bodies are Markdown; keep every <bios-…> tag exactly. Prefer patch[] to content, with expectedHead (your last contentHead). Text anchors must match once; for repeated lines read includeBlockIds and use block ops.`
 
 const SAFETY = `- Never pass allowDeletingRichBlocks: true or confirm: true, or call delete_permanently, unless the user asked. trash_item deletes and restores.
 - Unknown arguments are rejected. Times are RFC 3339 (Z or +10:00) or local like 2026-12-06T09:30 in the workspace timezone.`

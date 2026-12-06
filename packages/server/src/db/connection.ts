@@ -27,7 +27,7 @@ import {
   type TursoAppDbCoordinator,
 } from "@knight-os/auth/turso"
 import type { UtcDatetime } from "@knight-os/core/datetime"
-import { logger } from "#services"
+import { logger } from "#services/logger"
 import { onShutdown } from "./shutdown"
 
 export const APP_MIGRATIONS_TABLE = "__drizzle_migrations_app"

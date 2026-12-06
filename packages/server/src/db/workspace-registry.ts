@@ -33,7 +33,7 @@ import {
   type WithTransaction,
 } from "@knight-os/data/db"
 import { migrationsFolder as dataMigrationsFolder } from "@knight-os/data/migrations-folder"
-import { logger } from "#services"
+import { logger } from "#services/logger"
 import { onShutdown } from "./shutdown"
 
 export type WorkspaceDatabase = {

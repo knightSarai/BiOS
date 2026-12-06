@@ -6,6 +6,7 @@ import {
   parseOwnerKey,
   pathTo,
   ROOT_FOLDER_ID,
+  subtreeFolderIds,
   type DocumentRow,
   type FolderRow,
   type OwnerKey,
@@ -207,5 +208,23 @@ export const loadNotebookScope = async (ctx: McpServerContext): Promise<Notebook
     },
     canPlaceIn: (folderId) =>
       folderId === ROOT_FOLDER_ID ? scope.includeNotebook : canSeeFolder(folderId),
+  }
+}
+
+// Renaming, moving or trashing a folder carries everything under it, and the daily-note
+// rule reads folder names, so it needs every folder and document below in reach.
+export const assertFolderTreeInScope = async (
+  ctx: McpServerContext,
+  notebook: NotebookScope,
+  folderId: string
+) => {
+  const ids = subtreeFolderIds(folderId, notebook.folders)
+  const documents = await ctx.useCaseContext.repos.documents.inFolders(ids)
+  const documentsSeen = await Promise.all(documents.map(notebook.canSeeDocument))
+  if (ids.some((id) => !notebook.canSeeFolder(id)) || documentsSeen.includes(false)) {
+    throw scopeForbidden(
+      "This folder holds notes outside this token's scope.",
+      "Tell the user to make this change in the app."
+    )
   }
 }

@@ -1257,3 +1257,44 @@ describe("activity trees that span areas", () => {
     expect((await activitiesNamed("Payroll review"))[0]!.areaId).toBe(gardenId)
   })
 })
+
+describe("folders holding what a key can't see", () => {
+  it("never renames, moves or trashes a folder with hidden notes inside", async () => {
+    const full = await connect()
+    await ok(full, "get_or_create_daily_note", { append: "Private diary line" })
+    const shared = await ok(full, "manage_folder", { action: "create", name: "Shared" })
+    const minutes = await ok(full, "save_document", { title: "Board minutes", folder: shared.folder.id })
+    await ok(full, "link_document", { action: "attach", document: minutes.document.id, owner: { kind: "area", ref: "Work" } })
+    const open = await ok(full, "manage_folder", { action: "create", name: "Open notes" })
+    await ok(full, "save_document", { title: "Stretch ideas", folder: open.folder.id })
+
+    const notebookOnly = await connect({
+      ...fullScope,
+      areaIds: [fitnessId],
+      includeGoals: false,
+      includeDailyNotes: false,
+      includeNotebook: true,
+      manageSchema: false,
+    })
+    const refused: [string, Json][] = [
+      ["manage_folder", { action: "rename", folder: "Journal", name: "Diary" }],
+      ["manage_folder", { action: "move", folder: "Journal", parent: open.folder.id }],
+      ["trash_item", { kind: "folder", ref: "Journal", action: "delete" }],
+      ["manage_folder", { action: "rename", folder: shared.folder.id, name: "Mine" }],
+      ["trash_item", { kind: "folder", ref: shared.folder.id, action: "delete" }],
+    ]
+    for (const [tool, args] of refused) {
+      const result = await call(notebookOnly, tool, args)
+      expect(result.data.error, `${tool} ${JSON.stringify(args)}`).toBe("SCOPE_FORBIDDEN")
+    }
+    const listed = await ok(notebookOnly, "list_documents", { query: "Private diary" })
+    expect(listed.items).toEqual([])
+    expect((await ok(full, "get_document", { document: minutes.document.id })).document.path).toBe("Shared")
+
+    const renamed = await ok(notebookOnly, "manage_folder", { action: "rename", folder: open.folder.id, name: "Mobility" })
+    expect(renamed.folder.name).toBe("Mobility")
+    expect((await ok(notebookOnly, "trash_item", { kind: "folder", ref: open.folder.id, action: "delete" })).deleted).toBe(
+      open.folder.id
+    )
+  })
+})

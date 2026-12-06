@@ -24,6 +24,7 @@ import {
   assertActivityTreeInScope,
   assertAllAreas,
   assertCanManageSchema,
+  assertFolderTreeInScope,
   assertGoalsAllowed,
   isAllAreas,
   loadNotebookScope,
@@ -80,13 +81,15 @@ const trash = async (
       return { deleted: document.id, title: document.title };
     }
     case "folder": {
-      const folder = await resolveFolder(ctx, itemRef);
+      const notebook = await loadNotebookScope(ctx);
+      const folder = await resolveFolder(ctx, itemRef, notebook);
       if (folder.id === ROOT_FOLDER_ID) {
         throw new McpToolError(
           "INVALID_REQUEST",
           "The top of the notebook can't be deleted.",
         );
       }
+      await assertFolderTreeInScope(ctx, notebook, folder.id);
       await deleteFolder(uc, { id: folder.id });
       return { deleted: folder.id, title: folder.name };
     }

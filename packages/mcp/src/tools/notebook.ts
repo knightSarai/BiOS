@@ -31,7 +31,12 @@ import { hasContentEdit, readContent, writeContent } from "../content-bridge"
 import type { ToolRegistrar } from "../define-tool"
 import { McpToolError, scopeForbidden } from "../errors"
 import { listItem, paginate, urls } from "../format"
-import { assertDailyNotesAllowed, loadNotebookScope, type NotebookScope } from "../policy"
+import {
+  assertDailyNotesAllowed,
+  assertFolderTreeInScope,
+  loadNotebookScope,
+  type NotebookScope,
+} from "../policy"
 import {
   documentPath,
   resolveActivity,
@@ -420,11 +425,13 @@ export const registerNotebookTools = (register: ToolRegistrar) => {
         }
         case "rename": {
           const folder = await needFolder()
+          await assertFolderTreeInScope(ctx, notebook, folder.id)
           if (!args.name?.trim()) throw new McpToolError("INVALID_ARGUMENTS", "rename needs name.")
           return { folder: out(await renameFolder(uc, { id: folder.id, name: args.name })) }
         }
         case "move": {
           const folder = await needFolder()
+          await assertFolderTreeInScope(ctx, notebook, folder.id)
           if (!args.parent) throw new McpToolError("INVALID_ARGUMENTS", "move needs parent.")
           const parent = await resolveFolder(ctx, args.parent, notebook)
           assertPlaceable(notebook, parent.id)

@@ -15,18 +15,21 @@ import { z } from "zod"
 import { resolveDataPath } from "@knight-os/auth/sqlite"
 import { fromUnixSeconds } from "@knight-os/core/datetime"
 import { BadRequestError } from "@knight-os/core/errors"
+import { resolveFilesBaseUrl } from "../files/files-origin"
 import { resolveFilesSigningSecret } from "../files/media-token"
 import { nowUnixSeconds, signCompactToken, verifyCompactToken } from "../files/signed-token"
 import {
   BlobAlreadyExistsError,
+  BlobNotFoundError,
   BlobTooLargeError,
   InvalidBlobKeyError,
+  type BlobFinalizedMeta,
   type BlobHead,
   type BlobStore,
   type BlobStream,
 } from "./types"
 
-export const DEFAULT_UPLOAD_PATH_PREFIX = "/api/files/upload"
+export const LOCAL_UPLOAD_PATH = "/upload"
 
 const META_SUFFIX = ".meta.json"
 const TEMP_SUFFIX = ".upload"
@@ -48,7 +51,13 @@ export class UploadSizeMismatchError extends BadRequestError {
   }
 }
 
-const blobMetaSchema = z.object({ contentType: z.string().optional() })
+const blobMetaSchema = z.object({
+  contentType: z.string().optional(),
+  filename: z.string().optional(),
+  ready: z.boolean().optional(),
+})
+
+type BlobMeta = z.infer<typeof blobMetaSchema>
 
 export const resolveBlobPath = (dir: string, key: string) => {
   const segments = key.split("/")
@@ -82,7 +91,7 @@ const statOrNull = async (path: string) => {
   }
 }
 
-const readMeta = async (path: string) => {
+const readMeta = async (path: string): Promise<BlobMeta> => {
   try {
     const parsed = blobMetaSchema.safeParse(
       JSON.parse(await readFile(`${path}${META_SUFFIX}`, "utf8"))
@@ -94,8 +103,21 @@ const readMeta = async (path: string) => {
   }
 }
 
-const withContentType = (contentType: string | undefined) =>
-  contentType === undefined ? {} : { contentType }
+const servingMetaOf = (meta: BlobMeta) => ({
+  ...(meta.contentType !== undefined && { contentType: meta.contentType }),
+  ...(meta.filename !== undefined && { filename: meta.filename }),
+  ready: meta.ready === true,
+})
+
+const writeMetaAtomically = async (path: string, meta: BlobMeta) => {
+  const temp = `${path}${META_SUFFIX}.${randomUUID()}${TEMP_SUFFIX}`
+  try {
+    await writeFile(temp, JSON.stringify(meta), { flag: "wx" })
+    await rename(temp, `${path}${META_SUFFIX}`)
+  } finally {
+    await rm(temp, { force: true })
+  }
+}
 
 const STREAM_CHUNK_BYTES = 64 * 1024
 
@@ -176,9 +198,8 @@ export const receiveLocalUpload = async (
     }
     if (written !== payload.contentLength) throw new UploadSizeMismatchError()
 
-    await writeFile(tempMeta, JSON.stringify({ contentType: payload.contentType }), {
-      flag: "wx",
-    })
+    const meta: BlobMeta = { contentType: payload.contentType, ready: false }
+    await writeFile(tempMeta, JSON.stringify(meta), { flag: "wx" })
     // link() fails with EEXIST atomically, unlike rename(), so a finalized blob is never replaced.
     try {
       await link(tempBlob, path)
@@ -186,20 +207,24 @@ export const receiveLocalUpload = async (
       if (isAlreadyExisting(error)) throw new BlobAlreadyExistsError()
       throw error
     }
-    // Only the writer that won the link reaches the sidecar.
-    await rename(tempMeta, `${path}${META_SUFFIX}`)
+    // Only the writer that won the link reaches the sidecar, and it never replaces a finalized one.
+    try {
+      await link(tempMeta, `${path}${META_SUFFIX}`)
+    } catch (error) {
+      if (!isAlreadyExisting(error)) throw error
+    }
   } finally {
     await rm(tempBlob, { force: true })
     await rm(tempMeta, { force: true })
   }
 
-  return { sizeBytes: payload.contentLength, contentType: payload.contentType }
+  return { sizeBytes: payload.contentLength, contentType: payload.contentType, ready: false }
 }
 
 export type LocalBlobStoreOptions = {
   dir?: string
   secret?: string
-  uploadPathPrefix?: string
+  uploadBaseUrl?: string
 }
 
 export const resolveBlobsDir = (env: { BLOBS_DIR?: string } = process.env) =>
@@ -210,10 +235,8 @@ export const createLocalBlobStore = (
 ): BlobStore & { dir: string } => {
   const dir = options.dir ?? resolveBlobsDir()
   if (!isAbsolute(dir)) throw new Error(`BLOBS_DIR must resolve to an absolute path: ${dir}`)
-  const uploadPathPrefix = (options.uploadPathPrefix ?? DEFAULT_UPLOAD_PATH_PREFIX).replace(
-    /\/+$/,
-    ""
-  )
+  const uploadPrefix = () =>
+    `${(options.uploadBaseUrl ?? resolveFilesBaseUrl()).replace(/\/+$/, "")}${LOCAL_UPLOAD_PATH}`
   const secret = () => options.secret ?? resolveFilesSigningSecret()
 
   return {
@@ -225,7 +248,7 @@ export const createLocalBlobStore = (
       const payload: LocalUploadPayload = { key, contentType, contentLength, exp }
       const token = signCompactToken("local-upload", payload, secret())
       return {
-        url: `${uploadPathPrefix}/${token}`,
+        url: `${uploadPrefix()}/${token}`,
         headers: { "content-type": contentType },
         expiresAt: fromUnixSeconds(exp),
       }
@@ -235,8 +258,7 @@ export const createLocalBlobStore = (
       const path = resolveBlobPath(dir, key)
       const stats = await statOrNull(path)
       if (!stats) return null
-      const meta = await readMeta(path)
-      return { sizeBytes: stats.size, ...withContentType(meta.contentType) }
+      return { sizeBytes: stats.size, ...servingMetaOf(await readMeta(path)) }
     },
 
     readRange: async (key, start, end) => {
@@ -275,7 +297,7 @@ export const createLocalBlobStore = (
       try {
         const { size } = await handle.stat()
         const meta = await readMeta(path)
-        return { body: streamFile(handle), sizeBytes: size, ...withContentType(meta.contentType) }
+        return { body: streamFile(handle), sizeBytes: size, ...servingMetaOf(meta) }
       } catch (error) {
         await handle.close()
         throw error
@@ -297,10 +319,17 @@ export const createLocalBlobStore = (
       }
     },
 
+    finalize: async (key, { contentType, filename }: BlobFinalizedMeta) => {
+      const path = resolveBlobPath(dir, key)
+      if (!(await statOrNull(path))) throw new BlobNotFoundError()
+      await writeMetaAtomically(path, { contentType, filename, ready: true })
+    },
+
     delete: async (key) => {
       const path = resolveBlobPath(dir, key)
-      await rm(path, { force: true })
+      // Sidecar first: a crash in between leaves an unservable blob, never a stale ready sidecar.
       await rm(`${path}${META_SUFFIX}`, { force: true })
+      await rm(path, { force: true })
     },
   }
 }

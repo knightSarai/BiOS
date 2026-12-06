@@ -1,4 +1,5 @@
 import {
+  CopyObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
@@ -10,7 +11,13 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner"
 import { addSeconds, now, parseUtc } from "@knight-os/core/datetime"
 import { BadRequestError } from "@knight-os/core/errors"
 import { readCapped } from "./read-capped"
-import { BlobTooLargeError, type BlobStore, type BlobStream } from "./types"
+import {
+  BlobNotFoundError,
+  BlobTooLargeError,
+  type BlobFinalizedMeta,
+  type BlobStore,
+  type BlobStream,
+} from "./types"
 
 export type S3BlobStoreOptions = {
   bucket: string
@@ -46,8 +53,45 @@ export const createS3Client = (options: Omit<S3BlobStoreOptions, "bucket" | "cli
     responseChecksumValidation: "WHEN_REQUIRED",
   })
 
-const withContentType = (contentType: string | undefined) =>
-  contentType === undefined ? {} : { contentType }
+const READY_FLAG = "1"
+
+const decodeFilename = (raw: string | undefined) => {
+  if (raw === undefined) return undefined
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return undefined
+  }
+}
+
+// User metadata travels as HTTP headers, so the filename is percent-encoded to stay ASCII.
+const servingMetaOf = (output: {
+  ContentType?: string | undefined
+  Metadata?: Record<string, string> | undefined
+}) => {
+  const filename = decodeFilename(output.Metadata?.filename)
+  return {
+    ...(output.ContentType !== undefined && { contentType: output.ContentType }),
+    ...(filename !== undefined && { filename }),
+    ready: output.Metadata?.ready === READY_FLAG,
+  }
+}
+
+const copySourceOf = (bucket: string, key: string) =>
+  `${encodeURIComponent(bucket)}/${key.split("/").map(encodeURIComponent).join("/")}`
+
+const finalizeCommandInput = (
+  bucket: string,
+  key: string,
+  { contentType, filename }: BlobFinalizedMeta
+) => ({
+  Bucket: bucket,
+  Key: key,
+  CopySource: copySourceOf(bucket, key),
+  MetadataDirective: "REPLACE" as const,
+  ContentType: contentType,
+  Metadata: { ready: READY_FLAG, filename: encodeURIComponent(filename) },
+})
 
 export const createS3BlobStore = (options: S3BlobStoreOptions): BlobStore => {
   const client = options.client ?? createS3Client(options)
@@ -91,10 +135,7 @@ export const createS3BlobStore = (options: S3BlobStoreOptions): BlobStore => {
     head: async (key) => {
       try {
         const output = await client.send(new HeadObjectCommand({ Bucket, Key: key }))
-        return {
-          sizeBytes: output.ContentLength ?? 0,
-          ...withContentType(output.ContentType),
-        }
+        return { sizeBytes: output.ContentLength ?? 0, ...servingMetaOf(output) }
       } catch (error) {
         if (isMissingObject(error)) return null
         throw error
@@ -116,7 +157,7 @@ export const createS3BlobStore = (options: S3BlobStoreOptions): BlobStore => {
       return {
         body: output.Body.transformToWebStream(),
         sizeBytes: output.ContentLength ?? 0,
-        ...withContentType(output.ContentType),
+        ...servingMetaOf(output),
       }
     },
 
@@ -129,6 +170,15 @@ export const createS3BlobStore = (options: S3BlobStoreOptions): BlobStore => {
         throw new BlobTooLargeError(maxBytes)
       }
       return readCapped(body, maxBytes, "throw")
+    },
+
+    finalize: async (key, meta) => {
+      try {
+        await client.send(new CopyObjectCommand(finalizeCommandInput(Bucket, key, meta)))
+      } catch (error) {
+        if (isMissingObject(error)) throw new BlobNotFoundError()
+        throw error
+      }
     },
 
     delete: async (key) => {

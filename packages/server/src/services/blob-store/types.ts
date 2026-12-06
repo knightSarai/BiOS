@@ -1,5 +1,5 @@
 import type { UtcDatetime } from "@knight-os/core/datetime"
-import { BadRequestError, ConflictError } from "@knight-os/core/errors"
+import { BadRequestError, ConflictError, NotFoundError } from "@knight-os/core/errors"
 
 export type PreparePutInput = {
   key: string
@@ -14,12 +14,21 @@ export type PreparedPut = {
   expiresAt: UtcDatetime
 }
 
-export type BlobHead = { sizeBytes: number; contentType?: string }
+export type BlobFinalizedMeta = { contentType: string; filename: string }
+
+export type BlobHead = {
+  sizeBytes: number
+  contentType?: string
+  ready?: boolean
+  filename?: string
+}
 
 export type BlobStream = {
   body: ReadableStream<Uint8Array>
   sizeBytes: number
   contentType?: string
+  ready: boolean
+  filename?: string
 }
 
 export type BlobStore = {
@@ -28,6 +37,8 @@ export type BlobStore = {
   readRange: (key: string, start: number, end: number) => Promise<Uint8Array | null>
   getStream: (key: string) => Promise<BlobStream | null>
   getBytes: (key: string, options: { maxBytes: number }) => Promise<Uint8Array | null>
+  // Commits the verified serving metadata; until then the blob is never served.
+  finalize: (key: string, meta: BlobFinalizedMeta) => Promise<void>
   delete: (key: string) => Promise<void>
 }
 
@@ -46,5 +57,11 @@ export class BlobAlreadyExistsError extends ConflictError {
 export class InvalidBlobKeyError extends BadRequestError {
   constructor() {
     super("Invalid storage key")
+  }
+}
+
+export class BlobNotFoundError extends NotFoundError {
+  constructor() {
+    super("Stored file not found")
   }
 }

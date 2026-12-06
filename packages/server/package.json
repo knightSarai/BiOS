@@ -19,6 +19,7 @@
     "./db": "./src/db/index.ts",
     "./db/schema": "./src/db/schema.ts",
     "./db/workspace-registry": "./src/db/workspace-registry.ts",
+    "./files-server": "./src/services/files-server.ts",
     "./services": "./src/services/index.ts",
     "./trpc": "./src/trpc/index.ts",
     "./use-cases": "./src/use-cases/index.ts"

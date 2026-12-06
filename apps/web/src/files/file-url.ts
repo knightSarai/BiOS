@@ -5,13 +5,13 @@ export const buildFileUrl = ({
   filename,
   download,
 }: {
-  baseUrl: string | null
+  baseUrl: string
   workspaceId: string
   fileId: string
   filename?: string
   download?: boolean
 }) => {
-  const root = baseUrl ? `${baseUrl.replace(/\/+$/, "")}/f` : "/api/files"
+  const root = `${baseUrl.replace(/\/+$/, "")}/f`
   const name = filename ? `/${encodeURIComponent(filename)}` : ""
   const query = download ? "?download=1" : ""
   return `${root}/${encodeURIComponent(workspaceId)}/${encodeURIComponent(fileId)}${name}${query}`

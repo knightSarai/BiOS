@@ -131,11 +131,12 @@ describe("files upload flow", () => {
       method: "PUT",
       headers: { "content-type": "image/png" },
     })
-    expect(prepared.uploadUrl).toMatch(/^\/api\/files\/upload\//)
+    expect(prepared.uploadUrl).toMatch(/^http:\/\/uploads\.bios\.localhost:3001\/upload\//)
     const pending = await world.withRepos((repos) => repos.files.byId(prepared.fileId))
     expect(pending).toMatchObject({ status: "pending", filename: "holiday photo.png" })
 
     await putUpload(world, prepared.uploadUrl, PNG_640x480)
+    expect(await world.blobStore.head(prepared.storageKey)).toMatchObject({ ready: false })
     const { file, attached } = await world.caller.files.finalizeUpload({
       workspace: world.workspace.slug,
       fileId: prepared.fileId,
@@ -151,6 +152,14 @@ describe("files upload flow", () => {
       height: 480,
       thumbhash: null,
       uploadedByUserId: world.user.id,
+    })
+    const stream = await world.blobStore.getStream(prepared.storageKey)
+    await stream?.body.cancel()
+    expect(stream).toMatchObject({
+      ready: true,
+      contentType: "image/png",
+      filename: "holiday photo.png",
+      sizeBytes: PNG_640x480.length,
     })
   })
 
@@ -185,6 +194,11 @@ describe("files upload flow", () => {
     })
 
     expect(file).toMatchObject({ mimeType: "text/html", width: null, height: null })
+    expect(await world.blobStore.head(prepared.storageKey)).toMatchObject({
+      ready: true,
+      contentType: "text/html",
+      filename: "cat.png",
+    })
   })
 
   it("keeps a declared script type on the row for display", async () => {
@@ -204,6 +218,42 @@ describe("files upload flow", () => {
     expect(
       await world.data.files.get({ workspace: world.workspace.slug, id: prepared.fileId })
     ).toMatchObject({ mimeType: "text/javascript" })
+  })
+
+  it("writes a Unicode filename onto the blob", async () => {
+    const world = await setup("files-unicode-name")
+    const prepared = await uploadFile(world, { filename: "Résumé été.png" })
+
+    await world.caller.files.finalizeUpload({ workspace: world.workspace.slug, fileId: prepared.fileId })
+
+    expect(await world.blobStore.head(prepared.storageKey)).toMatchObject({
+      ready: true,
+      filename: "Résumé été.png",
+    })
+  })
+
+  it("leaves the row pending when the blob metadata cannot be committed", async () => {
+    const world = await setup("files-finalize-fails")
+    const prepared = await uploadFile(world)
+    const finalize = vi
+      .spyOn(world.blobStore, "finalize")
+      .mockRejectedValueOnce(new Error("bucket unavailable"))
+
+    await expect(
+      world.caller.files.finalizeUpload({ workspace: world.workspace.slug, fileId: prepared.fileId })
+    ).rejects.toThrow()
+    expect(await world.withRepos((repos) => repos.files.byId(prepared.fileId))).toMatchObject({
+      status: "pending",
+    })
+    expect(await world.blobStore.head(prepared.storageKey)).toMatchObject({ ready: false })
+
+    finalize.mockRestore()
+    const { file } = await world.caller.files.finalizeUpload({
+      workspace: world.workspace.slug,
+      fileId: prepared.fileId,
+    })
+    expect(file.status).toBe("ready")
+    expect(await world.blobStore.head(prepared.storageKey)).toMatchObject({ ready: true })
   })
 
   it("refuses to finalize before the bytes arrive", async () => {
@@ -316,7 +366,7 @@ describe("files.mintMediaToken", () => {
     const minted = await world.caller.files.mintMediaToken()
     const payload = verifyMediaToken(minted.token)
 
-    expect(minted.filesBaseUrl).toBeNull()
+    expect(minted.filesBaseUrl).toBe("http://uploads.bios.localhost:3001")
     expect(payload).toMatchObject({ sub: world.user.id })
     expect([...payload!.ws].sort()).toEqual([world.workspace.id, second.id].sort())
   })

@@ -51,7 +51,7 @@ export const blobStore: BlobStore = createBlobStoreFromEnv()
 
 export {
   createLocalBlobStore,
-  DEFAULT_UPLOAD_PATH_PREFIX,
+  LOCAL_UPLOAD_PATH,
   receiveLocalUpload,
   resolveBlobPath,
   resolveBlobsDir,
@@ -63,8 +63,10 @@ export {
 export { createS3BlobStore, createS3Client, type S3BlobStoreOptions } from "./s3-blob-store"
 export {
   BlobAlreadyExistsError,
+  BlobNotFoundError,
   BlobTooLargeError,
   InvalidBlobKeyError,
+  type BlobFinalizedMeta,
   type BlobHead,
   type BlobStore,
   type BlobStream,

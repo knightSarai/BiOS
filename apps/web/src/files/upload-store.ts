@@ -50,6 +50,8 @@ type UploadFileOptions = {
   file: File
   fileId?: string
   attachToOwner?: FileOwner
+  // Waits for an earlier file in the same batch before finalizing so tray order matches selection order.
+  beforeFinalize?: Promise<unknown>
   // An expired upload URL can't be minted again for the same id, so retry moves to a new one.
   onFileIdChange?: (from: string, to: string) => void
 }
@@ -143,6 +145,7 @@ const uploadFile = ({
   file,
   fileId: requestedId,
   attachToOwner,
+  beforeFinalize,
   onFileIdChange,
 }: UploadFileOptions) => {
   const filename = file.name || "file"
@@ -207,6 +210,7 @@ const uploadFile = ({
         uploaded = outcome === "stored"
       }
       const meta = await metaPromise
+      if (beforeFinalize) await beforeFinalize.catch(() => undefined)
       const finalized = await trpcClient.files.finalizeUpload.mutate({
         workspace: workspaceSlug,
         fileId,

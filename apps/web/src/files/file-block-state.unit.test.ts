@@ -4,9 +4,9 @@ import { fileBlockState, NO_URLS } from "./file-block-state"
 import type { FileUploadEntry } from "./upload-store"
 
 const urls = {
-  remoteUrl: "/api/files/ws/f-1/photo.png",
-  openUrl: "/api/files/ws/f-1/photo.png",
-  downloadUrl: "/api/files/ws/f-1/photo.png?download=1",
+  remoteUrl: "http://uploads.localhost:3001/f/ws/f-1/photo.png",
+  openUrl: "http://uploads.localhost:3001/f/ws/f-1/photo.png",
+  downloadUrl: "http://uploads.localhost:3001/f/ws/f-1/photo.png?download=1",
 }
 
 const upload = (change: Partial<FileUploadEntry> = {}): FileUploadEntry => ({

@@ -1,0 +1,28 @@
+{
+  "name": "@knight-os/files",
+  "private": true,
+  "type": "module",
+  "description": "Standalone files server for uploads.<domain>",
+  "scripts": {
+    "dev": "tsx watch --env-file-if-exists=../../.env src/main.ts",
+    "start": "tsx --env-file-if-exists=../../.env src/main.ts",
+    "lint": "eslint . --quiet",
+    "test": "LOG_DISABLED=true vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@knight-os/core": "catalog:",
+    "@knight-os/server": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@knight-os/data": "catalog:",
+    "@types/node": "catalog:",
+    "@typescript/native": "catalog:",
+    "eslint": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:",
+    "typescript-eslint": "catalog:",
+    "vitest": "catalog:"
+  }
+}

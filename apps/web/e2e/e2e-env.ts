@@ -2,7 +2,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 const port = Number(process.env.E2E_PORT ?? 3100)
-const baseURL = `http://localhost:${port}`
+const baseURL = `http://app.bios.localhost:${port}`
+const filesPort = Number(process.env.E2E_FILES_PORT ?? port + 1)
+const filesBaseURL = `http://uploads.bios.localhost:${filesPort}`
 const dataDir = join(tmpdir(), `bios-e2e-${port}`)
 
 const E2E_ADMIN = {
@@ -24,7 +26,10 @@ const serverEnv = {
   // Uploads land in the run's temp folder and use the local store, never a real bucket or CDN host.
   BLOBS_DIR: join(dataDir, "blobs"),
   S3_BUCKET: "",
-  FILES_BASE_URL: "",
+  FILES_PORT: String(filesPort),
+  FILES_BASE_URL: filesBaseURL,
+  FILES_HOST: "",
+  APP_ORIGIN: baseURL,
   BETTER_AUTH_URL: baseURL,
   BETTER_AUTH_SECRET: "e2e-only-secret-at-least-32-characters",
   LOG_LEVEL: "warn",
@@ -34,4 +39,13 @@ const serverEnv = {
   TURSO_USE_TURSODB: "",
 }
 
-export { baseURL, dataDir, E2E_ADMIN, E2E_WORKSPACE, port, serverEnv }
+export {
+  baseURL,
+  dataDir,
+  E2E_ADMIN,
+  E2E_WORKSPACE,
+  filesBaseURL,
+  filesPort,
+  port,
+  serverEnv,
+}

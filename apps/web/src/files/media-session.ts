@@ -12,23 +12,18 @@ export class MediaCookieExchangeError extends Error {
   }
 }
 
-const isSeparateOrigin = (filesBaseUrl: string) =>
-  new URL(filesBaseUrl).origin !== globalThis.location?.origin
-
 export const mediaSessionQueryOptions = (client: TRPCClient<AppRouter>) =>
   queryOptions({
     queryKey: ["files", "media-session"],
     queryFn: async () => {
       const result = await client.files.mintMediaToken.mutate()
-      if (result.filesBaseUrl !== null && isSeparateOrigin(result.filesBaseUrl)) {
-        const response = await fetch(`${result.filesBaseUrl}/auth/cookie`, {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ token: result.token }),
-        })
-        if (!response.ok) throw new MediaCookieExchangeError(response.status)
-      }
+      const response = await fetch(`${result.filesBaseUrl}/auth/cookie`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: result.token }),
+      })
+      if (!response.ok) throw new MediaCookieExchangeError(response.status)
       return { filesBaseUrl: result.filesBaseUrl, expiresAt: result.expiresAt }
     },
     staleTime: REFRESH_MS,
@@ -40,5 +35,5 @@ export const mediaSessionQueryOptions = (client: TRPCClient<AppRouter>) =>
 
 export const useMediaSession = () => useQuery(mediaSessionQueryOptions(trpcClient))
 
-// Undefined until the first mint lands; null means files are served from this origin.
+// Undefined until the first mint and cookie exchange land; the files host refuses images before that.
 export const useFilesBaseUrl = () => useMediaSession().data?.filesBaseUrl

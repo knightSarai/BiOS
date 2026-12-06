@@ -51,7 +51,7 @@ const createFileBridge = ({
   const urlsOf = (
     fileId: string,
     file: FileDetail | null | undefined,
-    baseUrl: string | null | undefined
+    baseUrl: string | undefined
   ): FileUrls => {
     // Until the media session lands, the files host has no cookie and would refuse the image.
     if (baseUrl === undefined || !file) return NO_URLS

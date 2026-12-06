@@ -1,5 +1,6 @@
 import { deflateSync } from "node:zlib"
 import { expect, test, type Locator, type Page } from "@playwright/test"
+import { baseURL, filesBaseURL } from "./e2e-env"
 import {
   enterWorkspace,
   idFromUrl,
@@ -94,6 +95,12 @@ const trackContentAppends = (page: Page) => {
       .toBe(true)
 }
 
+const escapeRegExp = (text: string) =>
+  text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+
+const filesUrlPattern = (suffix: string) =>
+  new RegExp(`^${escapeRegExp(filesBaseURL)}/f/[^/]+/[^/]+/${suffix}`)
+
 const hrefOf = async (link: Locator) => {
   const href = await link.getAttribute("href")
   if (!href) throw new Error("The link has no href.")
@@ -161,7 +168,7 @@ test("editor: inline image and file upload, caption persists, download and inlin
     // The block keeps showing the local copy; the download link appears once the server has the file.
     await expect(
       editor.getByRole("link", { name: "Download" }).first()
-    ).toHaveAttribute("href", /\/api\/files\/.+\?download=1$/)
+    ).toHaveAttribute("href", filesUrlPattern("[^/?]+\\?download=1$"))
 
     await editor.getByRole("textbox", { name: "Caption" }).first().fill(caption)
     await editor
@@ -214,13 +221,15 @@ test("editor: inline image and file upload, caption persists, download and inlin
       .filter({ has: page.getByRole("link", { name: "Open in new tab" }) })
       .last()
     const pdfOpen = pdfCard.getByRole("link", { name: "Open in new tab" })
-    const pdfResponse = await page.request.get(await hrefOf(pdfOpen))
+    const pdfOpenHref = await hrefOf(pdfOpen)
+    expect(pdfOpenHref).toMatch(filesUrlPattern(`${escapeRegExp(pdfName)}$`))
+    const pdfResponse = await page.request.get(pdfOpenHref)
     expect(pdfResponse.status()).toBe(200)
     expect(pdfResponse.headers()["content-type"]).toBe("application/pdf")
     expect(pdfResponse.headers()["content-disposition"]).toMatch(/^inline/)
-    const csp = pdfResponse.headers()["content-security-policy"] ?? ""
-    expect(csp).toContain("object-src 'self'")
-    expect(csp).not.toContain("sandbox")
+    expect(pdfResponse.headers()["content-security-policy"]).toBe(
+      "default-src 'none'; object-src 'self'"
+    )
 
     const pdfDownload = pdfCard.getByRole("link", { name: "Download" })
     expect(await hrefOf(pdfDownload)).toContain("?download=1")
@@ -228,6 +237,68 @@ test("editor: inline image and file upload, caption persists, download and inlin
     expect(downloadResponse.headers()["content-disposition"]).toMatch(
       /^attachment;/
     )
+  })
+})
+
+test("two origins: the app never serves file bytes and the files host serves nothing else", async ({
+  page,
+}) => {
+  const pdfName = `isolation-${runKey}.pdf`
+  const tray = page
+    .getByRole("complementary", { name: "Document details" })
+    .getByRole("region", { name: "Files" })
+
+  await newDocument(page)
+  await attachToTray(tray, [pdf(pdfName)])
+  await expect.poll(() => trayNames(tray)).toEqual([pdfName])
+  const openHref = await hrefOf(tray.getByRole("link", { name: `Open ${pdfName}` }))
+  const filePath = new URL(openHref).pathname
+  expect(new URL(openHref).origin).toBe(filesBaseURL)
+  const [, , workspaceId, fileId] = filePath.split("/")
+
+  await test.step("the media cookie, not the app session, unlocks the file", async () => {
+    const cookies = await page.context().cookies(filesBaseURL)
+    expect(cookies.map((cookie) => cookie.name)).toEqual(["bios_media"])
+    const [media] = cookies
+    expect(media?.domain).toBe("uploads.bios.localhost")
+    expect(media?.httpOnly).toBe(true)
+    expect(media?.sameSite).toBe("Lax")
+
+    const appCookies = await page.context().cookies(baseURL)
+    expect(appCookies.some((cookie) => cookie.name === "bios_media")).toBe(false)
+
+    const response = await page.request.get(openHref)
+    expect(response.status()).toBe(200)
+    expect(response.headers()["content-type"]).toBe("application/pdf")
+    expect(response.headers()["content-disposition"]).toMatch(/^inline/)
+    expect(response.headers()["content-security-policy"]).toBe(
+      "default-src 'none'; object-src 'self'"
+    )
+  })
+
+  await test.step("the app origin has no file routes", async () => {
+    for (const path of [
+      `/f/${workspaceId}/${fileId}`,
+      `/f/${workspaceId}/${fileId}/${pdfName}`,
+      `/api/files/${workspaceId}/${fileId}`,
+      `/api/files/${workspaceId}/${fileId}/${pdfName}`,
+    ]) {
+      const response = await page.request.get(`${baseURL}${path}`, {
+        maxRedirects: 0,
+      })
+      expect(response.status(), path).not.toBe(200)
+      expect(response.status(), path).toBeLessThan(500)
+      const type = response.headers()["content-type"] ?? ""
+      expect(type, path).not.toContain("application/pdf")
+      expect(type, path).not.toContain("application/octet-stream")
+    }
+  })
+
+  await test.step("the files host has no app routes", async () => {
+    for (const path of ["/", "/sign-in", "/api/trpc", "/api/auth/get-session"]) {
+      const response = await page.request.get(`${filesBaseURL}${path}`)
+      expect(response.status(), path).toBe(404)
+    }
   })
 })
 

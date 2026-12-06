@@ -2,7 +2,7 @@
 
 Design spec, 2026-12-06. Covers uploading, storing, serving, syncing, and garbage-collecting images and arbitrary binary files across web, future Expo mobile, and the Agent MCP server.
 
-**Summary:** File metadata lives in each workspace's Turso SQLite database and syncs to every client. File bytes stay out of SQLite in S3-compatible object storage: Cloudflare R2, Tigris, S3, or MinIO in production, and local disk behind the same interface in development. Clients upload directly via presigned PUT and finalize with the server. Neither SQLite nor Yjs stores full URLs. Everything references a `fileId`, and clients build Linear-style URLs under `uploads.<domain>` authenticated by a host-only media cookie on web or a Bearer token on mobile and MCP.
+**Summary:** File metadata lives in each workspace's Turso SQLite database and syncs to every client. File bytes stay out of SQLite in S3-compatible object storage: Cloudflare R2, Tigris, S3, or MinIO in production, and local disk behind the same interface in development. Clients upload directly via presigned PUT and finalize with the server. Neither SQLite nor Yjs stores full URLs. Everything references a `fileId`, and clients build Linear-style URLs under `uploads.<domain>` authenticated by a host-only media cookie on web or a Bearer token on mobile and MCP. File bytes are served by a separate files server (`apps/files`) on its own origin; the app server (`apps/web`) never serves them.
 
 ## Naming
 
@@ -111,21 +111,30 @@ export type BlobStore = {
     headers: Record<string, string>
     expiresAt: UtcDatetime
   }>
-  head: (key: string) => Promise<{ sizeBytes: number; contentType?: string } | null>
+  head: (key: string) => Promise<{
+    sizeBytes: number
+    contentType?: string
+    ready?: boolean
+    filename?: string
+  } | null>
   readRange: (key: string, start: number, end: number) => Promise<Uint8Array | null>
   getStream: (key: string) => Promise<{
     body: ReadableStream<Uint8Array>
     sizeBytes: number
     contentType?: string
+    ready: boolean
+    filename?: string
   } | null>
   getBytes: (key: string, options: { maxBytes: number }) => Promise<Uint8Array | null>
+  finalize: (key: string, meta: { contentType: string; filename: string }) => Promise<void>
   delete: (key: string) => Promise<void>
 }
 ```
 
 - **Production (`S3BlobStore`).** Uses `@aws-sdk/client-s3` and `@aws-sdk/s3-request-presigner`, configured via `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, and `S3_SECRET_ACCESS_KEY`. Works unchanged with Cloudflare R2, Tigris, AWS S3, or MinIO.
-- **Development (`LocalBlobStore`).** Writes files under `data/blobs/` (configurable via `BLOBS_DIR`) and mints an HMAC-signed `PUT /api/files/upload/:token` URL. Local dev runs the exact same presigned PUT flow without cloud credentials.
+- **Development (`LocalBlobStore`).** Writes files under `data/blobs/` (configurable via `BLOBS_DIR`) and mints an HMAC-signed `PUT <FILES_BASE_URL>/upload/:token` URL that the files server receives. Local dev runs the exact same presigned PUT flow without cloud credentials.
 - **Write once.** A key is written at most once. `S3BlobStore` signs `If-None-Match: *` into the presigned PUT, so the bucket refuses a second write to the key with `412 Precondition Failed` (AWS S3 can also answer `409 Conflict` when a delete races the write). `LocalBlobStore` commits the upload with an atomic `link()` that fails if the blob already exists and answers `409 Conflict`; the `.meta.json` sidecar is only written by the upload that won that link. A PUT that fails before it completes leaves nothing behind and can be retried with the same URL. The S3 protection depends on the provider honouring `If-None-Match` on `PutObject`: AWS S3 and Cloudflare R2 document it; a provider that ignores the header silently allows the overwrite.
+- **Serving metadata on the blob.** `finalize` commits the verified `contentType`, the sanitized `filename` and `ready` onto the stored blob. `S3BlobStore` does it with a `CopyObject` of the key onto itself with `MetadataDirective: REPLACE`, setting `Content-Type` and the user metadata `x-amz-meta-ready: 1` and `x-amz-meta-filename` (percent-encoded so Unicode names survive the ASCII-only header). `LocalBlobStore` atomically replaces the `.meta.json` sidecar (temp file plus `rename()`). An uploaded blob that was never finalized reads back as `ready: false`, and a replayed upload never replaces a finalized sidecar.
 - **Object keys.** `ws-<workspaceId>/<fileId>`. One DB row maps to one blob, which avoids cross-file reference counting during deletion.
 
 ## Upload flow
@@ -145,28 +154,45 @@ Uploads use a two-step presigned direct PUT plus finalize flow so large files ne
    - Server calls `BlobStore.head(storageKey)` to confirm the blob landed and verify `sizeBytes`.
    - Server calls `BlobStore.readRange(storageKey, 0, 4095)` to sniff magic bytes from the first 4 KB. This catches spoofed types such as an HTML or SVG file uploaded as `image/png`.
    - If the file is an image and `width` or `height` were omitted (common for MCP uploads), the server parses dimensions in pure TypeScript from those same 4 KB (PNG, JPEG, WebP, GIF, AVIF) without downloading the full blob or installing native image dependencies. `thumbhash` stays optional and falls back to a sized skeleton in the UI.
+   - Server calls `BlobStore.finalize(storageKey, { contentType, filename })` to write the verified type, the sanitized filename and `ready` onto the blob. This happens before the row turns ready, so a `ready` row always has a servable blob; if the write fails, the row stays `pending` and the client can finalize again.
    - Server marks `files.status = "ready"`, stores verified `mime_type`, `size_bytes`, `width`, `height`, and `thumbhash`, and creates the `file_links` row in the same transaction when `attachToOwner` is provided.
 
 Originals are stored as-is. Because every download URL goes through `uploads.<domain>`, on-the-fly image resizing (for example `?w=400` at the edge) can be added later without changing the schema, Yjs documents, or stored blobs.
 
 ## Serving, URLs, and auth
 
+### Two servers
+
+| Server | Package | Origin (dev) | Origin (production) | Serves |
+| --- | --- | --- | --- | --- |
+| App | `apps/web` (`@knight-os/web`) | `http://app.bios.localhost:3000` | `https://app.<domain>` | The React app, Better Auth, tRPC (`files.prepareUpload`, `files.finalizeUpload`, `files.mintMediaToken`, `files.runGc`), and `POST /api/files/gc` |
+| Files | `apps/files` (`@knight-os/files`) | `http://uploads.bios.localhost:3001` | `https://uploads.<domain>` | `GET /f/...`, `POST /auth/cookie`, `PUT /upload/:token` (local storage only), `GET /health` |
+
+The split is structural. `apps/web` has no route that returns file bytes or reads the `bios_media` cookie. `apps/files` depends only on `@knight-os/core`, the stateless `@knight-os/server/files-server` entry and `zod`: it has no Better Auth session middleware, no React app and no tRPC router, and its lint config refuses those imports.
+
+`apps/files` is also stateless. It never opens `auth.db`, `app.db` or a workspace database: after checking the token it streams `ws-<workspaceId>/<fileId>` from `BlobStore` and takes the type, filename and `ready` flag from the metadata `finalizeUpload` wrote onto the blob. A blob that is missing or not `ready` answers `404`. That means zero database queries per file request, no contention with the app server's lock on `ws-<id>.db`, and nothing to port but the blob store when the handler moves to a Worker in front of R2. Its lint config refuses `@knight-os/data`, every other `@knight-os/server` entry, `@tursodatabase/*`, `better-sqlite3` and `drizzle-orm` outside tests. Every other path on the files origin answers `404`, and a wrong method on one of its own paths answers `405`, both with `Cache-Control: no-store`.
+
+Development uses `app.bios.localhost` and `uploads.bios.localhost` rather than bare `localhost` and `uploads.localhost`. Because `localhost` is an effective TLD on the Public Suffix List, browsers treat `localhost` and `uploads.localhost` as cross-site and reject `SameSite=Lax` cookies. Both `*.bios.localhost` hosts share the `bios.localhost` site (matching `app.<domain>` and `uploads.<domain>` in production) and resolve to loopback automatically without `/etc/hosts` edits.
+
+`apps/files` is a plain Fetch handler (`createFilesFetchHandler`) wrapped in `node:http`. The same handler can run as a Cloudflare Worker later. Without `FILES_HOST` it listens on every IPv4 and IPv6 address, because `uploads.bios.localhost` resolves to `::1` on Linux.
+
+`pnpm dev` starts both servers. `pnpm dev:web` and `pnpm dev:files` start one each. Both read the same `.env`, so they share the blob folder and the signing secret.
+
 ### Clean URLs without stored hostnames
 
-SQLite and Yjs store only `fileId`. Clients derive URLs at render time from `FILES_BASE_URL`:
+SQLite and Yjs store only `fileId`. Clients derive URLs at render time from the `filesBaseUrl` that `mintMediaToken` returns:
 
-- **Production:** `https://uploads.<domain>/f/<workspaceId>/<fileId>/<safeFilename>`
-- **Local dev fallback:** `/api/files/<workspaceId>/<fileId>/<safeFilename>`
+```
+<FILES_BASE_URL>/f/<workspaceId>/<fileId>/<safeFilename>
+```
 
-When `FILES_BASE_URL` is set, `/api/files/<workspaceId>/<fileId>[/<safeFilename>]` on the app origin never serves bytes. It answers `302` with `Cache-Control: no-store` to `<FILES_BASE_URL>/f/<workspaceId>/<fileId>[/<safeFilename>]`, keeping only `?download=1`. The target is built from the configured `FILES_BASE_URL` and the validated ids, never from the request's host, and the redirect is sent before any auth check, so it looks the same for every id and caller. Fetch does not forward an `Authorization` header across that cross-origin redirect, so Bearer clients (mobile, MCP) must build URLs from the `filesBaseUrl` that `mintMediaToken` returns rather than calling `/api/files`.
+`FILES_BASE_URL` defaults to `http://uploads.bios.localhost:<FILES_PORT>` outside production (`FILES_PORT` defaults to `3001`). In production it is required, and the server refuses to start when it is unset or has the same origin as `APP_ORIGIN` (or `BETTER_AUTH_URL`).
 
-Appending `<safeFilename>` gives browsers the right default name for "Save Image As...", while the server looks up the object strictly by `workspaceId` and `fileId`. Changing hosts, switching buckets, or enabling the subdomain later requires zero database or document migrations.
+Appending `<safeFilename>` gives browsers the right default name for "Save Image As...", while the server looks up the object strictly by `workspaceId` and `fileId` and names the download after the filename stored on the blob, never the one in the URL. A filename of `.` or `..` is refused. Changing hosts or switching buckets requires zero database or document migrations.
 
 ### Scoped media cookie and Bearer auth
 
-Serving uploads on a dedicated subdomain isolates uploaded files from `app.<domain>` without putting expiring signatures into `<img>` tags:
-
-1. Better Auth's session cookie stays host-only on `app.<domain>`. It is never widened to `.<domain>` and never sent to `uploads.<domain>`.
+1. Better Auth's session cookie stays host-only on the app origin. It is never widened to `.<domain>` and the files server never reads it: a request carrying only an app session cookie gets `401`.
 2. On app boot, workspace switch, and periodic refresh before expiry, the client calls `mintMediaToken`. The server verifies the Better Auth session and workspace memberships through `@knight-os/auth/data-access`, then signs an HMAC-SHA256 token with `FILES_SIGNING_SECRET`:
    ```ts
    type MediaTokenPayload = {
@@ -178,9 +204,12 @@ Serving uploads on a dedicated subdomain isolates uploaded files from `app.<doma
    }
    ```
    Workspace tokens carry a 30-minute TTL. Single-file tokens for MCP carry `fileId` and a shorter TTL.
-3. **Web on a separate `uploads.` origin.** The browser posts the token to `POST https://uploads.<domain>/auth/cookie` with `credentials: "include"` and CORS locked to `APP_ORIGIN`. That route sets a host-only `bios_media` cookie (`HttpOnly; Secure; SameSite=Lax; Path=/`) on `uploads.<domain>`. All `<img>`, `<video>`, `<audio>`, and file links on `uploads.<domain>` then authenticate automatically.
-4. **Local dev (same origin).** The cookie exchange is skipped; `/api/files/...` uses `userSessionMiddleware` directly.
-5. **Expo mobile and MCP.** Skip cookies and send `Authorization: Bearer <mediaToken>`.
+3. **Web.** The browser always posts the token to `POST <filesBaseUrl>/auth/cookie` with `credentials: "include"`. CORS on that route allows only `APP_ORIGIN` (default `BETTER_AUTH_URL`) with credentials; a missing or different `Origin` gets `403`. The route refuses an invalid or expired token with `401` and a single-file token with `400`, then sets a host-only `bios_media` cookie (`HttpOnly; SameSite=Lax; Path=/`, plus `Secure` on https, behind `X-Forwarded-Proto: https`, or in production). The cookie has no `Domain` attribute, so it never reaches the app origin. All `<img>`, `<video>`, `<audio>`, and file links on the files origin then authenticate automatically.
+4. **Expo mobile and MCP.** Skip cookies and send `Authorization: Bearer <mediaToken>`. A Bearer header wins over a cookie, and a bad Bearer token gets `401` even when a valid cookie is present.
+
+### Local uploads
+
+With local storage, `prepareUpload` returns `<FILES_BASE_URL>/upload/<token>`, so the browser PUTs across origins from the app. The files server answers the preflight (`OPTIONS`) only for `APP_ORIGIN`, allowing `PUT` with `Content-Type` and `Content-Length`. A `PUT` with a different `Origin` gets `403` before anything is written; a `PUT` without an `Origin` (curl, MCP) is accepted. Responses to the app origin, including `400`, `401` and `409`, carry `Access-Control-Allow-Origin` so the client can read the status. With `S3_BUCKET` set, both methods answer `404` because uploads go straight to the bucket.
 
 ### Response headers
 
@@ -189,28 +218,30 @@ Every file response sets `Cache-Control: private, max-age=31536000, immutable` a
 | Verified MIME type | `Content-Type` | `Content-Disposition` | `Content-Security-Policy` |
 | --- | --- | --- | --- |
 | Safe raster images (`png`, `jpeg`, `webp`, `gif`, `avif`) and safe audio/video (`mpeg`, `mp4`, `webm`) | the verified type | `inline` | `default-src 'none'; sandbox` |
-| `application/pdf` | `application/pdf` | `inline` | `default-src 'none'; object-src 'self'` |
+| `application/pdf` on an isolated files origin | `application/pdf` | `inline` | `default-src 'none'; object-src 'self'` |
+| `application/pdf` anywhere else | `application/octet-stream` | `attachment` | `default-src 'none'; sandbox` |
 | Everything else (including `image/svg+xml`, `text/html`, `text/javascript`, `text/css`) | `application/octet-stream` | `attachment` | `default-src 'none'; sandbox` |
 
 Serving everything outside the inline list as `application/octet-stream` keeps an uploaded script or stylesheet from being a valid `<script src>` or `<link rel="stylesheet">` target. The verified or declared type stays in `files.mime_type`, so the UI still shows it and picks icons from it.
 
-Adding `sandbox` to a PDF response breaks Chrome's built-in PDF viewer, so inline PDFs rely on the separate `uploads.` origin plus `default-src 'none'; object-src 'self'`; this is why `/api/files` redirects to the files host whenever `FILES_BASE_URL` is set. Passing `?download=1` on any file overrides `Content-Disposition` to `attachment; filename="<safeFilename>"` so download buttons work for images and PDFs too.
+Adding `sandbox` to a PDF response breaks Chrome's built-in PDF viewer, so an inline PDF runs unsandboxed and is only safe on an origin that holds no app session. `fileServingPolicy` therefore fails closed: it serves a PDF inline only when the caller passes `isolatedOrigin: true`, which only `apps/files` does. Any other caller gets the opaque sandboxed download. Passing `?download=1` on any file overrides `Content-Disposition` to `attachment; filename="<safeFilename>"` so download buttons work for images and PDFs too.
 
 ### Hosting portability
 
-Initially, the main Node/TanStack Start server handles both `app.` and `uploads.`. If you later want edge serving in front of R2, the serving route can move to a small (~50-line) Cloudflare Worker that holds `FILES_SIGNING_SECRET` and the R2 bucket binding. Because object metadata (`Content-Type`, filename) travels with the R2 object and token verification is stateless HMAC, the Worker serves files with zero database queries per request. The object's `Content-Type` is the client-declared type from the upload, so such a Worker must still apply the response header table above (sniffed inline types only, `application/octet-stream` otherwise) rather than pass the stored type through.
+`apps/files` runs as its own Node process. To serve from the edge in front of R2 later, the same Fetch handler can move to a Cloudflare Worker that holds `FILES_SIGNING_SECRET` and the R2 bucket binding. Token verification is stateless HMAC. The Worker reads the same object metadata as `apps/files`: it serves nothing without `x-amz-meta-ready: 1`, and it must still apply the response header table above with `isolatedOrigin: true` (inline types only, `application/octet-stream` otherwise) rather than pass the object's `Content-Type` through, because the table, not the stored type, decides what may render.
 
 ## Production setup
 
-Running file attachments in production takes four pieces and no extra services:
+Running file attachments in production takes five pieces:
 
 1. **One private S3-compatible bucket.** Cloudflare R2 is the default recommendation (10 GB free tier, zero egress fees), though Tigris and AWS S3 work unchanged. Keep the bucket private, create an API key with Read & Write access scoped to it, and add one CORS rule so browsers can send direct presigned `PUT` requests:
    - Allowed Origin: `https://app.<yourdomain>`
    - Allowed Methods: `PUT`
    - Allowed Headers: `Content-Type`, `Content-Length`, `If-None-Match` (the upload sends `If-None-Match: *`, which is not a CORS-safelisted header, so the preflight fails without it)
    - No `GET` CORS is needed because downloads flow through `uploads.<yourdomain>`, not directly from the bucket.
-2. **One DNS record for `uploads.<yourdomain>`.** Point `uploads.<yourdomain>` at the same server hosting the main app and provision TLS for both hosts. Leaving `FILES_BASE_URL` unset falls back to `https://app.<yourdomain>/api/files/...`, so enabling the subdomain later requires no database or document migration.
-3. **Environment variables on the app server.**
+2. **The files server.** Run `pnpm --filter @knight-os/files start` next to the app (it listens on `FILES_PORT`, default `3001`) with the same environment as the app server. Alternatively, deploy the Fetch handler as a Cloudflare Worker bound to the R2 bucket.
+3. **One DNS record for `uploads.<yourdomain>`.** Reverse-proxy `uploads.<yourdomain>` to the files server on `:3001` (or route it to the Worker), provision TLS, and forward `X-Forwarded-Proto`. Keep `app.<yourdomain>` proxied to the app server only.
+4. **Environment variables on both servers.**
    ```bash
    S3_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
    S3_BUCKET=bios-files
@@ -219,14 +250,17 @@ Running file attachments in production takes four pieces and no extra services:
    S3_SECRET_ACCESS_KEY=...
 
    FILES_SIGNING_SECRET=<random-32-byte-hex>
+   # Required in production; must be a different origin from the app
    FILES_BASE_URL=https://uploads.<yourdomain>
+   APP_ORIGIN=https://app.<yourdomain>
+   FILES_PORT=3001
    # Optional: daily GC cron bearer secret and size cap (defaults to 50 MB)
    FILES_GC_SECRET=<random-32-byte-hex>
    MAX_FILE_SIZE_BYTES=52428800
    ```
-4. **One daily cron trigger for garbage collection.** Schedule a daily `POST https://app.<yourdomain>/api/files/gc` with `Authorization: Bearer $FILES_GC_SECRET` (or call `trpc.files.runGc` as an admin) to clean abandoned 24-hour `pending` uploads and purge blobs past the 30-day Undo grace window. Uploads and downloads work without it, so it can be wired up right after launch.
+5. **One daily cron trigger for garbage collection.** Schedule a daily `POST https://app.<yourdomain>/api/files/gc` with `Authorization: Bearer $FILES_GC_SECRET` (or call `trpc.files.runGc` as an admin) to clean abandoned 24-hour `pending` uploads and purge blobs past the 30-day Undo grace window. Uploads and downloads work without it, so it can be wired up right after launch.
 
-Not needed in production: `sharp` or native image libraries, a separate upload server or Worker on day one, Redis, or an extra database.
+Not needed in production: `sharp` or native image libraries, Redis, or an extra database.
 
 ## Editor integration (`@knight-os/editor-core` and `apps/web`)
 
@@ -268,6 +302,7 @@ Extend `EditorContent` and `deriveContentFromYDoc` to return `fileRefs: ContentF
 
 - **Optimistic inline uploads.** Paste, drag-and-drop, and `/image` or `/file` slash commands generate a `fileId = uuidV7()`, insert the ProseMirror node at once, and store `{ status, progress, objectUrl, error }` in a Jotai atom family while `prepareUpload`, `PUT`, and `finalizeUpload` run. The editor renders the local `objectUrl` immediately with a progress bar and swaps to the server URL once ready. Failed uploads offer retry or remove without corrupting surrounding text.
 - **Image placeholders.** While a remote image loads, the block reserves its exact aspect ratio from `files.width` and `files.height` and paints the decoded `thumbhash` (or a neutral skeleton when `thumbhash` is null).
+- **Drafted activity content.** The New activity form (`NewActivityForm`) holds its notes in a draft editor before the activity exists. Images and files pasted or dropped into the notes, or pasted into the title, upload right away. Creating the activity waits until every upload has finished, refuses while one has failed, and then saves the encoded draft as the activity's first content, so the file blocks and their `file_refs` arrive with it.
 - **Entity attachment trays.** `activity`, `document`, `goal`, and `area` views show an attachment tray backed by `file_links` with drag-and-drop upload, reordering via `sortKey`, inline view or `?download=1` download, unlink, and soft-delete with Undo.
 
 ## Lifecycle, Undo, and garbage collection

@@ -4,7 +4,9 @@
   "description": "Knight OS monorepo",
   "type": "module",
   "scripts": {
-    "dev": "pnpm --filter @knight-os/web dev",
+    "dev": "pnpm --parallel --filter @knight-os/web --filter @knight-os/files dev",
+    "dev:web": "pnpm --filter @knight-os/web dev",
+    "dev:files": "pnpm --filter @knight-os/files dev",
     "build": "pnpm --filter @knight-os/web build",
     "db:generate": "pnpm --filter @knight-os/auth --filter @knight-os/server --filter @knight-os/data db:generate",
     "db:migrate": "pnpm --filter @knight-os/auth --filter @knight-os/server db:migrate",

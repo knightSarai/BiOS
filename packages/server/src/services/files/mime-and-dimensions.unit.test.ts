@@ -199,11 +199,40 @@ describe("fileServingPolicy", () => {
     }
   )
 
-  it("serves PDFs inline without a sandbox so the viewer works", () => {
-    const policy = fileServingPolicy("application/pdf")
+  it("serves PDFs inline without a sandbox on an isolated files origin", () => {
+    const policy = fileServingPolicy("application/pdf", { isolatedOrigin: true })
     expect(policy.disposition).toBe("inline")
+    expect(policy.headers["Content-Type"]).toBe("application/pdf")
     expect(policy.headers["Content-Security-Policy"]).toBe(PDF_CSP)
   })
+
+  it("downloads PDFs on an isolated files origin when asked", () => {
+    const policy = fileServingPolicy("application/pdf", {
+      isolatedOrigin: true,
+      download: true,
+      filename: "plan.pdf",
+    })
+    expect(policy.disposition).toBe("attachment")
+    expect(policy.headers["Content-Type"]).toBe("application/pdf")
+    expect(policy.headers["Content-Disposition"]).toBe(
+      `attachment; filename="plan.pdf"; filename*=UTF-8''plan.pdf`
+    )
+    expect(policy.headers["Content-Security-Policy"]).toBe(PDF_CSP)
+  })
+
+  it.each([undefined, false])(
+    "fails closed for PDFs when isolatedOrigin is %s",
+    (isolatedOrigin) => {
+      const policy = fileServingPolicy("application/pdf", {
+        filename: "plan.pdf",
+        ...(isolatedOrigin !== undefined && { isolatedOrigin }),
+      })
+      expect(policy.disposition).toBe("attachment")
+      expect(policy.headers["Content-Type"]).toBe("application/octet-stream")
+      expect(policy.headers["Content-Disposition"]).toMatch(/^attachment; /)
+      expect(policy.headers["Content-Security-Policy"]).toBe(SANDBOX_CSP)
+    }
+  )
 
   it.each([
     "image/svg+xml",
@@ -233,7 +262,6 @@ describe("fileServingPolicy", () => {
     "audio/webm",
     "video/mp4",
     "video/webm",
-    "application/pdf",
   ])("keeps the inline type %s, even on download", (mimeType) => {
     expect(fileServingPolicy(mimeType).headers["Content-Type"]).toBe(mimeType)
     expect(fileServingPolicy(mimeType, { download: true }).headers["Content-Type"]).toBe(mimeType)
@@ -242,10 +270,10 @@ describe("fileServingPolicy", () => {
   it("downloads any type when asked", () => {
     expect(fileServingPolicy("image/png", { download: true }).disposition).toBe("attachment")
     expect(
-      fileServingPolicy("application/pdf", { download: true, filename: "plan.pdf" }).headers[
+      fileServingPolicy("image/png", { download: true, filename: "photo.png" }).headers[
         "Content-Disposition"
       ]
-    ).toBe(`attachment; filename="plan.pdf"; filename*=UTF-8''plan.pdf`)
+    ).toBe(`attachment; filename="photo.png"; filename*=UTF-8''photo.png`)
   })
 
   it("encodes filenames with an ASCII fallback and RFC 5987", () => {

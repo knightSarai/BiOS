@@ -334,15 +334,17 @@ export const contentDisposition = (disposition: FileDisposition, filename?: stri
   return `${disposition}; filename="${asciiFallbackFilename(cleaned)}"; filename*=UTF-8''${rfc5987(cleaned)}`
 }
 
+// Inline PDFs run without a sandbox, so only a dedicated files origin may serve them inline.
 export const fileServingPolicy = (
   mimeType: string,
-  options: { download?: boolean; filename?: string } = {}
+  options: { download?: boolean; filename?: string; isolatedOrigin?: boolean } = {}
 ) => {
   const normalized = normalizeMimeType(mimeType) ?? OCTET_STREAM
-  const inlineAllowed = SAFE_INLINE_TYPES.has(normalized)
+  const isolatedPdf = normalized === PDF && options.isolatedOrigin === true
+  const inlineAllowed = SAFE_INLINE_TYPES.has(normalized) && (normalized !== PDF || isolatedPdf)
   const disposition: FileDisposition =
     inlineAllowed && options.download !== true ? "inline" : "attachment"
-  const csp = normalized === PDF ? PDF_CSP : SANDBOX_CSP
+  const csp = isolatedPdf ? PDF_CSP : SANDBOX_CSP
   return {
     disposition,
     headers: {

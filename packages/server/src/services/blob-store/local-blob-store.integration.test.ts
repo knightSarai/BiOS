@@ -8,7 +8,12 @@ import {
   UploadSizeMismatchError,
   verifyLocalUploadToken,
 } from "./local-blob-store"
-import { BlobAlreadyExistsError, BlobTooLargeError, InvalidBlobKeyError } from "./types"
+import {
+  BlobAlreadyExistsError,
+  BlobNotFoundError,
+  BlobTooLargeError,
+  InvalidBlobKeyError,
+} from "./types"
 
 const SECRET = "local-blob-store-test-secret"
 const KEY = "ws-workspace-1/0193a8d2-7b6c-7def-8abc-0123456789ab"
@@ -21,6 +26,7 @@ const newStore = () =>
   createLocalBlobStore({
     dir: join(mkdtempSync(join(tmpdir(), "knight-os-blobs-")), "blobs"),
     secret: SECRET,
+    uploadBaseUrl: "http://uploads.bios.localhost:3001/",
   })
 
 const bytes = (text: string) => new TextEncoder().encode(text)
@@ -65,16 +71,18 @@ describe("LocalBlobStore", () => {
       expiresInSeconds: 900,
     })
 
-    expect(prepared.url).toMatch(/^\/api\/files\/upload\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/)
+    expect(prepared.url).toMatch(
+      /^http:\/\/uploads\.bios\.localhost:3001\/upload\/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
+    )
     expect(prepared.headers).toEqual({ "content-type": "image/png" })
     const payload = verifyLocalUploadToken(tokenOf(prepared.url), SECRET)
     expect(payload).toMatchObject({ key: KEY, contentType: "image/png", contentLength: 11 })
 
     await receiveLocalUpload(store.dir, payload!, streamOf("hello ", "world"))
 
-    expect(await store.head(KEY)).toEqual({ sizeBytes: 11, contentType: "image/png" })
+    expect(await store.head(KEY)).toEqual({ sizeBytes: 11, contentType: "image/png", ready: false })
     const stream = await store.getStream(KEY)
-    expect(stream).toMatchObject({ sizeBytes: 11, contentType: "image/png" })
+    expect(stream).toMatchObject({ sizeBytes: 11, contentType: "image/png", ready: false })
     expect(await readText(stream!.body)).toBe("hello world")
   })
 
@@ -131,12 +139,67 @@ describe("LocalBlobStore", () => {
       BlobAlreadyExistsError
     )
 
-    expect(await store.head(KEY)).toEqual({ sizeBytes: 5, contentType: "image/png" })
+    expect(await store.head(KEY)).toEqual({ sizeBytes: 5, contentType: "image/png", ready: false })
     expect(await readText((await store.getStream(KEY))!.body)).toBe("first")
     expect(readdirSync(join(store.dir, "ws-workspace-1")).sort()).toEqual([
       "0193a8d2-7b6c-7def-8abc-0123456789ab",
       "0193a8d2-7b6c-7def-8abc-0123456789ab.meta.json",
     ])
+  })
+
+  it("marks a blob ready only once finalize commits its verified type and filename", async () => {
+    const store = newStore()
+    await upload(store, KEY, "%PDF-", "image/png")
+
+    await store.finalize(KEY, { contentType: "application/pdf", filename: "Résumé 2026.pdf" })
+
+    const finalized = { sizeBytes: 5, contentType: "application/pdf", filename: "Résumé 2026.pdf" }
+    expect(await store.head(KEY)).toEqual({ ...finalized, ready: true })
+    const stream = await store.getStream(KEY)
+    expect(stream).toMatchObject({ ...finalized, ready: true })
+    expect(await readText(stream!.body)).toBe("%PDF-")
+    expect(readdirSync(join(store.dir, "ws-workspace-1")).sort()).toEqual([
+      "0193a8d2-7b6c-7def-8abc-0123456789ab",
+      "0193a8d2-7b6c-7def-8abc-0123456789ab.meta.json",
+    ])
+  })
+
+  it("keeps a finalized blob ready when a replayed upload is refused", async () => {
+    const store = newStore()
+    await upload(store, KEY, "first", "image/png")
+    await store.finalize(KEY, { contentType: "image/png", filename: "a.png" })
+
+    await expect(upload(store, KEY, "<html>", "text/html")).rejects.toBeInstanceOf(
+      BlobAlreadyExistsError
+    )
+
+    expect(await store.head(KEY)).toEqual({
+      sizeBytes: 5,
+      contentType: "image/png",
+      filename: "a.png",
+      ready: true,
+    })
+  })
+
+  it("refuses to finalize a blob that never arrived", async () => {
+    const store = newStore()
+    await expect(
+      store.finalize(KEY, { contentType: "image/png", filename: "a.png" })
+    ).rejects.toBeInstanceOf(BlobNotFoundError)
+    await expect(
+      store.finalize("../escape", { contentType: "image/png", filename: "a.png" })
+    ).rejects.toBeInstanceOf(InvalidBlobKeyError)
+    expect(existsSync(join(store.dir, `${KEY}.meta.json`))).toBe(false)
+  })
+
+  it("forgets finalized metadata when the key is deleted and stored again", async () => {
+    const store = newStore()
+    await upload(store, KEY, "first", "image/png")
+    await store.finalize(KEY, { contentType: "image/png", filename: "a.png" })
+    await store.delete(KEY)
+    await upload(store, KEY, "again", "text/plain")
+
+    expect(await store.head(KEY)).toEqual({ sizeBytes: 5, contentType: "text/plain", ready: false })
   })
 
   it("lets exactly one of two concurrent uploads to the same key win", async () => {

@@ -49,6 +49,8 @@ export default defineConfig(
       "**/.vite/**",
       "**/dist/**",
       "**/coverage/**",
+      "**/playwright-report/**",
+      "**/test-results/**",
     ],
   },
   {

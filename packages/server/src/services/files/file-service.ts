@@ -21,6 +21,7 @@ import {
   resolveFilesSigningSecret,
   signMediaToken,
 } from "./media-token"
+import { resolveFilesBaseUrl } from "./files-origin"
 import {
   MAX_IMAGE_DIMENSION,
   normalizeMimeType,
@@ -58,11 +59,6 @@ export const resolveMaxFileSizeBytes = (
     throw new Error(`MAX_FILE_SIZE_BYTES must be a positive integer: ${raw}`)
   }
   return parsed
-}
-
-export const resolveFilesBaseUrl = (env: { FILES_BASE_URL?: string } = process.env) => {
-  const raw = env.FILES_BASE_URL?.trim().replace(/\/+$/, "")
-  return raw ? raw : null
 }
 
 const withWorkspace = async <T>(
@@ -244,6 +240,9 @@ export const finalizeUpload = (
     const dimensions = resolveDimensions(mimeType, bytes, input)
     const thumbhash = validateThumbhash(input.thumbhash)
 
+    // Serving metadata lands on the blob before the row turns ready, so the files server never sees a ready row it cannot serve.
+    await deps.blobStore.finalize(row.storageKey, { contentType: mimeType, filename: row.filename })
+
     return ctx.withTransaction(async (repos) => {
       const ready = await repos.files.markReady(row.id, {
         mimeType,
@@ -264,7 +263,7 @@ export const finalizeUpload = (
   })
 
 export const mintMediaTokenForUser = async (
-  deps: { secret?: string; filesBaseUrl?: string | null },
+  deps: { secret?: string; filesBaseUrl?: string },
   input: { userId: string; workspaceId?: string; fileId?: string; ttlSeconds?: number }
 ) => {
   if (input.fileId !== undefined && input.workspaceId === undefined) {
@@ -297,7 +296,7 @@ export const mintMediaTokenForUser = async (
   return {
     token,
     expiresAt,
-    filesBaseUrl: deps.filesBaseUrl === undefined ? resolveFilesBaseUrl() : deps.filesBaseUrl,
+    filesBaseUrl: deps.filesBaseUrl ?? resolveFilesBaseUrl(),
   }
 }
 

@@ -102,15 +102,18 @@ const useEntityFiles = (owner: FileOwner, workspace: EntityFilesWorkspace) => {
   const order = rows.map((row) => row.file.id)
 
   const upload = (files: readonly globalThis.File[]) => {
+    // Bytes upload in parallel; finalizing in selection order keeps the tray matching what was picked.
+    let previous: Promise<unknown> | undefined
     for (const file of files) {
-      // A failed upload stays as a row with retry, so the rejection needs no handler here.
-      uploadFile({
+      const { done } = uploadFile({
         store,
         queryClient,
         workspaceSlug: workspace.slug,
         file,
         attachToOwner: owner,
-      }).done.catch(() => undefined)
+        beforeFinalize: previous,
+      })
+      previous = done.catch(() => undefined)
     }
   }
 

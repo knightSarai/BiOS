@@ -18,8 +18,6 @@ import { Route as AuthenticatedWorkspaceRouteRouteImport } from './routes/_authe
 import { Route as AuthenticatedAdminRouteRouteImport } from './routes/_authenticated/admin/route'
 import { Route as AuthenticatedNoWorkspaceRouteImport } from './routes/_authenticated/no-workspace'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
-import { Route as AuthCookieRouteImport } from './routes/auth/cookie'
-import { Route as FSplatRouteImport } from './routes/f/$'
 import { Route as AuthenticatedWorkspaceAppRouteRouteImport } from './routes/_authenticated/$workspace/_app/route'
 import { Route as AuthenticatedWorkspaceSettingsRouteRouteImport } from './routes/_authenticated/$workspace/settings/route'
 import { Route as AuthenticatedAdminIndexRouteImport } from './routes/_authenticated/admin/index'
@@ -28,7 +26,6 @@ import { Route as AuthenticatedAdminUsersRouteRouteImport } from './routes/_auth
 import { Route as AuthenticatedAdminWorkspacesRouteRouteImport } from './routes/_authenticated/admin/workspaces/route'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth.$'
 import { Route as ApiDataSplatRouteImport } from './routes/api/data.$'
-import { Route as ApiFilesSplatRouteImport } from './routes/api/files/$'
 import { Route as ApiFilesGcRouteImport } from './routes/api/files/gc'
 import { Route as ApiTrpcSplatRouteImport } from './routes/api/trpc.$'
 import { Route as AuthenticatedWorkspaceAppIndexRouteImport } from './routes/_authenticated/$workspace/_app/index'
@@ -47,8 +44,6 @@ import { Route as AuthenticatedAdminUsersIndexRouteImport } from './routes/_auth
 import { Route as AuthenticatedAdminUsersNewRouteImport } from './routes/_authenticated/admin/users/new'
 import { Route as AuthenticatedAdminWorkspacesIndexRouteImport } from './routes/_authenticated/admin/workspaces/index'
 import { Route as AuthenticatedAdminWorkspacesNewRouteImport } from './routes/_authenticated/admin/workspaces/new'
-import { Route as ApiFilesAuthCookieRouteImport } from './routes/api/files/auth.cookie'
-import { Route as ApiFilesUploadTokenRouteImport } from './routes/api/files/upload.$token'
 import { Route as AuthenticatedWorkspaceAppActivitiesIndexRouteImport } from './routes/_authenticated/$workspace/_app/activities/index'
 import { Route as AuthenticatedWorkspaceAppActivitiesActivityIdRouteImport } from './routes/_authenticated/$workspace/_app/activities/$activityId'
 import { Route as AuthenticatedWorkspaceAppAreasAreaIdRouteImport } from './routes/_authenticated/$workspace/_app/areas/$areaId'
@@ -109,16 +104,6 @@ const ApiHealthRoute = ApiHealthRouteImport.update({
   path: '/api/health',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AuthCookieRoute = AuthCookieRouteImport.update({
-  id: '/auth/cookie',
-  path: '/auth/cookie',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const FSplatRoute = FSplatRouteImport.update({
-  id: '/f/$',
-  path: '/f/$',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const AuthenticatedWorkspaceAppRouteRoute =
   AuthenticatedWorkspaceAppRouteRouteImport.update({
     id: '/_app',
@@ -160,11 +145,6 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
 const ApiDataSplatRoute = ApiDataSplatRouteImport.update({
   id: '/api/data/$',
   path: '/api/data/$',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiFilesSplatRoute = ApiFilesSplatRouteImport.update({
-  id: '/api/files/$',
-  path: '/api/files/$',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiFilesGcRoute = ApiFilesGcRouteImport.update({
@@ -273,16 +253,6 @@ const AuthenticatedAdminWorkspacesNewRoute =
     path: '/new',
     getParentRoute: () => AuthenticatedAdminWorkspacesRouteRoute,
   } as any)
-const ApiFilesAuthCookieRoute = ApiFilesAuthCookieRouteImport.update({
-  id: '/api/files/auth/cookie',
-  path: '/api/files/auth/cookie',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const ApiFilesUploadTokenRoute = ApiFilesUploadTokenRouteImport.update({
-  id: '/api/files/upload/$token',
-  path: '/api/files/upload/$token',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const AuthenticatedWorkspaceAppActivitiesIndexRoute =
   AuthenticatedWorkspaceAppActivitiesIndexRouteImport.update({
     id: '/',
@@ -371,15 +341,12 @@ export interface FileRoutesByFullPath {
   '/admin': typeof AuthenticatedAdminRouteRouteWithChildren
   '/no-workspace': typeof AuthenticatedNoWorkspaceRoute
   '/api/health': typeof ApiHealthRoute
-  '/auth/cookie': typeof AuthCookieRoute
-  '/f/$': typeof FSplatRoute
   '/$workspace/settings': typeof AuthenticatedWorkspaceSettingsRouteRouteWithChildren
   '/admin/users': typeof AuthenticatedAdminUsersRouteRouteWithChildren
   '/admin/workspaces': typeof AuthenticatedAdminWorkspacesRouteRouteWithChildren
   '/admin/$': typeof AuthenticatedAdminSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/data/$': typeof ApiDataSplatRoute
-  '/api/files/$': typeof ApiFilesSplatRoute
   '/api/files/gc': typeof ApiFilesGcRoute
   '/api/trpc/$': typeof ApiTrpcSplatRoute
   '/admin/': typeof AuthenticatedAdminIndexRoute
@@ -395,8 +362,6 @@ export interface FileRoutesByFullPath {
   '/$workspace/settings/preferences': typeof AuthenticatedWorkspaceSettingsPreferencesRoute
   '/admin/users/new': typeof AuthenticatedAdminUsersNewRoute
   '/admin/workspaces/new': typeof AuthenticatedAdminWorkspacesNewRoute
-  '/api/files/auth/cookie': typeof ApiFilesAuthCookieRoute
-  '/api/files/upload/$token': typeof ApiFilesUploadTokenRoute
   '/$workspace/': typeof AuthenticatedWorkspaceAppIndexRoute
   '/$workspace/settings/': typeof AuthenticatedWorkspaceSettingsIndexRoute
   '/admin/users/': typeof AuthenticatedAdminUsersIndexRoute
@@ -423,12 +388,9 @@ export interface FileRoutesByTo {
   '/$workspace': typeof AuthenticatedWorkspaceAppIndexRoute
   '/no-workspace': typeof AuthenticatedNoWorkspaceRoute
   '/api/health': typeof ApiHealthRoute
-  '/auth/cookie': typeof AuthCookieRoute
-  '/f/$': typeof FSplatRoute
   '/admin/$': typeof AuthenticatedAdminSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/data/$': typeof ApiDataSplatRoute
-  '/api/files/$': typeof ApiFilesSplatRoute
   '/api/files/gc': typeof ApiFilesGcRoute
   '/api/trpc/$': typeof ApiTrpcSplatRoute
   '/admin': typeof AuthenticatedAdminIndexRoute
@@ -438,8 +400,6 @@ export interface FileRoutesByTo {
   '/$workspace/settings/preferences': typeof AuthenticatedWorkspaceSettingsPreferencesRoute
   '/admin/users/new': typeof AuthenticatedAdminUsersNewRoute
   '/admin/workspaces/new': typeof AuthenticatedAdminWorkspacesNewRoute
-  '/api/files/auth/cookie': typeof ApiFilesAuthCookieRoute
-  '/api/files/upload/$token': typeof ApiFilesUploadTokenRoute
   '/$workspace/settings': typeof AuthenticatedWorkspaceSettingsIndexRoute
   '/admin/users': typeof AuthenticatedAdminUsersIndexRoute
   '/admin/workspaces': typeof AuthenticatedAdminWorkspacesIndexRoute
@@ -468,8 +428,6 @@ export interface FileRoutesById {
   '/_authenticated/admin': typeof AuthenticatedAdminRouteRouteWithChildren
   '/_authenticated/no-workspace': typeof AuthenticatedNoWorkspaceRoute
   '/api/health': typeof ApiHealthRoute
-  '/auth/cookie': typeof AuthCookieRoute
-  '/f/$': typeof FSplatRoute
   '/_authenticated/$workspace/_app': typeof AuthenticatedWorkspaceAppRouteRouteWithChildren
   '/_authenticated/$workspace/settings': typeof AuthenticatedWorkspaceSettingsRouteRouteWithChildren
   '/_authenticated/admin/users': typeof AuthenticatedAdminUsersRouteRouteWithChildren
@@ -477,7 +435,6 @@ export interface FileRoutesById {
   '/_authenticated/admin/$': typeof AuthenticatedAdminSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/data/$': typeof ApiDataSplatRoute
-  '/api/files/$': typeof ApiFilesSplatRoute
   '/api/files/gc': typeof ApiFilesGcRoute
   '/api/trpc/$': typeof ApiTrpcSplatRoute
   '/_authenticated/admin/': typeof AuthenticatedAdminIndexRoute
@@ -493,8 +450,6 @@ export interface FileRoutesById {
   '/_authenticated/$workspace/settings/preferences': typeof AuthenticatedWorkspaceSettingsPreferencesRoute
   '/_authenticated/admin/users/new': typeof AuthenticatedAdminUsersNewRoute
   '/_authenticated/admin/workspaces/new': typeof AuthenticatedAdminWorkspacesNewRoute
-  '/api/files/auth/cookie': typeof ApiFilesAuthCookieRoute
-  '/api/files/upload/$token': typeof ApiFilesUploadTokenRoute
   '/_authenticated/$workspace/_app/': typeof AuthenticatedWorkspaceAppIndexRoute
   '/_authenticated/$workspace/settings/': typeof AuthenticatedWorkspaceSettingsIndexRoute
   '/_authenticated/admin/users/': typeof AuthenticatedAdminUsersIndexRoute
@@ -524,15 +479,12 @@ export interface FileRouteTypes {
     | '/admin'
     | '/no-workspace'
     | '/api/health'
-    | '/auth/cookie'
-    | '/f/$'
     | '/$workspace/settings'
     | '/admin/users'
     | '/admin/workspaces'
     | '/admin/$'
     | '/api/auth/$'
     | '/api/data/$'
-    | '/api/files/$'
     | '/api/files/gc'
     | '/api/trpc/$'
     | '/admin/'
@@ -548,8 +500,6 @@ export interface FileRouteTypes {
     | '/$workspace/settings/preferences'
     | '/admin/users/new'
     | '/admin/workspaces/new'
-    | '/api/files/auth/cookie'
-    | '/api/files/upload/$token'
     | '/$workspace/'
     | '/$workspace/settings/'
     | '/admin/users/'
@@ -576,12 +526,9 @@ export interface FileRouteTypes {
     | '/$workspace'
     | '/no-workspace'
     | '/api/health'
-    | '/auth/cookie'
-    | '/f/$'
     | '/admin/$'
     | '/api/auth/$'
     | '/api/data/$'
-    | '/api/files/$'
     | '/api/files/gc'
     | '/api/trpc/$'
     | '/admin'
@@ -591,8 +538,6 @@ export interface FileRouteTypes {
     | '/$workspace/settings/preferences'
     | '/admin/users/new'
     | '/admin/workspaces/new'
-    | '/api/files/auth/cookie'
-    | '/api/files/upload/$token'
     | '/$workspace/settings'
     | '/admin/users'
     | '/admin/workspaces'
@@ -620,8 +565,6 @@ export interface FileRouteTypes {
     | '/_authenticated/admin'
     | '/_authenticated/no-workspace'
     | '/api/health'
-    | '/auth/cookie'
-    | '/f/$'
     | '/_authenticated/$workspace/_app'
     | '/_authenticated/$workspace/settings'
     | '/_authenticated/admin/users'
@@ -629,7 +572,6 @@ export interface FileRouteTypes {
     | '/_authenticated/admin/$'
     | '/api/auth/$'
     | '/api/data/$'
-    | '/api/files/$'
     | '/api/files/gc'
     | '/api/trpc/$'
     | '/_authenticated/admin/'
@@ -645,8 +587,6 @@ export interface FileRouteTypes {
     | '/_authenticated/$workspace/settings/preferences'
     | '/_authenticated/admin/users/new'
     | '/_authenticated/admin/workspaces/new'
-    | '/api/files/auth/cookie'
-    | '/api/files/upload/$token'
     | '/_authenticated/$workspace/_app/'
     | '/_authenticated/$workspace/settings/'
     | '/_authenticated/admin/users/'
@@ -673,15 +613,10 @@ export interface RootRouteChildren {
   ResetPasswordRoute: typeof ResetPasswordRoute
   SignInRoute: typeof SignInRoute
   ApiHealthRoute: typeof ApiHealthRoute
-  AuthCookieRoute: typeof AuthCookieRoute
-  FSplatRoute: typeof FSplatRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiDataSplatRoute: typeof ApiDataSplatRoute
-  ApiFilesSplatRoute: typeof ApiFilesSplatRoute
   ApiFilesGcRoute: typeof ApiFilesGcRoute
   ApiTrpcSplatRoute: typeof ApiTrpcSplatRoute
-  ApiFilesAuthCookieRoute: typeof ApiFilesAuthCookieRoute
-  ApiFilesUploadTokenRoute: typeof ApiFilesUploadTokenRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -749,20 +684,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiHealthRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/auth/cookie': {
-      id: '/auth/cookie'
-      path: '/auth/cookie'
-      fullPath: '/auth/cookie'
-      preLoaderRoute: typeof AuthCookieRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/f/$': {
-      id: '/f/$'
-      path: '/f/$'
-      fullPath: '/f/$'
-      preLoaderRoute: typeof FSplatRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/_authenticated/$workspace/_app': {
       id: '/_authenticated/$workspace/_app'
       path: ''
@@ -817,13 +738,6 @@ declare module '@tanstack/react-router' {
       path: '/api/data/$'
       fullPath: '/api/data/$'
       preLoaderRoute: typeof ApiDataSplatRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/files/$': {
-      id: '/api/files/$'
-      path: '/api/files/$'
-      fullPath: '/api/files/$'
-      preLoaderRoute: typeof ApiFilesSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/files/gc': {
@@ -951,20 +865,6 @@ declare module '@tanstack/react-router' {
       fullPath: '/admin/workspaces/new'
       preLoaderRoute: typeof AuthenticatedAdminWorkspacesNewRouteImport
       parentRoute: typeof AuthenticatedAdminWorkspacesRouteRoute
-    }
-    '/api/files/auth/cookie': {
-      id: '/api/files/auth/cookie'
-      path: '/api/files/auth/cookie'
-      fullPath: '/api/files/auth/cookie'
-      preLoaderRoute: typeof ApiFilesAuthCookieRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/api/files/upload/$token': {
-      id: '/api/files/upload/$token'
-      path: '/api/files/upload/$token'
-      fullPath: '/api/files/upload/$token'
-      preLoaderRoute: typeof ApiFilesUploadTokenRouteImport
-      parentRoute: typeof rootRouteImport
     }
     '/_authenticated/$workspace/_app/activities/': {
       id: '/_authenticated/$workspace/_app/activities/'
@@ -1325,15 +1225,10 @@ const rootRouteChildren: RootRouteChildren = {
   ResetPasswordRoute: ResetPasswordRoute,
   SignInRoute: SignInRoute,
   ApiHealthRoute: ApiHealthRoute,
-  AuthCookieRoute: AuthCookieRoute,
-  FSplatRoute: FSplatRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiDataSplatRoute: ApiDataSplatRoute,
-  ApiFilesSplatRoute: ApiFilesSplatRoute,
   ApiFilesGcRoute: ApiFilesGcRoute,
   ApiTrpcSplatRoute: ApiTrpcSplatRoute,
-  ApiFilesAuthCookieRoute: ApiFilesAuthCookieRoute,
-  ApiFilesUploadTokenRoute: ApiFilesUploadTokenRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

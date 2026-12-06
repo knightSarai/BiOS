@@ -189,15 +189,13 @@ const parkQueue = (key: string, batches: ParkedBatch[]) => {
   parked.set(key, [...(parked.get(key) ?? []), ...batches])
 }
 
-const sendParked = (key: string, via: "keepalive" | "append") => {
-  const queue = parked.get(key)
-  const batch = queue?.[0]
-  if (!batch || parkedSending.has(key)) return
+const settleParked = (
+  key: string,
+  batch: ParkedBatch,
+  via: "keepalive" | "append",
+  sent: Promise<AppendContentResult>
+) => {
   parkedSending.set(key, via)
-  const sent =
-    via === "keepalive"
-      ? batch.transport.appendKeepalive(batch.input)
-      : batch.transport.append(batch.input)
   sent.then(
     () => {
       parkedSending.delete(key)
@@ -221,6 +219,16 @@ const sendParked = (key: string, via: "keepalive" | "append") => {
   )
 }
 
+const sendParked = (key: string, via: "keepalive" | "append") => {
+  const batch = parked.get(key)?.[0]
+  if (!batch || parkedSending.has(key)) return
+  const sent =
+    via === "keepalive"
+      ? batch.transport.appendKeepalive(batch.input)
+      : batch.transport.append(batch.input)
+  settleParked(key, batch, via, sent)
+}
+
 const retryParked = () => {
   if (parkedTimer !== null) clearTimeout(parkedTimer)
   parkedTimer = null
@@ -233,6 +241,22 @@ const handOff = (key: string, batches: ParkedBatch[]) => {
   if (batches.length === 0) return
   parkQueue(key, batches)
   sendParked(key, "keepalive")
+}
+
+// A keepalive already out for the first batch is waited on rather than sent again; the rest go
+// behind it. Batches already held for the owner go first, so then it is sent again behind them.
+const handOffBehind = (
+  key: string,
+  batches: ParkedBatch[],
+  sent: Promise<AppendContentResult>
+) => {
+  const [first] = batches
+  if (!first || parked.has(key) || parkedSending.has(key)) {
+    handOff(key, batches)
+    return
+  }
+  parkQueue(key, batches)
+  settleParked(key, first, "keepalive", sent)
 }
 
 const park = (key: string, batches: ParkedBatch[]) => {
@@ -297,7 +321,8 @@ export const createHttpContentProvider = ({
   let loadRetryTimer: Timer | null = null
   let lastUnsaved = false
   let draining: Promise<void> | null = null
-  let keepaliveSending = false
+  // The keepalive request out, if any; one at a time, so a later batch never overtakes it.
+  let keepalive: { batchId: string; sent: Promise<AppendContentResult> } | null = null
   let pulling: Promise<void> | null = null
   let debounceTimer: Timer | null = null
   let maxWaitTimer: Timer | null = null
@@ -393,14 +418,18 @@ export const createHttpContentProvider = ({
     }
   }
 
-  // Stamped in its own transaction, which is not remote, so its update goes out in or ahead of
-  // the first outbound batch.
+  // Written on a scratch doc with a client id of its own, so the stamp starts at clock 0 and
+  // applies on its own: stamped on this doc it would follow the edit that caused it, and a
+  // receiver holding only the first batch couldn't apply it until that edit arrived.
   const stampOnFirstEdit = () => {
     if (stampChecked || !loaded) return
     stampChecked = true
-    if (docSchemaVersion(ydoc) < SCHEMA_VERSION) {
-      ydoc.transact(() => stampSchemaVersion(ydoc, SCHEMA_VERSION), STAMP_ORIGIN)
-    }
+    if (docSchemaVersion(ydoc) >= SCHEMA_VERSION) return
+    const stampDoc = new Y.Doc()
+    stampSchemaVersion(stampDoc, SCHEMA_VERSION)
+    const stampBytes = Y.encodeStateAsUpdateV2(stampDoc)
+    stampDoc.destroy()
+    Y.applyUpdateV2(ydoc, stampBytes, STAMP_ORIGIN)
   }
 
   const scheduleRetry = () => {
@@ -529,11 +558,12 @@ export const createHttpContentProvider = ({
   // out behind one that failed.
   const sendKeepaliveNext = () => {
     const batch = outbox[0]
-    if (destroyed || sendHalted || keepaliveSending || !batch) return
-    keepaliveSending = true
-    transport.appendKeepalive(appendInput(batch)).then(
+    if (destroyed || sendHalted || keepalive !== null || !batch) return
+    const sent = transport.appendKeepalive(appendInput(batch))
+    keepalive = { batchId: batch.id, sent }
+    sent.then(
       (result) => {
-        keepaliveSending = false
+        keepalive = null
         removeFromOutbox(batch.id)
         if (!destroyed) {
           adoptHead(result)
@@ -543,17 +573,20 @@ export const createHttpContentProvider = ({
         sendKeepaliveNext()
       },
       (error: unknown) => {
-        keepaliveSending = false
+        keepalive = null
         if (!destroyed) handleSendError(error, batch)
       }
     )
   }
 
-  const sendKeepalive = () => {
+  // A hidden page keeps running, so a foreground send already out carries on and takes the rest
+  // with it; an unloading page can cut it off, so the batch also goes out on keepalive.
+  const sendKeepalive = (unloading: boolean) => {
     if (!loaded || destroyed) return
     clearBatchTimers()
     takePending()
     notifySync()
+    if (!unloading && draining !== null) return
     sendKeepaliveNext()
   }
 
@@ -584,11 +617,13 @@ export const createHttpContentProvider = ({
   }
 
   const handleVisibility = () => {
-    if (document.visibilityState === "hidden") sendKeepalive()
+    if (document.visibilityState === "hidden") sendKeepalive(false)
     else void resume()
   }
 
   const handleFocus = () => void resume()
+
+  const handlePageHide = () => sendKeepalive(true)
 
   const pageHidden = () =>
     typeof document !== "undefined" && document.visibilityState === "hidden"
@@ -606,7 +641,7 @@ export const createHttpContentProvider = ({
   })
   if (typeof window !== "undefined") {
     window.addEventListener("beforeunload", handleBeforeUnload)
-    window.addEventListener("pagehide", sendKeepalive)
+    window.addEventListener("pagehide", handlePageHide)
     window.addEventListener("focus", handleFocus)
   }
   if (typeof document !== "undefined") {
@@ -667,7 +702,9 @@ export const createHttpContentProvider = ({
     } else {
       const remaining = outbox.map((batch) => ({ transport, input: appendInput(batch), onError }))
       const key = ownerKey(workspace, owner)
-      if (waitingForReconnect) park(key, remaining)
+      if (keepalive !== null && keepalive.batchId === outbox[0]?.id) {
+        handOffBehind(key, remaining, keepalive.sent)
+      } else if (waitingForReconnect) park(key, remaining)
       else handOff(key, remaining)
     }
     outbox = []
@@ -680,7 +717,7 @@ export const createHttpContentProvider = ({
     stopReconnect()
     if (typeof window !== "undefined") {
       window.removeEventListener("beforeunload", handleBeforeUnload)
-      window.removeEventListener("pagehide", sendKeepalive)
+      window.removeEventListener("pagehide", handlePageHide)
       window.removeEventListener("focus", handleFocus)
     }
     if (typeof document !== "undefined") {

@@ -5,6 +5,7 @@ import {
   serverNowSeconds,
 } from "@/data/server-clock"
 import {
+  armGenerationFor,
   armRoutine,
   disarmPending,
   disarmRoutine,
@@ -68,6 +69,18 @@ describe("armRoutine", () => {
     vi.advanceTimersByTime(10_000)
     expect(handOver).not.toHaveBeenCalled()
     expect(isArmed(WS, "release")).toBe(false)
+  })
+
+  it("moves the generation on every arm and disarm, but not for a result it ignores", () => {
+    const before = armGenerationFor(WS)
+    arm(1000, ["release"], 1005)
+    expect(armGenerationFor(WS)).toBe(before + 1)
+    arm(990, ["release"], 995)
+    expect(armGenerationFor(WS)).toBe(before + 1)
+    disarmRoutine(WS)
+    expect(armGenerationFor(WS)).toBe(before + 2)
+    disarmRoutine(WS)
+    expect(armGenerationFor(WS)).toBe(before + 2)
   })
 
   it("an idle routine elsewhere never disarms the one running", () => {

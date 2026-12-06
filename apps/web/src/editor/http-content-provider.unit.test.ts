@@ -9,6 +9,7 @@ import {
   mergeUpdatesV2,
 } from "@knight-os/data/content"
 import {
+  docSchemaVersion,
   DOCUMENT_FRAGMENT,
   META_MAP,
   SCHEMA_VERSION,
@@ -434,6 +435,9 @@ describe("schema version stamp", () => {
     const [first, second] = server.calls.append
     expect(updateSchemaVersion(base64ToBytes(first.update))).toBe(SCHEMA_VERSION)
     expect(updateSchemaVersion(base64ToBytes(second.update))).toBe(0)
+    const receiver = new Y.Doc()
+    Y.applyUpdateV2(receiver, base64ToBytes(first.update))
+    expect(docSchemaVersion(receiver)).toBe(SCHEMA_VERSION)
     expect(paragraphs(server.doc())).toEqual(["x".repeat(500)])
   })
 
@@ -456,6 +460,9 @@ describe("schema version stamp", () => {
     expect(updateSchemaVersion(base64ToBytes(server.calls.append[0].update))).toBe(
       SCHEMA_VERSION
     )
+    const receiver = new Y.Doc()
+    Y.applyUpdateV2(receiver, base64ToBytes(server.calls.append[0].update))
+    expect(docSchemaVersion(receiver)).toBe(SCHEMA_VERSION)
     expect(server.doc().getMap("scratch").get("early")).toBe("x".repeat(500))
   })
 
@@ -882,6 +889,88 @@ describe("keepalive", () => {
     expect(paragraphs(server.doc())).toEqual([])
     expect(onError).toHaveBeenCalledTimes(1)
     expect(onError).toHaveBeenCalledWith("Changes couldn't be saved.")
+  })
+
+  it("leaves a foreground send to carry on while hidden and never repeats a keepalive on destroy", async () => {
+    const server = seeded()
+    const { append, appendKeepalive } = server.transport
+    const sent: Array<{ via: "append" | "keepalive"; id: string }> = []
+    let failForeground: (error: Error) => void = () => {}
+    let releaseKeepalive = () => {}
+    server.transport.append = (input) => {
+      sent.push({ via: "append", id: input.id })
+      return new Promise((_resolve, reject) => {
+        failForeground = reject
+      }).then(() => append(input))
+    }
+    server.transport.appendKeepalive = (input) => {
+      sent.push({ via: "keepalive", id: input.id })
+      if (sent.some((each) => each.via === "keepalive" && each.id !== input.id)) {
+        return appendKeepalive(input)
+      }
+      return new Promise<void>((resolve) => {
+        releaseKeepalive = resolve
+      }).then(() => appendKeepalive(input))
+    }
+    const { ydoc, provider, hasParkedContent, onError } = await loaded(server, {
+      maxBatchBytes: 400,
+    })
+
+    typeTwoBatches(ydoc)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(sent.map((each) => each.via)).toEqual(["append"])
+    const [first] = sent
+
+    page.visibilityState = "hidden"
+    page.dispatchEvent(new Event("visibilitychange"))
+    await settle()
+    expect(sent).toEqual([first])
+
+    browser.dispatchEvent(new Event("pagehide"))
+    provider.destroy()
+    await settle()
+    expect(sent).toEqual([first, { via: "keepalive", id: first.id }])
+    expect(hasParkedContent()).toBe(true)
+
+    failForeground(new TypeError("Failed to fetch"))
+    releaseKeepalive()
+    await settle()
+
+    expect(sent.filter((each) => each.id === first.id)).toHaveLength(2)
+    expect(sent.map((each) => each.via)).toEqual(["append", "keepalive", "keepalive"])
+    expect(paragraphs(server.doc()).map((text) => text.split(" ")[0])).toEqual(["Jab", "Cross"])
+    expect(hasParkedContent()).toBe(false)
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it("sends a batch again after destroy when the keepalive already out for it fails", async () => {
+    const server = seeded()
+    const { append, appendKeepalive } = server.transport
+    let releaseKeepalive = () => {}
+    server.transport.append = (input) => new Promise<void>(() => {}).then(() => append(input))
+    server.transport.appendKeepalive = (input) =>
+      new Promise<void>((resolve) => {
+        releaseKeepalive = resolve
+      }).then(() => appendKeepalive(input))
+    const { ydoc, provider, hasParkedContent } = await loaded(server)
+
+    typeParagraph(ydoc, "Jab")
+    await vi.advanceTimersByTimeAsync(250)
+    browser.dispatchEvent(new Event("pagehide"))
+    provider.destroy()
+    server.state.failure = 503
+    releaseKeepalive()
+    await settle()
+    expect(server.calls.keepalive).toHaveLength(1)
+    expect(hasParkedContent()).toBe(true)
+
+    server.state.failure = null
+    server.transport.append = append
+    await vi.advanceTimersByTimeAsync(5000)
+
+    expect(server.calls.append.map((call) => call.id)).toEqual([server.calls.keepalive[0].id])
+    expect(paragraphs(server.doc())).toEqual(["Jab"])
+    expect(hasParkedContent()).toBe(false)
   })
 
   it("sends nothing when there is nothing to send", async () => {

@@ -43,7 +43,13 @@ import {
   folderQuery,
   notebookTreeQuery,
 } from "./notebook-queries"
-import { invalidateAll, optimisticMutationOptions, patch } from "./optimistic"
+import {
+  applyPatches,
+  invalidateAll,
+  optimisticMutationOptions,
+  patch,
+  rollback,
+} from "./optimistic"
 import { applyRoutine, resyncRunningRoutine } from "./routine-sync"
 
 // Spied on to see what a resync arms; it still arms for real.
@@ -65,7 +71,10 @@ const { server, callable } = vi.hoisted(() => {
     client: null as unknown,
     // A procedure listed here waits for the test to let it through or refuse it.
     held: new Map<string, Promise<"release" | "refuse">>(),
+    // A procedure listed here runs, then its answer waits for the test to let it through.
+    heldReplies: new Map<string, Promise<void>>(),
     called: [] as string[],
+    answered: [] as string[],
   }
 
   // A refusal from the server, not a dropped connection.
@@ -90,7 +99,10 @@ const { server, callable } = vi.hoisted(() => {
               string,
               (input: unknown) => unknown
             >
-            return target[key](input)
+            const answer = await target[key](input)
+            server.answered.push(path.join("."))
+            await server.heldReplies.get(path.join("."))
+            return answer
           }
         }
         return callable([...path, key])
@@ -110,11 +122,14 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
+  vi.useRealTimers()
   disarmRoutine(workspace)
   vi.unstubAllGlobals()
   server.client = null
   server.held.clear()
+  server.heldReplies.clear()
   server.called = []
+  server.answered = []
   vi.mocked(armRoutine).mockClear()
   await Promise.all(opened.splice(0).map((handle) => handle.close()))
 })
@@ -145,6 +160,17 @@ const hold = (path: string): Hold => {
     })
   )
   return control
+}
+
+const holdReply = (path: string) => {
+  let release = () => undefined as void
+  server.heldReplies.set(
+    path,
+    new Promise<void>((resolve) => {
+      release = resolve
+    })
+  )
+  return { release: () => release() }
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -503,6 +529,89 @@ describe("the routine timer shows a tap at once", () => {
     expect(
       queryClient.getQueryState(routineQuery(workspace, "r7").queryKey)?.isInvalidated
     ).toBe(true)
+  })
+
+  it("keeps a pause that landed while a read on return was out", async () => {
+    const caller = await open()
+    await timed(caller, "r8")
+    const queryClient = new QueryClient()
+    await applyRoutine(queryClient, workspace, {
+      activityId: "r8",
+      action: { kind: "playAll" },
+    })
+    await queryClient.fetchQuery(routineQuery(workspace, "r8"))
+
+    server.answered = []
+    const reply = holdReply("routines.state")
+    const resync = resyncRunningRoutine(queryClient, workspace, false)
+    await waitFor(() => server.answered.includes("routines.state"))
+    await applyRoutine(queryClient, workspace, {
+      activityId: "r8",
+      action: { kind: "pause" },
+    })
+    reply.release()
+    await resync
+
+    expect(isArmed(workspace, "r8")).toBe(false)
+    expect(running(queryClient, "r8")).toBe(false)
+  })
+
+  it("keeps a pause still on its way over a read on return that lands first", async () => {
+    const caller = await open()
+    await timed(caller, "r9")
+    const queryClient = new QueryClient()
+    await applyRoutine(queryClient, workspace, {
+      activityId: "r9",
+      action: { kind: "playAll" },
+    })
+    await queryClient.fetchQuery(routineQuery(workspace, "r9"))
+
+    server.called = []
+    const read = hold("routines.state")
+    const resync = resyncRunningRoutine(queryClient, workspace, false)
+    await waitFor(() => server.called.includes("routines.state"))
+    const pauseGate = hold("routines.act")
+    const pause = start(queryClient, useRoutineAction(workspace), {
+      activityId: "r9",
+      action: { kind: "pause" as const },
+    })
+    await waitFor(() => !running(queryClient, "r9"))
+    read.release()
+    await resync
+
+    expect(running(queryClient, "r9")).toBe(false)
+    expect(isArmed(workspace, "r9")).toBe(true)
+
+    pauseGate.release()
+    await pause
+    expect(isArmed(workspace, "r9")).toBe(false)
+    expect(running(queryClient, "r9")).toBe(false)
+    expect(
+      runningEntry((await caller.routines.state({ workspace, activityId: "r9" }))!.run)
+    ).toBeNull()
+  })
+
+  it("writes the finish a countdown reached while away instead of dropping it", async () => {
+    const caller = await open()
+    await timed(caller, "r10")
+    const queryClient = new QueryClient()
+    await applyRoutine(queryClient, workspace, {
+      activityId: "r10",
+      action: { kind: "playAll" },
+    })
+    expect(isArmed(workspace, "r10")).toBe(true)
+
+    // Only the clock moves on, so the armed hand-over's own timeout hasn't fired.
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.now() + 700_000)
+    server.called = []
+    await resyncRunningRoutine(queryClient, workspace, false)
+
+    expect(server.called).toContain("routines.act")
+    expect(
+      runningEntry((await caller.routines.state({ workspace, activityId: "r10" }))!.run)
+    ).toBeNull()
+    expect(isArmed(workspace, "r10")).toBe(false)
   })
 
   it("stops showing it playing when the server refuses", async () => {
@@ -960,6 +1069,34 @@ describe("changes in flight together", () => {
     await renaming
     await waitFor(() => fetches.mock.calls.length === 1)
     expect(shown()).toEqual({ name: "Review", icon: "dot" })
+    unsubscribe()
+  })
+
+  it("holds a refetch asked for while a change is still cancelling reads", async () => {
+    const queryClient = new QueryClient()
+    const ITEM = ["overlap", "item"] as const
+    const fetches = vi.fn(() => Promise.resolve({ name: "Practice" }))
+    const observer = new QueryObserver(queryClient, { queryKey: [...ITEM], queryFn: fetches })
+    const unsubscribe = observer.subscribe(() => undefined)
+    await waitFor(() => queryClient.getQueryData([...ITEM]) !== undefined)
+    fetches.mockClear()
+    const shown = () => queryClient.getQueryData<{ name: string }>([...ITEM])
+
+    const applying = applyPatches(queryClient, [
+      patch<{ name: string }>([...ITEM], (item) => ({ ...item, name: "Review" })),
+    ])
+    const refetch = invalidateAll(queryClient, [["overlap"]])
+    const pending = await applying
+    await refetch
+    await tick()
+
+    expect(fetches).not.toHaveBeenCalled()
+    expect(shown()).toEqual({ name: "Review" })
+
+    rollback(queryClient, pending)
+    await invalidateAll(queryClient, [])
+    await waitFor(() => fetches.mock.calls.length === 1)
+    expect(shown()).toEqual({ name: "Practice" })
     unsubscribe()
   })
 

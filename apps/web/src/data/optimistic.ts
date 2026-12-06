@@ -19,6 +19,8 @@ type Pending = { patches: readonly Patch[] }
 type InFlight = {
   base: Map<string, readonly [QueryKey, unknown]>
   pending: Pending[]
+  // Changes still waiting for the reads they cancel; nothing is read over their keys meanwhile.
+  reserved: Pending[]
   // Reads a settled change asked for that would land on top of a change still on screen.
   deferredInvalidations: QueryKey[]
 }
@@ -28,7 +30,12 @@ const inFlight = new WeakMap<QueryClient, InFlight>()
 const inFlightOf = (queryClient: QueryClient) => {
   const existing = inFlight.get(queryClient)
   if (existing) return existing
-  const created: InFlight = { base: new Map(), pending: [], deferredInvalidations: [] }
+  const created: InFlight = {
+    base: new Map(),
+    pending: [],
+    reserved: [],
+    deferredInvalidations: [],
+  }
   inFlight.set(queryClient, created)
   return created
 }
@@ -54,7 +61,11 @@ const overlaps = (pending: Pending, queryKey: QueryKey) =>
   )
 
 const releaseIfIdle = (queryClient: QueryClient, state: InFlight) => {
-  if (state.pending.length === 0 && state.deferredInvalidations.length === 0) {
+  if (
+    state.pending.length === 0 &&
+    state.reserved.length === 0 &&
+    state.deferredInvalidations.length === 0
+  ) {
     inFlight.delete(queryClient)
   }
 }
@@ -106,15 +117,28 @@ const settle = (queryClient: QueryClient, settled: Pending, kept: boolean) => {
 }
 
 // In-flight reads are cancelled first, so a response that left before the change can't land
-// after it and undo it on screen.
+// after it and undo it on screen. Its keys are reserved before that, so a read asked for while
+// the cancel is under way waits for the change too.
 const applyPatches = async (
   queryClient: QueryClient,
   patches: readonly Patch[]
 ): Promise<Pending> => {
-  await Promise.all(
-    patches.map(({ queryKey }) => queryClient.cancelQueries({ queryKey }))
-  )
   const state = inFlightOf(queryClient)
+  const reservation: Pending = { patches }
+  state.reserved.push(reservation)
+  const unreserve = () => {
+    state.reserved = state.reserved.filter((each) => each !== reservation)
+  }
+  try {
+    await Promise.all(
+      patches.map(({ queryKey }) => queryClient.cancelQueries({ queryKey }))
+    )
+  } catch (error) {
+    unreserve()
+    void invalidateAll(queryClient, [])
+    throw error
+  }
+  unreserve()
   for (const { queryKey } of patches) {
     for (const [key, data] of queryClient.getQueriesData({ queryKey })) {
       const hash = hashKey(key)
@@ -122,9 +146,8 @@ const applyPatches = async (
     }
   }
   for (const change of patches) change.apply(queryClient)
-  const pending: Pending = { patches }
-  state.pending.push(pending)
-  return pending
+  state.pending.push(reservation)
+  return reservation
 }
 
 const rollback = (queryClient: QueryClient, pending: Pending) =>
@@ -132,6 +155,19 @@ const rollback = (queryClient: QueryClient, pending: Pending) =>
 
 const keep = (queryClient: QueryClient, pending: Pending) =>
   settle(queryClient, pending, true)
+
+const isHeld = (state: InFlight, queryKey: QueryKey) =>
+  [...state.reserved, ...state.pending].some((each) => overlaps(each, queryKey))
+
+// Whether a change still in flight shows, or is about to show, a patch a read under these keys
+// would replace.
+const hasPendingOverlap = (
+  queryClient: QueryClient,
+  keys: readonly QueryKey[]
+) => {
+  const state = inFlight.get(queryClient)
+  return state ? keys.some((queryKey) => isHeld(state, queryKey)) : false
+}
 
 const invalidateNow = (queryClient: QueryClient, keys: readonly QueryKey[]) =>
   Promise.all(
@@ -149,8 +185,7 @@ const invalidateAll = (queryClient: QueryClient, keys: readonly QueryKey[]) => {
   const state = inFlight.get(queryClient)
   if (!state) return invalidateNow(queryClient, uniqueKeys(keys))
   const waiting = uniqueKeys([...state.deferredInvalidations, ...keys])
-  const isBlocked = (queryKey: QueryKey) =>
-    state.pending.some((each) => overlaps(each, queryKey))
+  const isBlocked = (queryKey: QueryKey) => isHeld(state, queryKey)
   state.deferredInvalidations = waiting.filter(isBlocked)
   releaseIfIdle(queryClient, state)
   return invalidateNow(
@@ -229,6 +264,7 @@ const useOptimisticMutation = <TVariables, TData>(
 
 export {
   applyPatches,
+  hasPendingOverlap,
   invalidateAll,
   optimisticMutationOptions,
   patch,

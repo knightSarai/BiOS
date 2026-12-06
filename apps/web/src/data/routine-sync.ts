@@ -13,6 +13,7 @@ import {
 } from "@knight-os/data/domain"
 import {
   armedAsOfFor,
+  armGenerationFor,
   armRoutine,
   disarmPending,
   disarmRoutine,
@@ -23,7 +24,12 @@ import { isTRPCClientError } from "@/lib/errors"
 import { dataClient } from "@/trpc/data-client"
 import { isNetworkError } from "./connection"
 import { dataKeys } from "./keys"
-import { invalidateAll, patch, type Patch } from "./optimistic"
+import {
+  hasPendingOverlap,
+  invalidateAll,
+  patch,
+  type Patch,
+} from "./optimistic"
 import {
   calibrateServerClock,
   rawClientSeconds,
@@ -128,15 +134,17 @@ const settleRoutineSession = (
   }
 }
 
+// `asOf` is when the state was read, which for a read made here is when it went out.
 const armFromSession = (
   queryClient: QueryClient,
   workspace: string,
   session: Session,
-  silence: boolean
+  silence: boolean,
+  asOf = session.now
 ) =>
   armRoutine({
     workspaceId: workspace,
-    asOf: session.now,
+    asOf,
     running: session.phase === "running",
     silence,
     routineId: session.root.id,
@@ -200,26 +208,47 @@ const isCachedAsRunning = (queryClient: QueryClient, workspace: string) => {
   return active ? Boolean(runningEntry(active.run)) : false
 }
 
+// A countdown that ran out while the page was away rolls on here, but not in the database.
+const missedHandOver = (state: NonNullable<RoutineState>, session: Session) => {
+  const live = runningEntry(state.run)
+  return live !== null && runningEntry(session.run)?.id !== live.id
+}
+
 // Reads the routine the armed timer belongs to, without writing, and arms it from what it reads:
 // a skip, jump or Start over made on another device moves the cues and the hand-over here too.
-// The read is never older than the last arm, even if the clock was nudged back since.
+// A tap here that landed, or is still showing, while the read was out wins over it, and the
+// read arms as of when it went out, so a tap the server answers later still wins. A hand-over
+// that came due while away is written instead, so the database records it.
 const rearmFromRead = async (
   queryClient: QueryClient,
   workspace: string,
   activityId: string
 ) => {
+  const generation = armGenerationFor(workspace)
+  const asOf = armedAsOfFor(workspace)
   const state = await dataClient.routines.state.query({ workspace, activityId })
+  if (
+    armGenerationFor(workspace) !== generation ||
+    hasPendingOverlap(queryClient, [dataKeys.routines(workspace)])
+  ) {
+    await invalidateAll(queryClient, [dataKeys.routines(workspace)])
+    return
+  }
   if (!state) {
     disarmPending(workspace)
     await invalidateRoutineData(queryClient, workspace)
     return
   }
-  const nowSec = Math.max(serverNowSeconds(), armedAsOfFor(workspace))
+  const nowSec = Math.max(serverNowSeconds(), asOf)
   const session = sessionOf(state.root, state.run, nowSec, () => "unsaved")
+  if (missedHandOver(state, session)) {
+    await syncRoutine(queryClient, workspace, activityId)
+    return
+  }
   for (const change of routineStatePatches(workspace, state.root.id, state)) {
     change.apply(queryClient)
   }
-  armFromSession(queryClient, workspace, session, false)
+  armFromSession(queryClient, workspace, session, false, asOf)
   await invalidateAll(queryClient, [dataKeys.routines(workspace)])
 }
 

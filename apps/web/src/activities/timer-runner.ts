@@ -96,6 +96,10 @@ const armed = new Map<string, Armed>()
 // Results can land out of order; one computed before the last arm must not undo it.
 const armedAsOf = new Map<string, number>()
 
+// Moves on every arm and disarm, so a read that went out before one can tell it's stale even
+// when its clock reads later.
+const armGeneration = new Map<string, number>()
+
 // setTimeout fires at once for a wait beyond this (about 24.8 days).
 const MAX_TIMEOUT_MS = 2 ** 31 - 1
 
@@ -113,6 +117,13 @@ const hasArmed = (workspaceId: string) =>
 
 const armedAsOfFor = (workspaceId: string) =>
   armedAsOf.get(workspaceId) ?? -Infinity
+
+const armGenerationFor = (workspaceId: string) =>
+  armGeneration.get(workspaceId) ?? 0
+
+const nextGeneration = (workspaceId: string) => {
+  armGeneration.set(workspaceId, armGenerationFor(workspaceId) + 1)
+}
 
 // Disconnecting silences sounds already playing and never throws, unlike a second stop().
 const release = (current: Armed, keep: Sounding[] = []) => {
@@ -132,6 +143,7 @@ const disarmRoutine = (
   if (!current || (activityId !== null && !current.ids.has(activityId))) return
   release(current)
   armed.delete(workspaceId)
+  nextGeneration(workspaceId)
 }
 
 // A routine that finished by itself has nothing scheduled, only its finish cue ringing out,
@@ -222,6 +234,7 @@ const armRoutine = ({
   const previous = armed.get(workspaceId) ?? null
   if (!running && previous && !ids.some((id) => previous.ids.has(id))) return
   armedAsOf.set(workspaceId, asOf)
+  nextGeneration(workspaceId)
   const sounding =
     !silence && audio && previous?.routineId === routineId
       ? previous.cues.filter((cue) =>
@@ -280,6 +293,7 @@ const armRoutine = ({
 
 export {
   armedAsOfFor,
+  armGenerationFor,
   armRoutine,
   disarmPending,
   hasArmed,
